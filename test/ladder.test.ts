@@ -211,6 +211,27 @@ test('拒单腿从未建单且盘口缺失，仅减已证实另一腿并保持�
   assert.equal(r.xyzQty,null);
   assert.equal(r.reason,'partial');
 });
+for (const adding of [true,false]) test((adding?'加仓':'平仓')+'时已有仓位的腿明确拒单且无订单号，核实失衡后仍可只减', async t => {
+  const {sim,tick,api} = setup(t);
+  await tick(10);
+  const {exchange,info} = api.venue;
+  let missing = '';
+  api.venue.exchange = async (payload,seq) => {
+    if (seq !== 2) return exchange(payload,seq);
+    const batch = structuredClone(payload) as any;
+    missing = batch.action.orders.pop().c;
+    const reply = await exchange(batch,seq) as any;
+    reply.response.data.statuses.push({error:'rejected'});
+    return reply;
+  };
+  api.venue.info = async q => q.oid === missing ? {status:'unknownOid'} : info(q);
+  assert.equal((await tick(adding?12:-2)).reason,'partial');
+  await tick(15);
+  assert.deepEqual(sim.positions,{xyz:0n,io:0n});
+  assert.equal(sim.orders()[2].length,adding?2:1);
+  assert.ok(sim.orders()[2].every(o=>o.r));
+  assert.equal((await tick(20)).reason,'partial');
+});
 test('持久意图丢回执时不再加仓，仍能核实后平仓', async t => {
   const {sim,tick,log,restart} = setup(t);
   await tick(9);

@@ -69,11 +69,11 @@ export function engine(s: State, api: Driver) {
       snapshotAt = Math.min(p.current.xyz.time, p.current.io.time);
       const last = intent.groups.at(-1)!;
       const items = intent.groups.flatMap(g => g.orders.map((o,i) => ({o, ack:g.ack?.[i]})));
-      // 明确拒绝可能没有订单号。仅另一条腿有可逐笔证明的净敞口时，允许该腿只减，双腿终态仍待核。
-      const onlyRejectedMissing = !p.proven && !p.allTerminal && p.toReduce.length === 1 && !p.active.size && !p.inconsistentPush &&
+      // 明确拒绝可能没有订单号。按每张单证明缺失的都是零成交拒单，仅在归属已证实且失衡时只减。
+      const onlyRejectedMissing = !p.proven && !p.allTerminal && p.net.xyz !== -p.net.io && !p.active.size && !p.inconsistentPush &&
         snapshotAt >= last.nonce && dexes.every(d => !p.unsafe[d] && (p.net[d] === 0n || p.toReduce.includes(d))) &&
         p.evidence.orders.every((o,i) => o.status?.terminal ||
-          (!o.status && !o.rows.length && items[i].ack?.state === 'rejected' && p.net[o.dex] === 0n));
+          (!o.status && !o.rows.length && items[i].ack?.state === 'rejected'));
       if (!p.proven) {
         if (onlyRejectedMissing) {
           s.stop = 'partial';
