@@ -570,6 +570,8 @@ td,th{padding:11px 8px;border-bottom:1px solid #e8eef1}th{font-size:12px;font-we
 td:first-child,th:first-child{text-align:left;font-weight:650;padding-left:12px}
 td:first-child{position:sticky;left:0;background:white}tr:first-child td{background:#edf8f5}
 tr:last-child td{border:none}.wrap{overflow:auto;margin:15px 0 8px}.old{color:#8a5b22}.hint{font-size:12px}#income{margin:8px 0}
+.feeRow{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 12px;margin:12px 0 4px;padding:9px 12px;background:#f2f6f8;border-radius:6px;font-size:13px}
+.feeRow strong{font-size:13px;color:#314b5c}
 .scrollHint{display:none}
 @media(max-width:760px){#targets{white-space:pre-line;line-height:1.7}.wrap{margin-top:6px}.scrollHint{display:block}main{padding:16px 10px}header{margin:0 4px 14px}h1{font-size:19px}.panel{padding:15px 13px}.grid{grid-template-columns:1fr 1fr;gap:14px 8px}b{font-size:18px}table{font-size:13px}th,td{padding:10px 6px}#status{font-size:12px}header span{font-size:12px}}
 </style></head><body><main>
@@ -586,6 +588,8 @@ tr:last-child td{border:none}.wrap{overflow:auto;margin:15px 0 8px}.old{color:#8
 <p class="hint">每档每腿上限 12 USDC · 三档单侧上限 36 · 累计现金亏损 1 停新 · 预计返还不计入现金</p>
 </section>
 <section class="panel"><div class="line"><h2>滚动价差带 · 采集估计</h2><small>近 1 小时 · 单位 bp · 仅 NVDA 参与实盘</small></div>
+<div class="feeRow"><strong>NVDA 费用试算</strong><span id="feeCheck">等待采集报价</span></div>
+<p class="hint">假设反向在首档平仓，开平买入金额相同，四笔手续费各 1 bp。未核实顶档可成交量，不含滑点、资金费和返还。</p>
 <small class="scrollHint">左右滑动查看三档阈值和样本数</small>
 <div class="wrap" tabindex="0" role="region" aria-label="七个品种采集报价，可横向滚动"><table><thead><tr><th>品种</th><th>行情年龄</th><th>卖 XYZ</th><th>买 XYZ</th><th>开仓 1 / 2 / 3</th><th>过零平仓 1 / 2 / 3</th><th>此前样本</th></tr></thead><tbody id="rows"></tbody></table></div>
 <p>按 1,000 美元深度计算，另一腿同步反向。此前样本的 P80、P93、P98 直接定开档，重合档合并。开仓后锁定本轮档位，反向过零逐档平仓。</p>
@@ -623,10 +627,27 @@ function draw(data,since=performance.now()){
   put('event',l?'核账 '+time(l.checkedAt)+'　最近委托 '+(l.lastAction?actions[l.lastAction]+' '+time(l.lastAt):'暂无'):'尚未取得独立执行器回报');
   drawRows(data,since);
 }
+// 仅用采集端本次报价和档位试算，与上方执行器独立。费用比较与 coversFees 一致。
+function feeEstimate(p,fresh){
+  if(!fresh)return '暂无新鲜报价';
+  if(!p.bands)return p.samples<30||p.observedAt-p.since<300000?'采集预热中':'未定档';
+  if(!Number.isFinite(p.sellXyz)||!Number.isFinite(p.buyXyz))return '缺少双腿报价';
+  const side=p.sellXyz>p.buyXyz?'sellXyz':'buyXyz';
+  const level=p.bands.open.filter(x=>p[side]+1e-10>=x).length;
+  if(!level)return '千美元深度未达首档';
+  const hit=(side==='sellXyz'?'卖':'买')+' XYZ · 千美元深度达第 '+level+' 档';
+  const top=p.top?.[side], target=p.bands.close[0];
+  if(!Number.isFinite(top)||!Number.isFinite(target))return hit+' · 费用未知';
+  // 四笔均按买入名义及相应卖出溢价计费。先比较原始精度，再格式化差额。
+  const net=((top+target)*9999-40000)/10000;
+  const amount=Math.abs(net)<0.001?'小于 0.001':'约 '+n(Math.abs(net),3);
+  const result=net===0?'刚好抵费，无余量':(net>0?'抵费后余量':'费用缺口')+amount+' bp';
+  return hit+' · 同向顶档 '+n(top,4)+' bp + 反向首平 '+n(target,2)+' bp · '+result;
+}
 function drawRows(data,since){
   const list=el('rows');list.replaceChildren();
   const elapsed=performance.now()-since;
-  let expire=Infinity;
+  let expire=Infinity, estimate=data?'缺少 NVDA 报价':'等待采集连接';
   const l=data?.live,w=l?.rolling;
   if(w){
     const age=w.sourceAt==null?null:data.at-w.sourceAt+elapsed, fresh=age!==null&&age>=0&&age<2000;
@@ -647,11 +668,13 @@ function drawRows(data,since){
   for(const p of data?.pairs??[]){
     const age=p.sourceAt==null?null:data.at-p.sourceAt+elapsed, fresh=age!==null&&age>=0&&age<2000;
     if(fresh)expire=Math.min(expire,2000-age);
+    if(p.symbol==='NVDA')estimate=feeEstimate(p,fresh);
     const tr=list.insertRow();
     const ageText=age==null?'缺失':age<0?'时间异常':fresh?Math.floor(age)+' ms':(age/1000).toFixed(1)+' 秒 · 过期';
     const values=[p.symbol,ageText,fresh?n(p.sellXyz,2):'—',fresh?n(p.buyXyz,2):'—',bands(p.bands?.open),bands(p.bands?.close),n(p.samples)];
     values.forEach((v,i)=>{const c=tr.insertCell();c.textContent=v;if(!fresh&&i===1)c.className='old';if(fresh&&(i===2||i===3)&&Number(v)>0)c.className='pos'});
   }
+  put('feeCheck',estimate);
   if(!list.rows.length){const c=list.insertRow().insertCell();c.colSpan=7;c.textContent='等待采集连接'}
   if(isFinite(expire))aging=setTimeout(()=>drawRows(data,since),Math.ceil(expire));
 }
