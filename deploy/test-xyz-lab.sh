@@ -300,11 +300,13 @@ reject_migration '原服务加载状态不符'
 [[ $(systemctl is-enabled xyz-io-lab-capture.service) == disabled ]]
 sudo systemctl enable xyz-io-lab-capture.service
 sudo cp -p "$unit.service" "$work/service"
-sudo sed -i 's|^ExecStart=.*|ExecStart=/usr/bin/true|' "$unit.service"
-reject_migration '原服务单元内容不符'
-sudo systemctl daemon-reload
-sudo cp -p "$work/service" "$unit.service"
-reject_migration '原服务加载状态不符，启动命令已变化'
+for change in 's|^ExecStart=.*|ExecStart=/usr/bin/true|' 's|^ExecStart=|ExecStart=:|' 's|-n .lock|"-n .lock"|' ; do
+  sudo sed -i "$change" "$unit.service"
+  reject_migration '原服务单元内容不符'
+  sudo systemctl daemon-reload
+  sudo cp -p "$work/service" "$unit.service"
+  reject_migration '原服务加载状态不符，启动命令已变化'
+done
 sudo install -d -m 755 "$unit.service.d"
 printf '[Service]\nTimeoutStartSec=241\n' | sudo tee "$unit.service.d/test.conf" >/dev/null
 sudo systemctl daemon-reload

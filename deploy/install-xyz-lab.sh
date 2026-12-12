@@ -129,17 +129,29 @@ EOF
 
 # 单元文件匹配不足以证明 systemd 正在使用它，还需排除覆盖、未重载或已停用。
 check_unit() {
-  local path=$1 template=$2 property info cmd loaded
+  local path=$1 template=$2 property info cmd loaded object header arg
+  local argv=()
   local expected=(LoadState=loaded "FragmentPath=$path" DropInPaths= NeedDaemonReload=no)
   local fields=()
   cmp -s "$template" "$path" || fail '原服务单元内容不符，未修改'
   if [[ $path == *.service ]]; then
     expected+=(User=xyz-io-lab DynamicUser=yes WorkingDirectory=/var/lib/xyz-io-lab)
     # 还原旧时间戳时 NeedDaemonReload 可能为 no，另核对内存里唯一的启动命令。
+    # ExecStartEx 保留参数边界与执行标志。模板的命令只含固定路径和无空格参数。
     cmd=$(sed -n 's/^ExecStart=//p' "$template")
-    loaded=$(systemctl show "${path##*/}" --property=ExecStart --value) || fail '无法核实原服务启动命令'
-    [[ -n $cmd && $loaded == "{ path=/usr/bin/flock ; argv[]=$cmd ; ignore_errors=no ; "* &&
-      ${loaded#*"argv[]="} != *"argv[]="* ]] || fail '原服务加载状态不符，启动命令已变化，未修改'
+    read -r -a argv <<<"$cmd"
+    object=${path##*/}
+    object=${object//-/_2d}
+    object=/org/freedesktop/systemd1/unit/${object//./_2e}
+    loaded=$(busctl --system get-property org.freedesktop.systemd1 "$object" org.freedesktop.systemd1.Service \
+      ExecStartEx ExecConditionEx ExecStartPreEx ExecStartPostEx) || fail '无法核实原服务启动命令'
+    header='a(sasasttttuii) 1 "/usr/bin/flock" '"${#argv[@]}"
+    for arg in "${argv[@]}"; do header+=" \"$arg\""; done
+    header+=' 0 '
+    # 仅忽略启动/结束时间、进程号和退出状态，不接受额外命令或身份标志。
+    [[ ${loaded%%$'\n'*} == "$header"* &&
+      ${loaded#*$'\n'} == $'a(sasasttttuii) 0\na(sasasttttuii) 0\na(sasasttttuii) 0' ]] ||
+      fail '原服务加载状态不符，启动命令已变化，未修改'
   fi
   if [[ $path != "$unit.service" ]]; then expected+=(UnitFileState=enabled ActiveState=active); fi
   for property in "${expected[@]}"; do fields+=("--property=${property%%=*}"); done
