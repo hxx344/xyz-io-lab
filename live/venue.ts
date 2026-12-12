@@ -51,7 +51,9 @@ export function freeBalance(raw: unknown) {
   return formatUnits(total - hold);
 }
 
-export function capacity(raw: unknown, user: string, dex: Dex): Capacity {
+export type MarginMode = 'cross' | 'isolated';
+export type ActiveCapacity = Capacity & {mode: MarginMode};
+export function capacity(raw: unknown, user: string, dex: Dex): ActiveCapacity {
   const data = record(raw);
   check(account(data.user) === user && data.coin === coin(dex), 'CAPACITY_IDENTITY');
   const setting = record(data.leverage);
@@ -61,22 +63,31 @@ export function capacity(raw: unknown, user: string, dex: Dex): Capacity {
     check(values.length === 2, 'CAPACITY_SHAPE');
     return [decimal(values[0]), decimal(values[1])];
   };
-  return { leverage: integer(setting.value, 1), markPx: decimal(data.markPx),
+  return { mode: setting.type, leverage: integer(setting.value, 1), markPx: decimal(data.markPx),
     availableToTrade: pair(data.availableToTrade), maxTradeSzs: pair(data.maxTradeSzs) };
 }
 
-export async function availability(info: Info, user: string) {
+export const active = async (info: Info, user: string, dex: Dex) =>
+  capacity(await info({ type: 'activeAssetData', user, coin: coin(dex) }), user, dex);
+
+// 此检查只提供修改设置前的可行性判断，不能为真实委托放宽杠杆约束。
+export async function preflightAvailability(info: Info, user: string) {
   const [mode, spot, quota, limits] = await Promise.all([
     info({ type: 'userAbstraction', user }), info({ type: 'spotClearinghouseState', user }),
     info({ type: 'userRateLimit', user }),
-    parallel(async dex => capacity(await info({ type: 'activeAssetData', user, coin: coin(dex) }), user, dex)),
+    parallel(dex => active(info, user, dex)),
   ]);
   check(mode === 'unifiedAccount', 'UNIFIED_REQUIRED');
   const q = record(quota);
   // 预留撤单、过期请求和独立的只减仓额度，不调用预购请求或账户配置动作。
   check(integer(q.nRequestsCap) - integer(q.nRequestsUsed) + integer(q.nRequestsSurplus ?? 0) >= 80, 'LOW_REQUEST_BUDGET');
-  check(dexes.every(d => limits[d].leverage === 1), 'LEVERAGE_NOT_ONE');
   return { freeUsdc: freeBalance(spot), capacity: limits };
+}
+
+export async function availability(info: Info, user: string) {
+  const funds = await preflightAvailability(info, user);
+  check(dexes.every(d => funds.capacity[d].leverage === 1), 'LEVERAGE_NOT_ONE');
+  return funds;
 }
 
 export function position(state: unknown, orders: unknown, dex: Dex, now: number, entry: boolean): Position {

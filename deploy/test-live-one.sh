@@ -79,7 +79,8 @@ for (const name of ['success','bad','pre','main','rev','corrupt','tamper']) {
           if (readable) throw Error('file isolation');
         }
         const sim=simulator({after:()=>{}});
-        ${name==='pre'?'sim.state.leverage=2;':''}
+        ${name==='pre'?'sim.state.open=true;':''}
+        ${name==='success'?"sim.state.settings={xyz:{type:'cross',value:2},io:{type:'isolated',value:3}};":''}
         const a=sim.args();
         const trace=a.trace;
       `);
@@ -115,7 +116,7 @@ sudo install -m 600 "$work/accounts.env" "$account"
 sudo stat -c 'fixture account uid=%u mode=%a links=%h bytes=%s' "$account"
 install_key() { sudo install -m 600 -o trading-platform-dex "$work/$1.json" "$cred"; }
 install_key test
-invoke() { sudo bash "$work/$1.sh" --nvda-one "$(cat "$work/${2:-receiver}")" >"$work/out" 2>&1; }
+invoke() { sudo bash "$work/$1.sh" --nvda-one-1x "$(cat "$work/${2:-receiver}")" >"$work/out" 2>&1; }
 expect() {
   if grep -F -- "$1" "$work/out" >/dev/null; then return; else
     [[ $? == 1 ]] || { echo 'grep failed'; exit 1; }
@@ -143,6 +144,13 @@ blocked() {
   expect "$2"
   absent grep -F -f "$work/seed" "$work/out"
 }
+# 旧参数不包含修改杠杆的授权，必须在启动服务和导入前拒绝。
+if sudo bash "$work/success.sh" --nvda-one "$(cat "$work/receiver")" >"$work/out" 2>&1; then
+  echo 'legacy flag accepted'; exit 1
+fi
+expect '仅支持原机 root 明确授权'
+sudo test ! -e "$guard"
+sudo test ! -e "$state"
 blocked tamper '程序文件校验失败'
 sudo test ! -e "$guard/imported"
 sudo systemctl start trading-platform-dex.service
@@ -158,9 +166,10 @@ sudo test ! -e "$state-bad/claimed"
 
 # 公开账户预检失败不得打开私钥，连文件都不存在时也应显示原来的公开预检原因。
 sudo mv "$cred" "$cred.unavailable"
-blocked pre LEVERAGE_NOT_ONE
+blocked pre NOT_FLAT
 sudo test ! -e "$guard-pre/imported"
 sudo test ! -e "$state-pre/key-ready"
+sudo test ! -e "$state-pre/one-x.json"
 
 # 所有权和格式检查通过后，损坏的内容和主密钥也消耗本次导入。再换正确文件仍须锁止。
 printf 'invalid' | sudo tee "$cred" >/dev/null
@@ -190,20 +199,35 @@ sudo touch /run/xyz-resume-test
 if wait "$pid"; then echo 'revocation bypass'; exit 1; fi
 case_name=rev expect SOURCE_REVOKED
 sudo test ! -e "$state-rev/claimed"
+sudo test ! -e "$state-rev/one-x.json"
 blocked rev IMPORT_STATE_UNVERIFIED
 [[ $(sudo stat -c %s "$state-rev/starts") == 1 ]]
 
 invoke success || { expect '"status":"FLAT"'; echo 'synthetic one-shot failed'; exit 1; }
-node --input-type=module - "$work/out" <<'JS'
+sudo "$app/node" --input-type=module - "$work/out" "$state" <<'JS'
 import {readFileSync} from 'node:fs';
 const r=JSON.parse(readFileSync(process.argv[2],'utf8'));
-if (!/^[0-9a-f]{64}$/.test(r.receipt)||r.status!=='FLAT'||r.fillCount!==4||r.ms.batches.length!==2||r.ms.batches[0].xyzFirstFill===null)throw Error('end-to-end');
+const state=name=>readFileSync(process.argv[3]+'/'+name,'utf8');
+const setup=JSON.parse(state('one-x.json'));
+if (!/^[0-9a-f]{64}$/.test(r.receipt)||r.status!=='FLAT'||r.fillCount!==4||
+    r.ms.batches.length!==2||r.ms.batches[0].type!=='entry'||r.ms.batches[1].type!=='reduceOnly'||
+    r.ms.batches[0].xyzFirstFill===null)throw Error('end-to-end');
+if (r.ms.leverage.length!==2||setup.verified!==true||setup.actions.length!==2||
+    setup.identity!==state('claimed'))throw Error('leverage journal');
+for (const [dex,mode,asset,prior] of [['xyz','cross',130001,2],['io','isolated',120001,3]]) {
+  const timing=r.ms.leverage.find(v=>v.dex===dex);
+  const action=setup.actions.find(v=>v.dex===dex);
+  if (timing?.mode!==mode||timing.confirmed1x!==true||timing.submitted!==true||
+      timing.skipped!==false||timing.rejected!==false)throw Error('leverage report');
+  if (action?.mode!==mode||action.asset!==asset||action.prior!==prior||
+      action.status!=='verified'||action.readback!==1)throw Error('leverage verification');
+}
 JS
 absent grep -E '0x[0-9a-f]{32}' "$work/out"
 sudo cmp -s "$work/out" "$guard/outcome"
 [[ $(sudo stat -c '%u:%a' "$guard") == 0:700 && $(sudo stat -c '%u:%a:%h' "$guard/imported") == 0:600:1 ]]
-[[ $(sudo stat -c '%a' "$state/claimed") == 600 ]]
-snapshot() { sudo sha256sum "$state/intent.json" "$state/claimed" "$state/result.json" "$state/starts" "$guard/outcome" "$guard/verified" "$box"; }
+[[ $(sudo stat -c '%a' "$state/claimed") == 600 && $(sudo stat -c '%a:%h' "$state/one-x.json") == 600:1 ]]
+snapshot() { sudo sha256sum "$state/one-x.json" "$state/intent.json" "$state/claimed" "$state/result.json" "$state/starts" "$guard/outcome" "$guard/verified" "$box"; }
 saved=$(snapshot)
 sudo mv "$cred" "$cred.saved"
 sudo mv "$account" "$account.saved"

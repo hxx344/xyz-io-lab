@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 
 export const liveFiles = [
-  'broker', 'common', 'engine', 'import', 'ledger', 'network', 'receipt', 'reconcile', 'report',
+  'broker', 'common', 'engine', 'import', 'ledger', 'network', 'onex', 'receipt', 'reconcile', 'report',
   'secp256k1', 'sign', 'sizing', 'venue', 'worker',
 ] as const;
 export function livePackage(read = (path: string) => readFileSync(path, 'utf8').replaceAll('\r\n', '\n')) {

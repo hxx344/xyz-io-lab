@@ -15,10 +15,11 @@ type Cancel = Pick<WireOrder, 'asset' | 'cloid'>;
 type Value = string | boolean | number | Value[] | { [key: string]: Value };
 
 // Only the MessagePack subset used by the actions below. Preserve insertion order.
-// Asset IDs are the only integers in these maps, and always need uint32.
+// The only integers are fixed leverage 1 (positive fixint) and HIP-3 IDs (uint32).
 function pack(value: Value): Buffer {
   if (typeof value === 'boolean') return Buffer.of(value ? 0xc3 : 0xc2);
   if (typeof value === 'number') {
+    if (value === 1) return Buffer.of(1);
     const bytes = Buffer.alloc(5);
     bytes[0] = 0xce;
     bytes.writeUInt32BE(value, 1);
@@ -68,11 +69,16 @@ function encodeBatch<T, U>(items: readonly T[], encode: (item: T) => U): U[] {
   throw new RangeError('批次数量无效');
 }
 
-// The caller binds the actual XYZ/IO asset IDs and verifies ownership of each cloid.
+// The caller binds the actual XYZ/IO asset IDs.
+function checkAsset(asset: number): void {
+  if (!Number.isSafeInteger(asset) || asset < 110_000 || asset >= 100_000_000) throw new RangeError('HIP-3 资产编号无效');
+}
+
+// The caller verifies ownership of each cloid.
 function reference(item: Cancel): Cancel {
   if (!item || typeof item !== 'object') throw new TypeError('订单引用无效');
   const { asset, cloid } = item;
-  if (!Number.isSafeInteger(asset) || asset < 110_000 || asset >= 100_000_000) throw new RangeError('HIP-3 资产编号无效');
+  checkAsset(asset);
   if (typeof cloid !== 'string' || !/^0x[0-9a-f]{32}$/.test(cloid)) throw new TypeError('订单编号无效');
   return { asset, cloid };
 }
@@ -105,4 +111,10 @@ export function signedCancel(cancels: readonly Cancel[], nonce: number, expiresA
   const refs = encodeBatch(cancels, reference);
   if (refs.length === 2 && refs[0].cloid === refs[1].cloid) throw new RangeError('撤单编号重复');
   return signed({ type: 'cancelByCloid', cancels: refs }, nonce, expiresAfter, key);
+}
+
+export function signedOneX(asset: number, isCross: boolean, nonce: number, expiresAfter: number, key: string): object {
+  checkAsset(asset);
+  if (typeof isCross !== 'boolean') throw new TypeError('保证金模式无效');
+  return signed({ type: 'updateLeverage', asset, isCross, leverage: 1 }, nonce, expiresAfter, key);
 }

@@ -26,7 +26,15 @@ export function summary(r: LiveResult) {
   const first = (n: MarkName) => r.trace.find(m => m.name === n);
   const last = (n: MarkName) => r.trace.findLast(m => m.name === n);
   const diff = (a?: Mark, b?: Mark) => a && b && b.us >= a.us ? (b.us - a.us) / 1000 : null;
-  const batches = r.trace.filter(m => m.name === 'dispatch').map(start => {
+  const leverage = r.trace.filter(m => m.name === 'oneXCross' || m.name === 'oneXIsolated').map(setting => {
+    const find = (n: MarkName) => r.trace.find(m => m.seq === setting.seq && m.name === n);
+    const send = find('dispatch');
+    return { dex: setting.dex, mode: setting.name === 'oneXCross' ? 'cross' : 'isolated',
+      skipped: !!find('oneXSkipped'), submitted: !!send, rejected: !!find('oneXRejected'),
+      ackMs: diff(send, find('ack')), readbackMs: diff(send, find('oneXReadback')),
+      confirmed1x: !!find('oneXFinal') };
+  });
+  const batches = r.trace.filter(m => m.name === 'dispatch' && m.seq >= 1 && m.seq <= 21).map(start => {
     const seq = start.seq;
     const marks = r.trace.filter(m => m.seq === seq);
     const find = (n: MarkName) => marks.find(m => m.name === n);
@@ -60,5 +68,5 @@ export function summary(r: LiveResult) {
   return { ...outcome, ms: { startupToFlat: diff(first('start'), last('flat')),
     preflight: diff(first('preflightStart'), first('preflightEnd')),
     signerHandoff: diff(first('preflightEnd'), first('keyReady')),
-    entryDispatchToFlat: diff(r.trace.find(m => m.name === 'dispatch' && m.seq === 1), last('flat')), batches } };
+    entryDispatchToFlat: diff(r.trace.find(m => m.name === 'dispatch' && m.seq === 1), last('flat')), leverage, batches } };
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { addressOf, signedCancel, signedOrders, type WireOrder } from '../live/sign.ts';
+import { addressOf, signedCancel, signedOneX, signedOrders, type WireOrder } from '../live/sign.ts';
 import { signDigest } from '../live/secp256k1.ts';
 
 // Public example from hyperliquid-python-sdk/tests/signing_test.py. No funded key.
@@ -91,6 +91,36 @@ test('撤销只编码 asset 和 cloid，主网签名绑定有效期', () => {
   }
 });
 
+test('1 倍设置按 SDK 字段顺序签名，全仓和逐仓均使用单字节杠杆值', () => {
+  // Independently encoded with Python msgpack and signed as above.
+  for (const { asset, isCross, signature } of [
+    {
+      asset: 110_000, isCross: true,
+      signature: {
+        r: '0x41dbdae919111a37de22266a0908051c68cf6948b1782d375c70f7cb162add23',
+        s: '0x73319158e7b330c5e9e6b0d8594dc20e38bfce8b27b8b8dae1474a6392cb65d2',
+        v: 27,
+      },
+    },
+    {
+      asset: 99_999_999, isCross: false,
+      signature: {
+        r: '0xc3b5fdb3e3e84642357560121f547b6a9d335ba8b9b14a34b75d0bd91d60f5c7',
+        s: '0x3228af576a539069775842e7026f9207c6aa14235bcfd303e4a0bc19fe779c75',
+        v: 27,
+      },
+    },
+  ]) {
+    assert.deepEqual(signedOneX(asset, isCross, nonce, expiresAfter, key), {
+      action: { type: 'updateLeverage', asset, isCross, leverage: 1 },
+      nonce, expiresAfter, signature,
+    });
+  }
+  for (const bad of [0, 1, 'false', 'cross', null, undefined, {}]) {
+    assert.throws(() => signedOneX(left.asset, bad as boolean, nonce, expiresAfter, key), TypeError);
+  }
+});
+
 test('拒绝单腿开仓、混合开平、重复腿、同向或不等量开仓及畸形批次', () => {
   for (const orders of [
     [], [left], [left, right, close], [close, right], [left, { ...right, reduceOnly: true }],
@@ -100,9 +130,10 @@ test('拒绝单腿开仓、混合开平、重复腿、同向或不等量开仓�
 });
 
 test('拒绝非 HIP-3 编号、非规范十进制、错误标志和格式不符的 cloid', () => {
-  for (const asset of [1, 100000, 109999, 100000010, 110000.5, NaN, Infinity]) {
+  for (const asset of [1, 100000, 109999, 100000000, 100000010, 110000.5, NaN, Infinity]) {
     assert.throws(() => sign([{ ...close, asset }]));
     assert.throws(() => signedCancel([{ ...left, asset }], nonce, expiresAfter, key));
+    assert.throws(() => signedOneX(asset, true, nonce, expiresAfter, key), RangeError);
   }
   for (const cloid of ['', left.cloid.slice(2), left.cloid + '0', left.cloid.replace('a', 'A'), left.cloid + '\n']) {
     assert.throws(() => sign([{ ...close, cloid }]));
@@ -123,9 +154,14 @@ test('拒绝无效时间和密钥，报错不带调用参数', () => {
   ]) {
     assert.throws(() => signedOrders([left, right], n, expiry, key));
     assert.throws(() => signedCancel([left], n, expiry, key));
+    assert.throws(() => signedOneX(left.asset, false, n, expiry, key));
   }
   for (const bad of ['invalid-key-sentinel', key + '\n', '0'.repeat(64), 'f'.repeat(64)]) {
-    for (const call of [() => addressOf(bad), () => signedOrders([close], nonce, expiresAfter, bad)]) {
+    for (const call of [
+      () => addressOf(bad),
+      () => signedOrders([close], nonce, expiresAfter, bad),
+      () => signedOneX(left.asset, true, nonce, expiresAfter, bad),
+    ]) {
       assert.throws(call, (error: Error) => error instanceof TypeError && !error.message.includes(bad));
     }
   }

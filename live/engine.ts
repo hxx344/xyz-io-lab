@@ -3,6 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { both, check, codeOf, coin, dexes, Trace, type Group, type Intent, type Item, type LiveResult } from './common.ts';
 import { digest, type Ledger } from './ledger.ts';
 import { books, exitBook, sample, waitPair, warmStream, type Sample, type Transport } from './network.ts';
+import { nextSetupNonce, setOneX, type InitialSettings } from './onex.ts';
 import { full, inspect, receipts, type Proof } from './reconcile.ts';
 import { addressOf, signedCancel, signedOrders } from './sign.ts';
 import { formatUnits, fromEntryFill, planEntry, planExit, type Dex, type Planned } from './sizing.ts';
@@ -11,6 +12,7 @@ import { agentExpiry, availability, avoidFunding, funding, markets, positions, q
 export type Run = {
   user: string; key: string; ledger: Ledger; transport: Transport; trace: Trace;
   authorize: () => Promise<void>; delay?: (ms: number) => Promise<void>;
+  oneX?: InitialSettings;
   prepared?: { user: string; agent: string; meta: Awaited<ReturnType<typeof markets>>; validUntil: number; checkedAt: number };
 };
 
@@ -27,6 +29,7 @@ export async function execute(run: Run): Promise<LiveResult> {
   trace.once('start', 0);
   let state: Intent | undefined;
   let validUntil = 0;
+  let setupNonce = 0;
   let proof: Proof | undefined;
   let paid: bigint | undefined;
   let consumed = false;
@@ -38,7 +41,7 @@ export async function execute(run: Run): Promise<LiveResult> {
   function result(status: LiveResult['status'], reason: string): LiveResult {
     const certain = proof?.flat && state?.done && status !== 'ATTENTION';
     return {
-      status, reason, consumed, halt: state?.halt ?? consumed,
+      status, reason, consumed, halt: status === 'ATTENTION' || (state?.halt ?? consumed),
       netUsdc: certain && proof?.accounting && paid !== undefined ? formatUnits(proof!.pnl - proof!.fee + paid) : null,
       feeUsdc: certain ? formatUnits(proof!.fee) : null, fundingUsdc: certain && paid !== undefined ? formatUnits(paid) : null,
       capUsdc: state?.cap ?? null, qty: state?.groups[0]?.orders[0]?.size ?? null,
@@ -60,7 +63,8 @@ export async function execute(run: Run): Promise<LiveResult> {
     const seq = s.groups.length + 1, first = kind === 'entry';
     check(first ? !consumed && !s.halt && seq === 1 : consumed && seq > 1, 'ENTRY_LOCK');
     check(!s.done && seq <= 21 && (kind !== 'exit' || orders.every(o => o.reduceOnly)), 'NO_MORE_WRITES');
-    const nonce = Math.max(Date.now(), (s.groups.at(-1)?.nonce ?? 0) + 1);
+    const nonce = first && setupNonce ? await nextSetupNonce(setupNonce)
+      : Math.max(Date.now(), (s.groups.at(-1)?.nonce ?? 0) + 1);
     const expiresAfter = nonce + 5000;
     const g: Group = { seq, kind, orders, nonce, expiresAfter, canceledSeq };
     trace.mark('signStart', seq);
@@ -125,6 +129,12 @@ export async function execute(run: Run): Promise<LiveResult> {
       avoidFunding(fresh);
       const [funds, baseline] = await Promise.all([availability(t.info, user), positions(t.info, user, Date.now, true),
         quiet(t.info, user, fresh - 5000)]);
+      if (run.oneX) {
+        for (const d of dexes) {
+          check(funds.capacity[d].mode === run.oneX[d].mode, 'MARGIN_MODE_CHANGED');
+          trace.once('oneXFinal', d === 'xyz' ? 101 : 102, d);
+        }
+      }
       trace.mark('checkEnd', 1);
       await guard(1);
       const data = sample(t.feed);
@@ -138,6 +148,8 @@ export async function execute(run: Run): Promise<LiveResult> {
         continue;
       }
       check(!t.budget?.waitFor(320), 'LOW_IP_BUDGET');
+      // 为撤单和只减仓保留完整恢复时间，设置、预检和等待盘口均计入运行时长。
+      if (run.oneX) check(trace.stamp().us < 55_000_000 && Date.now() + 105_000 < validUntil, 'SETUP_TOO_SLOW');
       for (const d of dexes) trace.mark('book', 1, d, data[d].data.time, data[d].stamp);
       trace.mark('decision', 1);
       const s: Intent = state = { version: 1, identity, markets: meta, at: Date.now(), cap: plan.cap,
@@ -213,7 +225,7 @@ export async function execute(run: Run): Promise<LiveResult> {
   async function recover(s: Intent): Promise<LiveResult> {
     let reason = 'RECONCILE_LIMIT';
     // 意图可早于发送，绝不重发。先撤本轮余单，再为下一组查证和终态复查留足额度。
-    const deadline = Math.min(started + 105_000, performance.now() + 92_000);
+    const deadline = Math.min(started + (run.oneX ? 150_000 : 105_000), performance.now() + 92_000);
     for (let turn = 0; turn < 12 && performance.now() < deadline; turn++) {
       try {
         for (const g of s.groups.slice()) {
@@ -282,6 +294,7 @@ export async function execute(run: Run): Promise<LiveResult> {
     consumed = ledger.taken();
     state = ledger.read();
     if (state?.done) return result('LOCKED', 'ALREADY_FINISHED');
+    check(!!state || !ledger.setupTaken(), 'SETUP_LOCKED');
     const agent = addressOf(key).toLowerCase();
     const identity = digest(user + '/' + agent);
     check(!state || state.identity === identity, 'ACCOUNT_CHANGED');
@@ -291,6 +304,9 @@ export async function execute(run: Run): Promise<LiveResult> {
     const [meta, expiry] = prior ? [prior.meta, prior.validUntil] :
       await Promise.all([markets(t.info), agentExpiry(t.info, user, agent, Date.now)]);
     validUntil = expiry;
+    if (!state && run.oneX) {
+      setupNonce = await setOneX({ identity, user, key, settings: run.oneX, meta, t, trace, ledger, guard, requireClock, delay });
+    }
     if (!state) state = await enter(identity, meta);
     else check(sameMarkets(meta, state.markets), 'MARKETS_CHANGED');
     return await recover(state);
@@ -298,6 +314,9 @@ export async function execute(run: Run): Promise<LiveResult> {
     try { consumed = consumed || ledger.taken(); } catch { consumed = true; }
     trace.mark('review');
     recordEvidence();
-    return result(consumed ? 'ATTENTION' : 'BLOCKED', codeOf(e));
+    // consumed 只代表开仓意图。一次性导入或配置不明同样停止，不能按未开仓自动重跑。
+    let stopped = consumed || !!run.oneX;
+    try { stopped ||= ledger.setupTaken(); } catch { stopped = true; }
+    return result(stopped ? 'ATTENTION' : 'BLOCKED', codeOf(e));
   }
 }

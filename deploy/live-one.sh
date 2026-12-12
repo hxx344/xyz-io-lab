@@ -5,8 +5,8 @@ umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset NODE_OPTIONS NODE_PATH NODE_EXTRA_CA_CERTS NODE_TLS_REJECT_UNAUTHORIZED
 fail() { printf '%s\n' "$1" >&2; exit 1; }
-[[ $EUID == 0 && -d /run/systemd/system && $# == 2 && $1 == --nvda-one && $2 =~ ^[a-zA-Z0-9_-]{43}$ ]] ||
-  fail '仅支持原机 root 终端手动启动一次 NVDA 测时'
+[[ $EUID == 0 && -d /run/systemd/system && $# == 2 && $1 == --nvda-one-1x && $2 =~ ^[a-zA-Z0-9_-]{43}$ ]] ||
+  fail '仅支持原机 root 明确授权 NVDA 保留保证金模式设置 1 倍并测时一次'
 [[ -x /usr/bin/systemd-run && -x /usr/bin/pgrep ]] || fail '缺少 systemd-run 或 pgrep，未发单'
 [[ -d /opt/xyz-io-lab && ! -L /opt/xyz-io-lab && $(stat -c '%u:%a' /opt/xyz-io-lab) == 0:755 ]] ||
   fail '未找到原机原型目录，未发单'

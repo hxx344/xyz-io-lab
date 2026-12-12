@@ -15,6 +15,11 @@ type Send = {
   action: { type: 'order'; orders: Wire[] } | { type: 'cancelByCloid'; cancels: {asset:number;cloid:string}[] };
   nonce: number; expiresAfter: number;
 };
+type Setting = { type: 'cross' | 'isolated'; value: number };
+type Change = {
+  action: { type: 'updateLeverage'; asset: number; isCross: boolean; leverage: number };
+  nonce: number; expiresAfter: number;
+};
 type Outcome = 'both' | 'miss' | 'one' | 'partial' | 'resting' | 'double' | 'rejectExit';
 
 export function simulator(t: TestContext) {
@@ -31,12 +36,14 @@ export function simulator(t: TestContext) {
   const user = '0x' + '1'.repeat(40);
   const key = '0x' + randomBytes(32).toString('hex');
   const agent = addressOf(key).toLowerCase();
-  const calls: Send[] = [], fills: Fill[] = [];
+  const calls: Send[] = [], changes: Change[] = [], fills: Fill[] = [];
   const state = {
     mode: 'both' as Outcome, loseAck: false, noPush: false, unknown: false, loss: false, open: false,
     low: false, stale: false, late: 0, auth: true, leverage: 1, cap: 950, wrongCoin: false, fundingFail: false,
+    settings: {} as Partial<Record<Dex, Setting>>,
     canceled: false, delayLedger: false, beforeHistory: false,
   };
+  const setting = (d: Dex): Setting => state.settings[d] ?? { type: 'cross', value: state.leverage };
   const positions = both(() => 0n);
   const statuses = new Map<string, any>();
   let trace = new Trace();
@@ -61,8 +68,11 @@ export function simulator(t: TestContext) {
       case 'userRole': return req.user === user ? { role:'user' } : { role: 'agent', data: { user: state.auth ? user : '0x' + '3'.repeat(40) } };
       case 'extraAgents': return [{ address: agent, validUntil: Date.now() + 600000 }];
       case 'userAbstraction': return 'unifiedAccount';
-      case 'activeAssetData': return { user, coin: req.coin, markPx: '120.5', leverage: { type: 'cross', value: state.leverage },
-        availableToTrade: ['1000.0000000001', '1000'], maxTradeSzs: ['5', '5'] };
+      case 'activeAssetData': {
+        if (req.coin !== coin('xyz') && req.coin !== coin('io')) throw Error('unexpected asset');
+        return { user, coin: req.coin, markPx: '120.5', leverage: { ...setting(req.coin === coin('xyz') ? 'xyz' : 'io') },
+          availableToTrade: ['1000.0000000001', '1000'], maxTradeSzs: ['5', '5'] };
+      }
       case 'userRateLimit': return { nRequestsUsed: 400, nRequestsCap: state.low ? 407 : 2000, nRequestsSurplus: 0 };
       case 'spotClearinghouseState': return { balances: [{ coin: 'USDC', token: 0, total: String(state.cap), hold: '5' }] };
       case 'clearinghouseState': return {
@@ -86,8 +96,20 @@ export function simulator(t: TestContext) {
     }
   };
   const exchange = async (data: object, seq: number) => {
-    const raw = data as Send;
+    const raw = data as Send | Change;
     const { action, nonce, expiresAfter } = raw;
+    if (action.type === 'updateLeverage') {
+      const { asset, isCross, leverage } = action;
+      if (asset !== 130001 && asset !== 120001) throw Error('unexpected asset');
+      const d = asset === 130001 ? 'xyz' : 'io';
+      const { type } = setting(d);
+      if (isCross !== (type === 'cross') || leverage !== 1) throw Error('unexpected leverage change');
+      changes.push({ action: { type: action.type, asset, isCross, leverage }, nonce, expiresAfter });
+      trace.mark('dispatch', seq);
+      state.settings[d] = { type, value: leverage };
+      trace.mark('ack', seq);
+      return { status: 'ok', response: { type: 'default' } };
+    }
     // 不保存签名。模拟传输点重新开账本，应已持久记录所有客户编号。
     if (!ledger.taken() || ledger.read()?.groups.at(-1)?.nonce !== nonce) state.beforeHistory = true;
     calls.push({ action, nonce, expiresAfter });
@@ -140,6 +162,6 @@ export function simulator(t: TestContext) {
     return { user, key, ledger, trace, authorize: async () => {}, delay: async () => {},
       transport: { info, exchange, feed: stream.feed } };
   }
-  return { state, args, run: () => execute(args()), dir, user, fills, positions, statuses, calls, connect, ledger,
+  return { state, args, run: () => execute(args()), dir, user, fills, positions, statuses, calls, changes, connect, ledger,
     orders: () => calls.flatMap(c => c.action.type === 'order' ? [c.action.orders] : []) };
 }

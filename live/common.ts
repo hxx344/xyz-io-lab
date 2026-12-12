@@ -46,6 +46,7 @@ export type Fill = {
 export type Position = { time: number; qty: bigint; open: string[]; unavailable?: true };
 export type BookStamp = { at: number; us: number };
 export const markNames = [
+  'oneXCross', 'oneXIsolated', 'oneXReadback', 'oneXSkipped', 'oneXFinal', 'oneXRejected',
   'start', 'preflightStart', 'preflightEnd', 'keyReady', 'streamOpen', 'snapshot', 'book', 'httpBook', 'fillAnchor', 'checkStart', 'checkEnd', 'decision', 'guard',
   'signStart', 'signed', 'persistStart', 'persisted', 'dispatch', 'socket', 'reused', 'lookup',
   'connected', 'tls', 'flushed', 'headers', 'ack', 'uncertain', 'fillPush', 'orderConfirmed',

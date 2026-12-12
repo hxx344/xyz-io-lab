@@ -2,10 +2,10 @@
 import { createInterface } from 'node:readline';
 import { realpathSync } from 'node:fs';
 import { account, check, codeOf, record, Trace, type LiveResult } from './common.ts';
-import { agentExpiry, availability, avoidFunding, markets, positions, quiet } from './venue.ts';
+import { agentExpiry, preflightAvailability, avoidFunding, markets, positions, quiet } from './venue.ts';
 import { addressOf } from './sign.ts';
 import { execute } from './engine.ts';
-import { planEntry } from './sizing.ts';
+import { screenOneX } from './onex.ts';
 import { books, waitPair, warmStream } from './network.ts';
 import { journal } from './ledger.ts';
 import { client, connect } from './network.ts';
@@ -29,10 +29,10 @@ async function worker() {
   const auth = record(JSON.parse(await read()));
   const user = account(auth.user);
   const ledger = journal('.');
-  check(!ledger.taken(), 'EXISTING_INTENT');
+  check(!ledger.taken() && !ledger.setupTaken(), 'EXISTING_INTENT');
   const trace = new Trace();
   trace.mark('start');
-  let id = 0;
+  let id = 0, importStarted = false;
   async function authorize() {
     const request = 'CHECK ' + (++id);
     process.stdout.write(request + '\n');
@@ -47,12 +47,13 @@ async function worker() {
       avoidFunding(Date.now());
       trace.mark('preflightStart');
       const checkedAt = Date.now();
-      const [meta, funds] = await Promise.all([markets(http.info), availability(http.info, user),
+      const [meta, funds] = await Promise.all([markets(http.info), preflightAvailability(http.info, user),
         quiet(http.info, user, Date.now() - 5000), positions(http.info, user, Date.now, true), warmStream(socket.feed)]);
       const pair = await waitPair(socket.feed);
       avoidFunding(Date.now());
-      planEntry({ now: Date.now(), markets: meta, books: books(pair), ...funds });
+      const oneX = screenOneX({ now: Date.now(), markets: meta, books: books(pair), ...funds });
       trace.mark('preflightEnd');
+      importStarted = true;
       process.stdout.write('AGENT\n');
       const agent = account(record(JSON.parse(await read())).agent);
       const validUntil = await agentExpiry(http.info, user, agent, Date.now);
@@ -62,11 +63,12 @@ async function worker() {
       trace.mark('keyReady');
       // KEY_READY
       await authorize();
-      result = await execute({ user, key, ledger, trace, authorize, prepared: { user, agent, meta, validUntil, checkedAt },
+      result = await execute({ user, key, ledger, trace, authorize, oneX, prepared: { user, agent, meta, validUntil, checkedAt },
         transport: { ...http, feed: socket.feed } });
     } catch (e) {
       const taken = ledger.taken();
-      result = { status: taken ? 'ATTENTION' : 'BLOCKED', reason: codeOf(e), consumed: taken, halt: taken, trace: trace.marks,
+      const stop = importStarted || taken || ledger.setupTaken();
+      result = { status: stop ? 'ATTENTION' : 'BLOCKED', reason: codeOf(e), consumed: taken, halt: stop, trace: trace.marks,
         capUsdc: null, qty: null, netUsdc: null, feeUsdc: null, fundingUsdc: null, fillCount: 0, entryFills: 0, exitFills: 0 };
     }
     result = safeResult(result);

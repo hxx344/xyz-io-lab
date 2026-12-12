@@ -5,6 +5,8 @@ import { check, dexes, integer, record, type Intent, type LiveResult, type Trace
 
 export type Ledger = {
   taken(): boolean;
+  setupTaken(): boolean;
+  saveSetup(state: { identity: string; actions: object[]; verified: boolean }): void;
   read(): Intent | undefined;
   save(state: Intent, first: boolean): void;
   trace(t: Trace): void;
@@ -42,8 +44,20 @@ export function journal(dir: string): Ledger {
   }
   const text = (name: string) => readFileSync(join(dir, name), 'utf8');
   const taken = () => has('claimed') || has('intent.json');
+  const setupTaken = () => has('one-x.json');
+  let setup: string | undefined, verifiedIdentity: string | undefined;
   return {
-    taken,
+    taken, setupTaken,
+    saveSetup(state) {
+      check(!taken() && !verifiedIdentity && state.actions.length >= 1 && state.actions.length <= 2, 'SETUP_LOCKED');
+      if (setup === undefined) check(!setupTaken(), 'SETUP_LOCKED');
+      else check(setupTaken() && text('one-x.json') === setup, 'SETUP_CHANGED');
+      const json = JSON.stringify(state);
+      durable(dir, 'one-x.json', json, setup === undefined);
+      check(setupTaken() && text('one-x.json') === json, 'SETUP_CHANGED');
+      setup = json;
+      if (state.verified) verifiedIdentity = state.identity;
+    },
     read() {
       if (!taken()) return;
       check(has('claimed') && has('intent.json'), 'PARTIAL_JOURNAL');
@@ -87,6 +101,9 @@ export function journal(dir: string): Ledger {
     save(state, first) {
       if (first) {
         check(!taken(), 'ALREADY_USED');
+        if (setup !== undefined || setupTaken()) {
+          check(verifiedIdentity === state.identity && setupTaken() && text('one-x.json') === setup, 'SETUP_LOCKED');
+        }
         // 先以 O_EXCL 持久占用资格。即使在下一次写入前断电，也不能重新开仓。
         durable(dir, 'claimed', state.identity, true);
       }
