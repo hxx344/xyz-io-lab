@@ -16,8 +16,16 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 sudo useradd --system --no-create-home trading-platform-dex
-sudo install -d -m 755 /opt/xyz-io-lab
-sudo install -m 755 "$(command -v node)" /opt/xyz-io-lab/node
+# 部分托管镜像让 runner 拥有 /opt。此时在 /run 下复现管理员拥有的父目录，不能放宽生产路径校验。
+app=/opt/xyz-io-lab
+stat -c 'fixture parent %n uid=%u mode=%a' / /opt /run /var/lib
+if [[ $(stat -c %u /opt) != 0 ]] || (( (8#$(stat -c %a /opt) & 8#022) != 0 )); then
+  [[ ! -e /run/xyz-test-opt && ! -L /run/xyz-test-opt ]]
+  sudo install -d -m 755 /run/xyz-test-opt
+  app=/run/xyz-test-opt/xyz-io-lab
+fi
+sudo install -d -m 755 "$app"
+sudo install -m 755 "$(command -v node)" "$app/node"
 sudo install -d -o trading-platform-dex -m 700 /var/lib/trading-platform-dex
 cat <<'EOF' | sudo tee /etc/systemd/system/trading-platform-dex.service >/dev/null
 [Service]
@@ -25,7 +33,7 @@ User=trading-platform-dex
 ExecStart=/usr/bin/sleep 300
 EOF
 sudo systemctl daemon-reload
-node --input-type=module - "$work" "$(id -u trading-platform-dex)" <<'JS'
+node --input-type=module - "$work" "$(id -u trading-platform-dex)" "$app" <<'JS'
 import { readFileSync,writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { addressOf } from './live/sign.ts';
@@ -33,6 +41,8 @@ import { livePackage } from './tools/live-package.ts';
 import { receiver } from './live/receipt.ts';
 const work=process.argv[2], dexUid=Number(process.argv[3]), source=path=>readFileSync(path,'utf8');
 if (!Number.isSafeInteger(dexUid) || dexUid<=0) throw Error('synthetic uid');
+const app=process.argv[4];
+if (!['/opt/xyz-io-lab','/run/xyz-test-opt/xyz-io-lab'].includes(app)) throw Error('fixture path');
 const random=()=> '0x'+randomBytes(32).toString('hex');
 const key=random(), master=random(), user=addressOf(master).toLowerCase(), agent=addressOf(key).toLowerCase();
 const write=(p,s)=>writeFileSync(work+'/'+p,s,{mode:0o600});
@@ -85,7 +95,7 @@ for (const name of ['success','bad','pre','main','rev','corrupt','tamper']) {
       s=replace(s,'const socket = connect(user, trace);', 'const socket={feed:a.transport.feed,close:()=>{}};');
     }
     for (const id of ['xyz-io-live-one','xyz-io-once-guard','xyz-io-timing']) s=s.replaceAll(id,id+suffix);
-    return s;
+    return s.replaceAll('/opt/xyz-io-lab',app);
   });
   if(!build.script.includes('PrivateNetwork=yes')||build.script.includes(key)||build.script.includes(master))throw Error('CI fixture');
   write(name+'.sh',build.script);
@@ -95,12 +105,13 @@ for (const name of ['success','bad','pre','main','rev','corrupt','tamper']) {
   }
 }
 JS
-account=/opt/xyz-io-lab/accounts.env
+account=$app/accounts.env
 cred=/var/lib/trading-platform-dex/live-keys.json
 state=/var/lib/xyz-io-live-one
 guard=/var/lib/xyz-io-once-guard
 box=/run/xyz-io-timing/report.bin
 sudo install -m 600 "$work/accounts.env" "$account"
+sudo stat -c 'fixture account uid=%u mode=%a links=%h bytes=%s' "$account"
 install_key() { sudo install -m 600 -o trading-platform-dex "$work/$1.json" "$cred"; }
 install_key test
 invoke() { sudo bash "$work/$1.sh" --nvda-one "$(cat "$work/${2:-receiver}")" >"$work/out" 2>&1; }
