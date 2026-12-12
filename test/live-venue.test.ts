@@ -131,3 +131,25 @@ test('仅一场所非法推送时仍保留另一场所独立核账能力', () =>
   assert.ok(stream.feed.polluted('io'));
   assert.equal(stream.feed.polluted('xyz'),false);
 });
+
+test('单盘请求无应答也能及时核对另一盘的持仓，不延长原有三秒上限', async () => {
+  const {positions} = await import('../live/venue.ts');
+  const current = Date.now();
+  const p = await positions(async req => req.dex === 'io' ? new Promise(() => {}) :
+    req.type === 'clearinghouseState' ? { time:current,assetPositions:[{position:{coin:'xyz:NVDA',szi:'0.1'}}] } : [],
+    user, Date.now, false, true);
+  assert.equal(p.io.unavailable,true);
+  assert.equal(p.xyz.qty,10_000_000n);
+  assert.ok(Date.now()-current < 3000);
+});
+
+test('历史查询暂时无记录时，近期快照足以否决开仓，且不充当成交推送', async t => {
+  const sim = simulator(t), args = sim.args();
+  args.transport.feed.snapshots = [{coin:'xyz:NVDA',time:Date.now()-1000,tid:123,oid:456,sz:'0.1',px:'120',
+    side:'B',fee:'0',closedPnl:'0',startPosition:'0'}];
+  const result = await execute(args);
+  assert.equal(result.status,'BLOCKED');
+  assert.equal(result.reason,'RECENT_ACTIVITY');
+  assert.equal(sim.calls.length,0);
+  assert.equal(result.trace.some(m=>m.name==='fillPush'),false);
+});

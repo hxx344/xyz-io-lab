@@ -117,9 +117,19 @@ export function avoidFunding(now: number) {
 }
 
 export async function positions(info: Info, user: string, now: () => number, entry = false, independent = false) {
-  const data = await parallel(dex => Promise.all([
-    info({ type: 'clearinghouseState', dex, user }), info({ type: 'frontendOpenOrders', dex, user }),
-  ]).catch(() => undefined));
+  const data = await parallel(async dex => {
+    const queries = Promise.all([
+      info({ type: 'clearinghouseState', dex, user }), info({ type: 'frontendOpenOrders', dex, user }),
+    ]).catch(() => undefined);
+    if (!independent || entry) return queries;
+    // 单盘无响应时，给另一盘保留补行情、落盘和最终复核所需的持仓有效期。
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([queries, new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), 1400);
+      })]);
+    } finally { clearTimeout(timer); }
+  });
   const time = now();
   return both((d): Position => {
     try {

@@ -378,20 +378,22 @@ test('一侧用完三次委托后另一侧恢复查证，仍可只减另一腿',
   assert.equal(sim.positions.io,0n);
 });
 
-test('第一次撤余单在持久化后被同步否决，仍重撤、确认并按本轮减险', async t => {
+test('两次撤余单在持久化后被同步否决，仍重撤、确认并按本轮减险', async t => {
   const sim = simulator(t), args = sim.args();
   sim.state.mode = 'resting';
-  let rejected = false;
+  let rejected = 0;
   args.authorize = async () => {
-    if (!rejected && sim.ledger.read()?.groups.at(-1)?.kind === 'cancel') {
-      rejected = true; throw Error('SLOW_COMMIT');
+    const g = sim.ledger.read()?.groups.at(-1);
+    if (rejected < 2 && g?.kind === 'cancel' && !g.notSent) {
+      rejected++; throw Error('SLOW_COMMIT');
     }
   };
   const result = await execute(args);
   assert.equal(result.status,'PARTIAL_FLAT',result.reason);
   assert.equal(sim.calls.filter(c=>c.action.type === 'cancelByCloid').length,1);
   assert.equal(sim.ledger.read()!.groups[1].notSent,true);
-  assert.ok(result.trace.some(m=>m.name==='cancelConfirmed' && m.seq===3));
+  assert.equal(sim.ledger.read()!.groups[2].notSent,true);
+  assert.ok(result.trace.some(m=>m.name==='cancelConfirmed' && m.seq===4));
   const { summary } = await import('../live/report.ts');
   assert.notEqual(summary(result).ms.batches.find(v=>v.type==='cancel')!.cancelTotal,null);
 });
@@ -451,4 +453,42 @@ test('异常终态及时间证据不允许被下一次正常响应抹去', async
     assert.equal(sim.ledger.read()?.conflicts.io,true);
     assert.deepEqual(sim.ledger.read()?.attempts,{xyz:1,io:0});
   }
+});
+
+test('只减意图首次落盘中断时，已知未发送的编号不占额度或阻断下一次核账', async t => {
+  for (const after of [false,true]) {
+    const sim = simulator(t), args = sim.args(), save = args.ledger.save;
+    let failed = false;
+    args.ledger.save = (state,first) => {
+      if (!failed && state.groups.at(-1)?.kind === 'exit') {
+        failed = true;
+        if (after) save(state,first);
+        throw Error('IO_FAILURE');
+      }
+      save(state, first);
+    };
+    const result = await execute(args);
+    assert.equal(result.status,'FLAT',result.reason);
+    assert.deepEqual(sim.calls.map(c=>c.action.type),['order','order']);
+    assert.deepEqual(sim.ledger.read()?.attempts,{xyz:1,io:1});
+    assert.equal(sim.ledger.read()?.groups[1].notSent,true);
+    assert.equal(sim.state.beforeHistory,false);
+  }
+});
+
+test('另一条无法归属的腿持续出现外部推送，已确认腿仍单独减仓', async t => {
+  const sim = simulator(t), args = sim.args();
+  let extra = 0;
+  args.authorize = async () => {
+    if (sim.fills.length) {
+      args.transport.feed.pushes.push({data:{...sim.fills[1],oid:7777,tid:7000+(++extra)},stamp:args.trace.stamp()});
+    }
+  };
+  args.transport.feed.polluted = d => !!sim.fills.length && d !== 'xyz';
+  const result = await execute(args);
+  assert.equal(result.status,'ATTENTION');
+  assert.ok(extra>=2);
+  assert.equal(sim.positions.xyz,0n);
+  assert.notEqual(sim.positions.io,0n);
+  assert.deepEqual(sim.ledger.read()?.attempts,{xyz:1,io:0});
 });

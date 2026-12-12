@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { both, check, codeOf, dexes, Trace, type Group, type Intent, type Item, type LiveResult } from './common.ts';
+import { both, check, codeOf, coin, dexes, Trace, type Group, type Intent, type Item, type LiveResult } from './common.ts';
 import { digest, type Ledger } from './ledger.ts';
 import { books, exitBook, sample, waitPair, warmStream, type Sample, type Transport } from './network.ts';
 import { full, inspect, receipts, type Proof } from './reconcile.ts';
@@ -75,11 +75,11 @@ export async function execute(run: Run): Promise<LiveResult> {
     }
     s.groups.push(g);
     trace.mark('persistStart', seq);
-    ledger.save(s, first);
-    consumed = true;
-    trace.mark('persisted', seq);
     // 落盘之后再经独立进程核对文件与旧服务。只把调用传输前的同步否决标成未发送。
     try {
+      ledger.save(s, first);
+      consumed = true;
+      trace.mark('persisted', seq);
       await guard(seq);
       protect();
       requireClock();
@@ -87,7 +87,10 @@ export async function execute(run: Run): Promise<LiveResult> {
     } catch (error) {
       g.notSent = true;
       if (kind === 'exit') for (const o of orders) s.attempts[o.dex]--;
-      ledger.save(s, false);
+      // 无论写失败发生在原子替换之前还是之后，本进程都尚未调用传输。下次发送仍须先持久化完整意图。
+      if (consumed) {
+        try { ledger.save(s, false); } catch { trace.incomplete = true; trace.once('evidenceError', seq); }
+      }
       throw error;
     }
     try {
@@ -103,7 +106,7 @@ export async function execute(run: Run): Promise<LiveResult> {
   async function cancel(s: Intent, batch: Group) {
     if (batch.kind === 'cancel' || batch.notSent) return;
     const prior = s.groups.filter(c => c.canceledSeq === batch.seq);
-    if (prior.length >= 2) return;
+    if (prior.filter(c => !c.notSent).length >= 2) return;
     const start = prior.length ? trace.marks.find(m => m.name === 'cancelStart' && m.seq === prior[0].seq) : undefined;
     trace.mark('cancelStart', s.groups.length + 1, undefined, undefined, start ? { at: start.at, us: start.us } : undefined);
     if (prior.length) await delay(200);
@@ -161,7 +164,8 @@ export async function execute(run: Run): Promise<LiveResult> {
     }));
     await guard(seq);
     function unchanged(legs: Dex[]) {
-      check(t.feed.pushes.length === p.received && legs.every(d => !t.feed.polluted(d)), 'PUSH_CHANGED');
+      check(t.feed.pushes.length >= p.received && legs.every(d => !t.feed.polluted(d)
+        && !t.feed.pushes.slice(p.received).some(push => push.data.coin === coin(d))), 'PUSH_CHANGED');
     }
     unchanged(todo);
     const exits: Item[] = [];

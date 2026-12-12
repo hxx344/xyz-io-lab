@@ -49,9 +49,11 @@ export function client(trace: Trace) {
     return new Promise<unknown>((resolve, reject) => {
       const fail = () => reject(Error(writing ? 'NO_ACK' : 'INFO_UNAVAILABLE'));
       const limit = writing ? 128 * 1024 : 6 * 1024 * 1024;
+      const timeout = writing ? 2400 : received ? 850 :
+        type === 'clearinghouseState' || type === 'frontendOpenOrders' ? 1300 : 4000;
       const req = request({
         hostname: 'api.hyperliquid.xyz', protocol: 'https:', port: 443, method: 'POST',
-        path: writing ? '/exchange' : '/info', agent, signal: AbortSignal.timeout(writing ? 2400 : received ? 850 : 4000),
+        path: writing ? '/exchange' : '/info', agent, signal: AbortSignal.timeout(timeout),
         headers: { accept: 'application/json', 'content-type': 'application/json', 'content-length': wire.length },
       }, res => {
         note('headers');
@@ -216,6 +218,7 @@ export async function warmStream(feed: Feed) {
 
 export function sample(feed: Feed) {
   check(feed.ready() && !feed.polluted() && !feed.pushes.length, 'DIRTY_STREAM');
+  check(!feed.snapshots?.some(f => f.time >= Date.now() - 5000), 'RECENT_ACTIVITY');
   return both(d => {
     const v = feed.book(d);
     check(v, 'NO_BOOK');
