@@ -551,10 +551,11 @@ td,th{padding:11px 8px;border-bottom:1px solid #e8eef1}th{font-size:12px;font-we
 td:first-child,th:first-child{text-align:left;font-weight:650;padding-left:12px}
 td:first-child{position:sticky;left:0;background:white}tr:first-child td{background:#edf8f5}
 tr:last-child td{border:none}.wrap{overflow:auto;margin:15px 0 8px}.old{color:#8a5b22}.hint{font-size:12px}#income{margin:8px 0}
-@media(max-width:760px){main{padding:16px 10px}header{margin:0 4px 14px}h1{font-size:19px}.panel{padding:15px 13px}.grid{grid-template-columns:1fr 1fr;gap:14px 8px}b{font-size:18px}table{font-size:13px}th,td{padding:10px 6px}#status{font-size:12px}header span{font-size:12px}}
+.scrollHint{display:none}
+@media(max-width:760px){#targets{white-space:pre-line;line-height:1.7}.wrap{margin-top:6px}.scrollHint{display:block}main{padding:16px 10px}header{margin:0 4px 14px}h1{font-size:19px}.panel{padding:15px 13px}.grid{grid-template-columns:1fr 1fr;gap:14px 8px}b{font-size:18px}table{font-size:13px}th,td{padding:10px 6px}#status{font-size:12px}header span{font-size:12px}}
 </style></head><body><main>
 <header><h1><mark>XYZ / IO</mark>三档价差</h1><span id="clock">连接原型机…</span></header>
-<section class="panel"><div class="line"><h2>NVDA　实盘</h2><span id="status" role="status">正在核对</span></div>
+<section class="panel"><div class="line"><h2>NVDA　实盘执行器</h2><span id="status" role="status">正在核对</span></div>
 <p id="targets">等待执行器回报</p>
 <div class="grid">
 <div><small>当前持仓档数</small><b id="layers">—</b></div>
@@ -564,10 +565,11 @@ tr:last-child td{border:none}.wrap{overflow:auto;margin:15px 0 8px}.old{color:#8
 </div><p id="income"></p><p id="event">仓位和盈亏未知</p>
 <p class="hint">每档每腿上限 12 USDC · 三档单侧上限 36 · 累计现金亏损 1 停新 · 预计返还不计入现金</p>
 </section>
-<section class="panel"><div class="line"><h2>滚动价差带</h2><small>近 1 小时 · 单位 bp · 仅 NVDA 参与实盘</small></div>
-<div class="wrap"><table><thead><tr><th>品种</th><th>卖 XYZ</th><th>买 XYZ</th><th>开仓 1 / 2 / 3</th><th>过零平仓 1 / 2 / 3</th><th>样本</th><th>行情年龄</th></tr></thead><tbody id="rows"></tbody></table></div>
+<section class="panel"><div class="line"><h2>滚动价差带 · 采集估计</h2><small>近 1 小时 · 单位 bp · 仅 NVDA 参与实盘</small></div>
+<small class="scrollHint">左右滑动查看三档阈值和样本数</small>
+<div class="wrap" tabindex="0" role="region" aria-label="七个品种采集报价，可横向滚动"><table><thead><tr><th>品种</th><th>行情年龄</th><th>卖 XYZ</th><th>买 XYZ</th><th>开仓 1 / 2 / 3</th><th>过零平仓 1 / 2 / 3</th><th>此前样本</th></tr></thead><tbody id="rows"></tbody></table></div>
 <p>按 1,000 美元深度，另一腿同步反向。开仓后锁定本轮档位，反向价差达到对应平仓值时逐档减少。</p>
-<p class="hint">独立采集估计，执行器按自己的行情复核。至少 30 组并跨 5 分钟才定档。行情满 2 秒隐藏报价，缺失值以 — 表示。</p>
+<p class="hint">采集器与执行器各用自己的行情。采集器按此前样本估计档位，至少 30 组并跨 5 分钟才定档。报价满 2 秒隐藏，缺失值以 — 表示。</p>
 </section></main>
 <script nonce="@nonce">
 const el=id=>document.getElementById(id), put=(id,s)=>{el(id).textContent=s};
@@ -583,9 +585,14 @@ function draw(data,since=performance.now()){
   clearTimeout(aging);
   const l=data?.live, msg=l&&causes[l.reason];
   put('clock',data?'采集 r'+data.version+'　北京时间 '+time(data.at):'连接中断，已隐藏旧数据');
-  put('status',l?states[l.state]+(msg&&msg!==states[l.state]?' · '+msg:''):'执行器未连接');
-  el('status').className=!l||['attention','halted'].includes(l.state)?'warn':l.reason==='ready'?'ok':'';
-  put('targets',l?(l.side?(l.side==='sellXyz'?'空 XYZ / 多 IO':'多 XYZ / 空 IO')+' · 本轮锁定':'执行器估计')+'　开 '+bands(l.bands?.open)+'　平 '+bands(l.bands?.close)+' bp':'仓位和盈亏未知');
+  // ready 是上一次检查的原因字段。只有 watching 才同时具备可用报价与档位。
+  const waiting=l?.state==='waiting'&&l.reason==='ready';
+  const label=!l?'执行器未连接':waiting?(l.bands?'等待执行器有效报价':'等待执行器定档'):
+    states[l.state]+(msg&&msg!==states[l.state]?' · '+msg:'');
+  put('status',data?label:'连接中断');
+  el('status').className=!l||['attention','halted'].includes(l.state)?'warn':
+    l.state==='watching'&&l.reason==='ready'?'ok':'';
+  put('targets',l?(l.side?(l.side==='sellXyz'?'空 XYZ / 多 IO':'多 XYZ / 空 IO')+' · 本轮锁定':'执行器估计')+'\\n开 '+bands(l.bands?.open)+' bp\\n平 '+bands(l.bands?.close)+' bp':'仓位和盈亏未知');
   put('layers',l?.layers==null?'—':l.layers+' / 3');
   put('qty',l?.xyzQty==null?'—':n(l.xyzQty)+' / '+n(l.ioQty));
   put('cycles',n(l?.cycles));put('cash',n(l?.cashUsdc));el('cash').className=l?.cashUsdc>0?'pos':l?.cashUsdc<0?'neg':'';
@@ -601,8 +608,9 @@ function drawRows(data,since){
     const age=p.sourceAt==null?null:data.at-p.sourceAt+elapsed, fresh=age!==null&&age>=0&&age<2000;
     if(fresh)expire=Math.min(expire,2000-age);
     const tr=list.insertRow();
-    const values=[p.symbol,fresh?n(p.sellXyz,2):'—',fresh?n(p.buyXyz,2):'—',bands(p.bands?.open),bands(p.bands?.close),n(p.samples),age==null?'缺失':(age/1000).toFixed(1)+' 秒'+(fresh?'':' · 过期')];
-    values.forEach((v,i)=>{const c=tr.insertCell();c.textContent=v;if(!fresh&&i===6)c.className='old';if(fresh&&(i===1||i===2)&&Number(v)>0)c.className='pos'});
+    const ageText=age==null?'缺失':age<0?'时间异常':fresh?Math.floor(age)+' ms':(age/1000).toFixed(1)+' 秒 · 过期';
+    const values=[p.symbol,ageText,fresh?n(p.sellXyz,2):'—',fresh?n(p.buyXyz,2):'—',bands(p.bands?.open),bands(p.bands?.close),n(p.samples)];
+    values.forEach((v,i)=>{const c=tr.insertCell();c.textContent=v;if(!fresh&&i===1)c.className='old';if(fresh&&(i===2||i===3)&&Number(v)>0)c.className='pos'});
   }
   if(!list.rows.length){const c=list.insertRow().insertCell();c.colSpan=7;c.textContent='等待采集连接'}
   if(isFinite(expire))aging=setTimeout(()=>drawRows(data,since),Math.ceil(expire));
