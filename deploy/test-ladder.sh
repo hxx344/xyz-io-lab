@@ -15,6 +15,7 @@ printf 'XYZ_REFERENCE=0x%040d\nXYZ_ACCOUNT=0x%040d\nIO_ACCOUNT=0x%040d\n' 2 1 1 
 sudo chmod 600 "$lab/accounts.env"
 # 托管 runner 的 /opt 可能属于 runner。在受保护的夹具目录验收，内核禁止服务对外收发。
 sed -e 's|/opt|/var/lib/lab-ci|g' -e '/^Type=simple$/a IPAddressDeny=any\nIPAddressAllow=localhost\nRestrictNetworkInterfaces=lo' \
+  -e "/--property=LoadState,ActiveState,SubState/s/'pipe','ignore'/'pipe','inherit'/" \
   -e '/^  check(lines.length === fields.length/i\  console.error("guard matches", fields.map(f => lines.includes(f)), "total", lines.length, "other", other.status);' \
   -e '/^        approval = code ===/i\        console.error("verification step", /^[A-Z_]+$/.test(code) ? code : "service check", err?.status);' \
   dist/nvda-ladder.sh >dist/isolated.sh
@@ -24,6 +25,11 @@ trap 'sudo journalctl -u xyz-io-ladder.service -u xyz-io-ladder-enroll --no-page
 sudo systemctl start trading-platform-dex.service
 if install_ladder; then exit 1; fi
 sudo systemctl stop trading-platform-dex.service
+for mode in DynamicUser=yes User=nobody; do
+  echo "systemctl read-only guard ($mode)"
+  sudo systemd-run --quiet --wait --pipe --collect -p "$mode" /usr/bin/systemctl show trading-platform-dex.service \
+    --all --property=LoadState,ActiveState,SubState,MainPID,ControlPID,User || echo "guard unavailable ($mode)"
+done
 sudo sed -i 's/^IO_ACCOUNT=.*1$/IO_ACCOUNT=0x0000000000000000000000000000000000000003/' "$lab/accounts.env"
 if install_ladder; then exit 1; fi
 [[ ! -e /etc/xyz-io-ladder ]]
