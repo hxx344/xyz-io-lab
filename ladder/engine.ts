@@ -6,7 +6,7 @@ import { formatUnits, parseUnits, planExit, type Dex, type Market, type Pair, ty
 import { availability, markets, positions, quiet, sameMarkets } from '../live/venue.ts';
 import type { BandRow } from '../src/reference-replay.ts';
 import { accountTotals, amounts, cash, settle, type Totals } from './accounting.ts';
-import { decide, eligible, levels, prepare, type Signal } from './strategy.ts';
+import { coversFees, decide, eligible, levels, prepare, type Signal } from './strategy.ts';
 import type { State } from './store.ts';
 
 export interface Driver {
@@ -17,6 +17,7 @@ export interface Driver {
   sign: (g: Group) => object;
   save: (s: State) => void;
   pause: () => boolean;
+  valid: (row: BandRow) => boolean;
 }
 const stopLine = -parseUnits('1');
 export function engine(s: State, api: Driver) {
@@ -24,6 +25,7 @@ export function engine(s: State, api: Driver) {
   let totals: Totals | null = null, proof: Proof | undefined, checked = 0, inspected = 0;
   let busy = false, lastFrame = 0, expiry = 0, pending = !!s.cycle, failures = 0;
   let reason = 'checking', paused = false, external = false, snapshotAt = 0;
+  const counts = { reached: 0, cost: 0, moved: 0, submitted: 0 };
   function uncertain(g: Group) {
     return !g.ack || g.ack.length !== g.orders.length || g.ack.some(a => a.state === 'unknown' || a.state === 'resting');
   }
@@ -134,10 +136,10 @@ export function engine(s: State, api: Driver) {
       return now >= nonce && now - nonce < 1000 && now - checked < 3000 && expiry > now + 60000 &&
         now - snapshotAt < 3000 && snapshotAt <= now + 500 && quotes.length === orders.length &&
         quotes.every(({data:q}) => q.time > now - 2000 && q.time <= now + 250 && q.at > now - 2000 && q.at <= now) &&
-        (!signal || eligible(row, now)) && (!opening || (!external && !api.pause()));
+        (!signal || (eligible(row, now) && api.valid(row))) && (!opening || (!external && !api.pause()));
     }
     api.guard();
-    if (!fresh()) { reason = 'stale'; return; }
+    if (!fresh()) { if (opening) counts.moved++; reason = 'stale'; return; }
     const before = structuredClone(s);
     if (!s.cycle) {
       check(signal && opening, 'NO_CYCLE');
@@ -155,6 +157,7 @@ export function engine(s: State, api: Driver) {
     if (!fresh()) {
       Object.assign(s, before);
       save();
+      if (opening) counts.moved++;
       reason = 'stale';
       return;
     }
@@ -163,6 +166,7 @@ export function engine(s: State, api: Driver) {
     proof = undefined;
     totals = null;
     reason = 'checking';
+    if (opening) counts.submitted++;
     try { g.ack = receipts(await t.exchange(payload, g.seq), g); }
     catch { s.stop ??= 'uncertain'; }
     if (uncertain(g)) s.stop ??= 'uncertain';
@@ -187,7 +191,7 @@ export function engine(s: State, api: Driver) {
     } else {
       const pair = await parallel(d => t.snapshot(d));
       const now = Date.now();
-      check(freshPair(pair, now, 1050) && eligible(row, now), 'STALE_BOOK');
+      check(freshPair(pair, now, 1050) && eligible(row, now) && api.valid(row), 'STALE_BOOK');
       const orders = prepare(signal, c, books(pair), m, now, funds, totals ? cash(totals) : 0n);
       await send(orders, [pair.xyz,pair.io], m, signal, row);
     }
@@ -195,11 +199,13 @@ export function engine(s: State, api: Driver) {
   async function step(row: BandRow) {
     if (busy) return;
     busy = true;
+    let entry = false;
+    const submittedBefore = counts.submitted;
     try {
       paused = api.pause();
       const now = Date.now();
       check(now >= s.nonce && now >= checked && now >= inspected, 'CLOCK');
-      if (t.budget?.waitFor(s.cycle?.intent.halt ? 200 : 400)) { reason = 'quota'; return; }
+      if (t.budget?.waitFor(180)) { reason = 'quota'; return; }
       await verify();
       if (!checked || now - checked >= 20000) {
         const before = s.cycle;
@@ -211,17 +217,33 @@ export function engine(s: State, api: Driver) {
         if (proof && !proof.flat && s.cycle.rescues < 3) await act(row, null);
         return;
       }
-      if (pending || proof?.flat && s.cycle || !row.observedAt || row.observedAt <= lastFrame || row.sourceAt! <= s.nonce) return;
+      if (pending || proof?.flat && s.cycle || !row.observedAt || row.observedAt <= lastFrame ||
+        row.sourceAt! <= s.nonce || !api.valid(row)) return;
       lastFrame = row.observedAt;
       const signal = decide(row, s.cycle, Date.now(), !external && !paused && !s.stop && !!totals);
       if (!eligible(row, Date.now())) reason = 'stale';
-      else if (totals) reason = external ? 'external' : !s.cycle && !row.bands ? 'warming' : 'ready';
+      else if (totals) reason = external ? 'external' : !s.cycle && !row.bands
+        ? row.samples >= 30 && row.since && row.observedAt - row.since >= 300000 ? 'noband' : 'warming' : 'ready';
       if (!signal || (!s.cycle && Date.now() - s.nonce < 6000)) return;
+      if (signal.kind === 'open') {
+        entry = true;
+        counts.reached++;
+        if (row.top && !coversFees(row.top[signal.side], signal.bands.close[0])) {
+          counts.cost++;
+          reason = 'cost';
+          return;
+        }
+      }
+      if (t.budget?.waitFor(400)) { reason = 'quota'; return; }
       await act(row, signal);
     } catch (err) {
       const code = err instanceof Error ? err.message : '';
       if (code === 'JOURNAL_FAILED') throw err;
-      if (['STALE_BOOK','MOVED','INSUFFICIENT_DEPTH','BOOK_SKEW'].includes(code)) reason = 'stale';
+      if (code === 'CASH_COST') { counts.cost++; reason = 'cost'; }
+      else if (['STALE_BOOK','MOVED','INSUFFICIENT_DEPTH','BOOK_SKEW','UNMARKETABLE_LIMIT'].includes(code)) {
+        if (entry && counts.submitted === submittedBefore) counts.moved++;
+        reason = 'stale';
+      }
       else if (['INSUFFICIENT_CAPACITY','NOTIONAL_TOO_SMALL','LOSS_LIMIT','LOW_REQUEST_BUDGET'].includes(code)) reason = 'limit';
       else { reason = 'blocked'; checked = 0; totals = null; }
     } finally { busy = false; }
@@ -233,6 +255,9 @@ export function engine(s: State, api: Driver) {
       : !known ? 'checking' : s.stop || paused ? 'halted' : c ? 'holding'
       : reason === 'ready' && eligible(row, at) && row.bands ? 'watching' : 'waiting';
     return { schema: 1, at, symbol: 'NVDA', state, reason: s.stop ?? (paused ? 'paused' : reason),
+      rolling: { policy: 'percentile-v1', samples: row.samples, sourceAt: row.sourceAt, book: row.book ?? null,
+        sellXyz: row.sellXyz, buyXyz: row.buyXyz, since: row.since ?? null,
+        peakSell: row.peakSell ?? null, peakBuy: row.peakBuy ?? null, ...counts },
       checkedAt: checked || null, cycles: s.cycles, side: c?.side ?? null, bands: c?.bands ?? row.bands,
       layers: known && !c?.intent.halt ? c ? levels(c).layers : 0 : null,
       xyzQty: known ? c ? Number(proof!.net.xyz) / 1e8 : 0 : null,

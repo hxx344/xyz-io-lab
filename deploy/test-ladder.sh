@@ -22,6 +22,8 @@ trap 'sudo journalctl -u xyz-io-ladder.service -u xyz-io-ladder-enroll --no-page
 sudo systemctl start trading-platform-dex.service
 if install_ladder; then exit 1; fi
 sudo systemctl stop trading-platform-dex.service
+if sudo bash dist/isolated.sh --upgrade-rolling >/dev/null; then exit 1; fi
+[[ ! -e /etc/xyz-io-ladder ]]
 sudo sed -i 's/^IO_ACCOUNT=.*1$/IO_ACCOUNT=0x0000000000000000000000000000000000000003/' "$lab/accounts.env"
 if install_ladder; then exit 1; fi
 [[ ! -e /etc/xyz-io-ladder ]]
@@ -57,4 +59,62 @@ sleep 2
 systemctl is-active --quiet "$unit"
 [[ $(sudo sha256sum /etc/xyz-io-ladder/agent /var/lib/xyz-io-ladder/state.json) == "$before" ]]
 [[ ! -e /var/lib/xyz-io-once-guard ]]
+# 仅在隔离 runner 上模拟授权、空仓和旧回报。服务仍使用原有用户、账本、锁、暂停和回环状态。
+app=/var/lib/lab-ci/xyz-io-ladder
+conf=/etc/xyz-io-ladder
+sudo systemctl reset-failed "$unit"
+sudo systemctl stop "$unit"
+sed -e 's/const until = await agentExpiry(net.info, user, agent, Date.now);/const until = Date.now() + 3600000;/' \
+  -e 's/const close = startStream(null, bands.record, .*);/const close = () => {};/' \
+  -e '/^  const net = client(new Trace());$/a\  net.info = async q => q.type === "clearinghouseState" ? {time:Date.now(),assetPositions:[]} : [];' \
+  -e 's/now - checked >= 20000/now - checked >= 1000/' \
+  -e 's/for attempt in {1..35}/for attempt in {1..9}/' dist/isolated.sh >dist/mock.sh
+sed -n '/^cat >"\$work\/ladder\/run.ts" /,/^LADDER_CODE$/p' dist/mock.sh | sed '1d;$d' |
+  sed '/^    const result = app.view(row());/a\    if (existsSync("/etc/xyz-io-ladder/simulate-hold")) return {...result,state:"holding",xyzQty:1,ioQty:-1}; return {...result,rolling:undefined};' |
+  sudo tee "$app/ladder/run.ts" >/dev/null
+prior=$(cd "$app" && LC_ALL=C sha256sum ladder/*.ts live/*.ts src/*.ts | sha256sum)
+sed -i "s/72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5/${prior%% *}/" dist/mock.sh
+sed "s/policy: 'percentile-v1'/policy: 'rejected-v1'/" dist/mock.sh >dist/fail-upgrade.sh
+read_status() { curl -fsS -H 'X-XYZ-Lab: 1' http://127.0.0.1:18745/v1/ladder 2>/dev/null; }
+wait_for() {
+  for _ in {1..15}; do
+    if answer=$(read_status) && [[ $answer == *"$1"* ]]; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+sudo touch "$conf/simulate-hold"
+sudo systemctl start "$unit"
+wait_for '"state":"holding"'
+pid=$(systemctl show -p MainPID --value "$unit")
+if sudo bash dist/mock.sh --upgrade-rolling; then exit 1; fi
+[[ ! -e $conf/paused && $(systemctl show -p MainPID --value "$unit") == "$pid" ]]
+sudo rm -- "$conf/simulate-hold"
+wait_for '"xyzQty":0'
+if sudo bash dist/fail-upgrade.sh --upgrade-rolling; then exit 1; fi
+wait_for '"reason":"paused"'
+[[ $answer != *'"rolling"'* && -f $conf/paused && ! -e $app.r11 ]]
+[[ $(systemctl show -p MainPID --value "$unit") != "$pid" ]]
+sudo rm -- "$conf/paused"
+wait_for '"reason":"ready"'
+sudo systemctl reset-failed "$unit"
+sudo bash dist/mock.sh --upgrade-rolling
+wait_for '"reason":"ready"'
+[[ $answer == *'"policy":"percentile-v1"'* && ! -e $conf/paused && -d $app.r11 ]]
+pid=$(systemctl show -p MainPID --value "$unit")
+sudo touch "$conf/paused"
+sudo bash dist/mock.sh --upgrade-rolling
+wait_for '"reason":"paused"'
+[[ $(systemctl show -p MainPID --value "$unit") == "$pid" && -f $conf/paused ]]
+# 已经手动停新时真正切换，也必须保持停新。
+sudo systemctl reset-failed "$unit"
+sudo systemctl stop "$unit"
+sudo mv -T "$app" "$app.tested"
+sudo mv -T "$app.r11" "$app"
+sudo systemctl start "$unit"
+wait_for '"reason":"paused"'
+sudo bash dist/mock.sh --upgrade-rolling
+wait_for '"policy":"percentile-v1"'
+[[ $answer == *'"reason":"paused"'* && -f $conf/paused ]]
+[[ $(sudo sha256sum /etc/xyz-io-ladder/agent /var/lib/xyz-io-ladder/state.json) == "$before" ]]
 sudo systemctl disable --now "$unit"

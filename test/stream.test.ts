@@ -12,7 +12,8 @@ const user = '0x' + 'a'.repeat(40);
 const level = (px: string, sz = '20') => ({ px, sz, n: 1 });
 const levels = [[level('100', '2'), level('99')], [level('101')]];
 
-function capture(t: TestContext, stuck?: () => void, onMetrics?: Parameters<typeof startStream>[3], compare = false) {
+function capture(t: TestContext, stuck?: () => void, onMetrics?: Parameters<typeof startStream>[3], compare = false,
+  reference: string | null = user) {
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: NOW });
   const original = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket')!;
   const sockets: Socket[] = [], rows: Record<string, unknown>[] = [];
@@ -33,7 +34,7 @@ function capture(t: TestContext, stuck?: () => void, onMetrics?: Parameters<type
   }
   Object.defineProperty(globalThis, 'WebSocket', { value: Socket, configurable: true });
   t.after(() => { Object.defineProperty(globalThis, 'WebSocket', original); });
-  const stop = startStream(user, row => rows.push(row), stuck, onMetrics, compare);
+  const stop = startStream(reference, row => rows.push(row), stuck, onMetrics, compare);
   t.after(stop);
   const first = sockets[0];
   first.onopen!();
@@ -384,6 +385,27 @@ function dual(t: TestContext) {
 }
 const noChanges = (c: string, t = Date.now()) => ({ c, t, r: [[], []], l: [[], []] });
 const zipped = (packet: unknown) => deflateRawSync(JSON.stringify(packet)).toString('base64');
+
+test('独立执行器只读 NVDA 两腿，两路核实改善后才能切换增量', t => {
+  const { first, sockets, of } = capture(t,undefined,undefined,true,null);
+  const shadow = sockets[1];
+  shadow.onopen!();
+  const coins = ['xyz:NVDA','io:NVDA'];
+  assert.deepEqual(first.sent.map(s=>s.subscription),coins.map(coin=>({type:'l2Book',coin})));
+  assert.deepEqual(shadow.sent.map(s=>s.subscription),coins.map(c=>({type:'l2',c})));
+  first.book('xyz:MU'); first.book('io:MU');
+  for (const coin of coins) { first.book(coin); shadow.frame('l2',{s:{coin,time:NOW,levels}}); }
+  for (let i=1;i<=4;i++) {
+    seconds(t,1);
+    if(i<4) for(const coin of coins) first.book(coin);
+    for (const coin of coins) shadow.frame('l2',{u:noChanges(coin)});
+  }
+  assert.deepEqual(of('sample').map(s=>s.bookSource),Array(4).fill('l2Book'));
+  t.mock.timers.tick(1);
+  shadow.frame('l2',{u:noChanges(coins[0])});
+  assert.equal(of('sample').at(-1)?.bookSource,'l2');
+  assert.ok(of('sample').every(s=>s.symbol==='xyz:NVDA|entropy:NVDA'));
+});
 
 test('对照连接只读十四腿，删旧下标后按价更新，双向乱序到达仅按同源毫秒比对', t => {
   const { shadow, first, snapshot, of, report, rows } = dual(t);

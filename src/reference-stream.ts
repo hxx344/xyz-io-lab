@@ -331,7 +331,7 @@ type Router = {
   failed(reason: string, now: number, conflict?: Conflict): void;
 };
 
-function startComparison(clock: () => number, route: () => Router | undefined) {
+function startComparison(clock: () => number, route: () => Router | undefined, coins: Set<string>) {
   const stats = comparisonCounters(), books = new Map<string, DepthBook>();
   const { errors, totals } = stats;
   let active: WebSocket | undefined, retry: NodeJS.Timeout | undefined, stopped = false;
@@ -393,7 +393,7 @@ function startComparison(clock: () => number, route: () => Router | undefined) {
     retry = undefined;
     if (stopped) return;
     // 同源不符的标的本进程只走快照，不让同一故障反复打断其他标的核验。
-    targets = new Set([...COINS].filter(key => !stats.routing[key.slice(key.indexOf(':') + 1)].blocked));
+    targets = new Set([...coins].filter(key => !stats.routing[key.slice(key.indexOf(':') + 1)].blocked));
     if (!targets.size) return;
     started = last = ping = performance.now();
     wall = Date.now();
@@ -471,6 +471,7 @@ export function startStream(reference: string | null, emit: (row: Row) => void, 
   if (reference !== null && !/^0x[0-9a-fA-F]{40}$/.test(reference)) throw new Error('公开地址无效');
   const own = (v: unknown) => reference !== null && typeof v === 'string' && v.toLowerCase() === reference.toLowerCase();
   const symbols = reference === null ? ['NVDA'] : SYMBOLS;
+  const coins = reference === null ? new Set(['xyz:NVDA','io:NVDA']) : COINS;
   const seen = new Set<string>();
   const lastSample = new Map<string, number>(), lastGap = new Map<string, Gap>(), newest = new Map<string, number>();
   const pending = new Map<string, Leg>();
@@ -620,7 +621,7 @@ export function startStream(reference: string | null, emit: (row: Row) => void, 
 
     function update(row: Row, now: number, mono: number) {
       const key = row.coin;
-      if (typeof key !== 'string' || !COINS.has(key)) return;
+      if (typeof key !== 'string' || !coins.has(key)) return;
       const symbol = key.slice(key.indexOf(':') + 1), xyz = 'xyz:' + symbol, io = 'io:' + symbol;
       const at = id(row.time) && row.time ? row.time : null;
       const prev = newest.get(key), wasSelected = selected.has(symbol);
@@ -774,7 +775,7 @@ export function startStream(reference: string | null, emit: (row: Row) => void, 
   }
 
   connect();
-  if (compare && metrics) trial = startComparison(clock, () => router);
+  if (compare && (metrics || reference === null)) trial = startComparison(clock, () => router, coins);
   const period = setInterval(() => {
     const now = clock();
     flushAll(now, true);

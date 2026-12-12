@@ -54,7 +54,7 @@ async function run() {
   const row = () => bands.view(Date.now()).pairs[0];
   let approval: 'ready' | 'checking' | 'authorization' | 'blocked' | 'network' = 'checking';
   const app = engine(state, {
-    user, guard, save: store.save,
+    user, guard, save: store.save, valid: bands.valid,
     pause: () => !!lstatSync('/etc/xyz-io-ladder/paused', { throwIfNoEntry: false }),
     venue: { ...net, feed: { ready: () => false, book: () => undefined, pushes: [], polluted: () => false } },
     verify: async () => {
@@ -79,7 +79,7 @@ async function run() {
       ? 'waiting' : 'attention', reason: approval };
   });
   await new Promise<void>((resolve,reject) => server.once('error',reject).listen(18745,'127.0.0.1',resolve));
-  const close = startStream(null, bands.record, () => process.exit(1));
+  const close = startStream(null, bands.record, () => process.exit(1), undefined, true);
   let stopping = false;
   process.once('SIGTERM', () => { stopping = true; close(); });
   while (!stopping) {

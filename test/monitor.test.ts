@@ -23,6 +23,7 @@ test('有效采集报价不代表执行器可以开仓，显示与切换依赖�
   assert.notEqual(nodes.status.className, 'ok');
   assert.deepEqual(cells.slice(0, 4).map(x => x.textContent), ['NVDA', '1999 ms', '3', '-4']);
   assert.match(nodes.targets.textContent, /执行器估计.*10\.0/s);
+  assert.match(nodes.quotes.textContent,/仍按旧规则/);
   assert.match(cells[4].textContent, /15\.0/);
   draw({ at: 2001, pairs, live: { ...live, state: 'watching' } });
   assert.equal(nodes.status.className, 'ok');
@@ -32,8 +33,23 @@ test('有效采集报价不代表执行器可以开仓，显示与切换依赖�
   draw({ at: 2001, pairs, live: { ...live, state: 'holding', side: 'sellXyz' } });
   assert.match(nodes.targets.textContent, /本轮锁定.*10\.0/s);
   assert.notEqual(nodes.status.className, 'ok');
+  const next = {...live,reason:'cost',layers:0,bands:{open:[2.52],close:[0.63]},
+    rolling:{book:'l2',samples:60,sourceAt:1,sellXyz:3.31,buyXyz:-4.13,peakSell:3.21,peakBuy:-3.91,
+      reached:5,cost:4,moved:1,submitted:0}};
+  draw({ at:2000,pairs,live:next });
+  assert.match(nodes.targets.textContent,/动态分位.*2\.52.*0\.63/s);
+  assert.match(nodes.status.textContent,/手续费/);
+  assert.match(nodes.quotes.textContent,/3\.31.*达到首档.*增量.*60.*3\.21/);
+  assert.match(nodes.counts.textContent,/触及开档 5.*费用不足 4.*开仓发单 0/);
+  assert.equal(nodes.layers.textContent,'0 / 1');
+  draw({ at:2001,pairs,live:{...next,state:'watching',reason:'ready'} });
+  assert.equal(nodes.status.textContent,'等待执行器有效报价');
+  assert.notEqual(nodes.status.className,'ok');
+  assert.match(nodes.quotes.textContent,/过期/);
+  assert.doesNotMatch(nodes.quotes.textContent,/3\.31/);
   draw(null);
   assert.equal(nodes.status.textContent, '连接中断');
   assert.equal(nodes.cash.textContent, '—');
+  assert.equal(nodes.counts.textContent, '');
   assert.equal(cells.length, 0);
 });

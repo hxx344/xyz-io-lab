@@ -498,18 +498,37 @@ export function publicExecution(value: unknown, now: number) {
   const at = r.at;
   const amount = (v: unknown) => v === null || typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 1e7;
   const time = (v: unknown) => v === null || typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v <= now;
-  const band = (v: unknown) => Array.isArray(v) && v.length === 3 && v.every(x => typeof x === 'number' && x > 0 && x <= 1100);
+  const band = (v: unknown): v is number[] => Array.isArray(v) && v.length >= ('rolling' in r ? 1 : 3) && v.length <= 3 &&
+    v.every((x,i) => typeof x === 'number' && x > 0 && x <= 1100 && (!i || x > v[i-1]));
   if (r.schema !== 1 || typeof at !== 'number' || !time(at) || now - at > 5000 || r.symbol !== 'NVDA' ||
     !['waiting','watching','holding','checking','halted','attention'].some(s => s === r.state) ||
     !['checking','stale','ready','authorization','network','external','settlement','limit','unknown','quota','paused','warming','blocked',
-      'loss','partial','uncertain'].some(s => s === r.reason) ||
+      'loss','partial','uncertain','cost','noband'].some(s => s === r.reason) ||
     ![null,'open','close','reduce'].some(s => s === r.lastAction) || ![null,'sellXyz','buyXyz'].some(s => s === r.side) ||
     ![null,0,1,2,3].some(s => s === r.layers) || !time(r.lastAt) || !time(r.checkedAt) ||
     typeof r.cycles !== 'number' || !Number.isSafeInteger(r.cycles) || r.cycles < 0 || r.cycles > 1e7 || r.receivedUsdc !== null ||
     ![r.xyzQty,r.ioQty,r.cashUsdc,r.feeUsdc,r.fundingUsdc,r.expectedRebateUsdc,r.selfUsdc,r.referralUsdc].every(amount)) return null;
   const b = r.bands as Record<string,unknown> | null;
-  if (b !== null && (!b || !band(b.open) || !band(b.close) || Object.keys(b).length !== 2)) return null;
+  if (b !== null && (!b || !band(b.open) || !band(b.close) || b.open.length !== b.close.length ||
+    b.close.at(-1)! >= b.open[0] || Object.keys(b).length !== 2)) return null;
+  let rolling;
+  if ('rolling' in r) {
+    if (!r.rolling || typeof r.rolling !== 'object' || Array.isArray(r.rolling)) return null;
+    const w = r.rolling as Record<string, unknown>;
+    const count = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0;
+    if (w.policy !== 'percentile-v1' || ![null,'l2','l2Book'].some(k => w.book === k) ||
+      !count(w.samples) || w.samples > 3600 || !time(w.sourceAt) || !time(w.since) ||
+      ![w.sellXyz,w.buyXyz,w.peakSell,w.peakBuy].every(v => v === null || typeof v === 'number' && Math.abs(v) <= 1000) ||
+      [w.sellXyz,w.buyXyz].some(v => (v === null) !== (w.sourceAt === null)) ||
+      !count(w.reached) || !count(w.cost) || !count(w.moved) || !count(w.submitted) ||
+      w.cost + w.moved + w.submitted > w.reached) return null;
+    rolling = { policy: w.policy, samples: w.samples, sourceAt: w.sourceAt, book: w.book, sellXyz: w.sellXyz,
+      buyXyz: w.buyXyz, since: w.since, peakSell: w.peakSell, peakBuy: w.peakBuy,
+      reached: w.reached, cost: w.cost, moved: w.moved, submitted: w.submitted };
+    if (Object.keys(w).length !== Object.keys(rolling).length) return null;
+  }
   const projected = { schema: 1, at, symbol: 'NVDA', state: r.state, reason: r.reason, checkedAt: r.checkedAt,
+    ...(rolling ? { rolling } : {}),
     side: r.side, layers: r.layers, bands: b, cycles: r.cycles, xyzQty: r.xyzQty, ioQty: r.ioQty,
     cashUsdc: r.cashUsdc, feeUsdc: r.feeUsdc, fundingUsdc: r.fundingUsdc, expectedRebateUsdc: r.expectedRebateUsdc,
     selfUsdc: r.selfUsdc, referralUsdc: r.referralUsdc, receivedUsdc: null, lastAction: r.lastAction, lastAt: r.lastAt };
@@ -545,7 +564,7 @@ small,p,header span{color:#526573;font-size:13px}.panel{background:white;border:
 .grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:20px;margin:19px 0 14px}
 b{display:block;font-size:22px;font-weight:600;letter-spacing:-.4px;margin-top:4px;overflow-wrap:anywhere}
 .pos{color:#047363}.neg{color:#b53828}#event{border-top:1px solid #e6ebef;padding-top:12px}
-#targets{color:#1d3849;font-weight:600;margin-top:8px}
+#targets{color:#1d3849;font-weight:600;margin-top:8px;word-spacing:1px}#quotes{margin:5px 0}#counts{color:#435b6c}
 table{border-spacing:0;width:100%;font-size:14px;white-space:nowrap;text-align:right}
 td,th{padding:11px 8px;border-bottom:1px solid #e8eef1}th{font-size:12px;font-weight:500;color:#4c6474;background:#f4f7f9}
 td:first-child,th:first-child{text-align:left;font-weight:650;padding-left:12px}
@@ -557,6 +576,7 @@ tr:last-child td{border:none}.wrap{overflow:auto;margin:15px 0 8px}.old{color:#8
 <header><h1><mark>XYZ / IO</mark>三档价差</h1><span id="clock">连接原型机…</span></header>
 <section class="panel"><div class="line"><h2>NVDA　实盘执行器</h2><span id="status" role="status">正在核对</span></div>
 <p id="targets">等待执行器回报</p>
+<p id="quotes"></p><p id="counts" class="hint"></p>
 <div class="grid">
 <div><small>当前持仓档数</small><b id="layers">—</b></div>
 <div><small>XYZ / IO 净数量</small><b id="qty">—</b></div>
@@ -568,18 +588,19 @@ tr:last-child td{border:none}.wrap{overflow:auto;margin:15px 0 8px}.old{color:#8
 <section class="panel"><div class="line"><h2>滚动价差带 · 采集估计</h2><small>近 1 小时 · 单位 bp · 仅 NVDA 参与实盘</small></div>
 <small class="scrollHint">左右滑动查看三档阈值和样本数</small>
 <div class="wrap" tabindex="0" role="region" aria-label="七个品种采集报价，可横向滚动"><table><thead><tr><th>品种</th><th>行情年龄</th><th>卖 XYZ</th><th>买 XYZ</th><th>开仓 1 / 2 / 3</th><th>过零平仓 1 / 2 / 3</th><th>此前样本</th></tr></thead><tbody id="rows"></tbody></table></div>
-<p>按 1,000 美元深度，另一腿同步反向。开仓后锁定本轮档位，反向价差达到对应平仓值时逐档减少。</p>
-<p class="hint">采集器与执行器各用自己的行情。采集器按此前样本估计档位，至少 30 组并跨 5 分钟才定档。报价满 2 秒隐藏，缺失值以 — 表示。</p>
+<p>按 1,000 美元深度计算，另一腿同步反向。此前样本的 P80、P93、P98 直接定开档，重合档合并。开仓后锁定本轮档位，反向过零逐档平仓。</p>
+<p class="hint">两路各自采样，实盘以上方执行器为准。至少 30 组并跨 5 分钟才定档。报价满 2 秒隐藏，缺失值以 — 表示。</p>
 </section></main>
 <script nonce="@nonce">
 const el=id=>document.getElementById(id), put=(id,s)=>{el(id).textContent=s};
 const n=(v,d=8)=>v==null?'—':v.toLocaleString('en-US',{maximumFractionDigits:d});
 const time=t=>t?new Date(t+28800000).toISOString().slice(5,19).replace('T',' '):'—';
-const bands=v=>v?v.map(x=>x.toFixed(1)).join(' / '):'积累中';
+const bands=v=>v?v.map(x=>x.toFixed(2)).join(' / '):'未定档';
 const states={waiting:'等待',watching:'等待开仓',holding:'持仓中',checking:'核账中',halted:'已停新',attention:'需核查'};
 const causes={checking:'核账中',authorization:'等待钱包授权',warming:'积累样本',stale:'等待新报价',settlement:'损益待核',limit:'额度或金额受限',unknown:'成交待核',quota:'请求额度不足',paused:'手动停新',blocked:'账户或服务检查未通过',loss:'达到现金停开线',partial:'部分成交或持仓异常',uncertain:'回报曾中断'};
 const actions={open:'开仓',close:'平仓',reduce:'异常减仓'};
 causes.external='其他仓单占用，停止加仓';causes.network='交易所连接中断';
+causes.cost='已触档，预计不足以覆盖手续费';causes.noband='正价差不足以定档';
 let aging;
 function draw(data,since=performance.now()){
   clearTimeout(aging);
@@ -592,8 +613,10 @@ function draw(data,since=performance.now()){
   put('status',data?label:'连接中断');
   el('status').className=!l||['attention','halted'].includes(l.state)?'warn':
     l.state==='watching'&&l.reason==='ready'?'ok':'';
-  put('targets',l?(l.side?(l.side==='sellXyz'?'空 XYZ / 多 IO':'多 XYZ / 空 IO')+' · 本轮锁定':'执行器估计')+'\\n开 '+bands(l.bands?.open)+' bp\\n平 '+bands(l.bands?.close)+' bp':'仓位和盈亏未知');
-  put('layers',l?.layers==null?'—':l.layers+' / 3');
+  const w=l?.rolling, mode=w?'动态分位':'旧版固定加点';
+  put('targets',l?mode+'　'+(l.side?(l.side==='sellXyz'?'空 XYZ / 多 IO':'多 XYZ / 空 IO')+' · 本轮锁定':'执行器估计')+'\\n开 '+bands(l.bands?.open)+' bp\\n平 '+bands(l.bands?.close)+' bp':'仓位和盈亏未知');
+  put('counts',w?'本次启动以来　触及开档 '+n(w.reached)+' 组　费用不足 '+n(w.cost)+'　报价复核未过 '+n(w.moved)+'　开仓发单 '+n(w.submitted)+' 组（非成交）　往返手续费预算 4 bp':'');
+  put('layers',l?.layers==null?'—':l.layers+' / '+(l.bands?.open.length??'—'));
   put('qty',l?.xyzQty==null?'—':n(l.xyzQty)+' / '+n(l.ioQty));
   put('cycles',n(l?.cycles));put('cash',n(l?.cashUsdc));el('cash').className=l?.cashUsdc>0?'pos':l?.cashUsdc<0?'neg':'';
   put('income',l?'手续费 '+n(l.feeUsdc)+'　资金费 '+n(l.fundingUsdc)+'　预计返还 '+n(l.expectedRebateUsdc,9)+'（自返 '+n(l.selfUsdc,9)+'，推荐 '+n(l.referralUsdc,9)+'）　实收未知':'');
@@ -604,6 +627,22 @@ function drawRows(data,since){
   const list=el('rows');list.replaceChildren();
   const elapsed=performance.now()-since;
   let expire=Infinity;
+  const l=data?.live,w=l?.rolling;
+  if(w){
+    const age=w.sourceAt==null?null:data.at-w.sourceAt+elapsed, fresh=age!==null&&age>=0&&age<2000;
+    if(fresh)expire=Math.min(expire,2000-age);
+    const q=fresh?'卖 XYZ '+n(w.sellXyz,2)+' / 买 XYZ '+n(w.buyXyz,2)+' bp':age===null?'等待双腿报价':'报价过期';
+    const peak=w.peakSell==null?'':'　此前最高 '+n(Math.max(w.peakSell,w.peakBuy),2)+' bp';
+    const source=w.book==='l2'?'增量':w.book==='l2Book'?'快照':'待接入';
+    const gap=fresh&&!l.side&&l.bands?l.bands.open[0]-Math.max(w.sellXyz,w.buyXyz):null;
+    const delta=gap===null?'':gap<=1e-10?'　达到首档':'　距首档 '+(gap<0.01?'<0.01':gap.toFixed(2))+' bp';
+    put('quotes',q+delta+'　'+source+' · '+n(w.samples)+' 组'+peak);
+    if(!fresh&&l.state==='watching'&&l.reason==='ready'){
+      el('status').className='';
+      put('status','等待执行器有效报价');
+    }
+  }else put('quotes',l?'执行器仍按旧规则运行，下方动态档位仅供对照。':'');
+  el('quotes').className=l&&!w?'old':'';
   for(const p of data?.pairs??[]){
     const age=p.sourceAt==null?null:data.at-p.sourceAt+elapsed, fresh=age!==null&&age>=0&&age<2000;
     if(fresh)expire=Math.min(expire,2000-age);

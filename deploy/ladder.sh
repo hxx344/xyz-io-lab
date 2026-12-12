@@ -2,10 +2,15 @@
 set -euo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
 unset NODE_OPTIONS NODE_PATH NODE_EXTRA_CA_CERTS NODE_TLS_REJECT_UNAUTHORIZED
 fail() { printf '%s\n' "$1" >&2; exit 1; }
-[[ $EUID == 0 && $# == 1 && $1 == --activate-nvda-12x3 && -d /run/systemd/system ]] ||
-  fail '仅供原机管理员明确启用 NVDA 三档实盘，每档每腿上限 12 USDC'
+[[ $EUID == 0 && $# == 1 && -d /run/systemd/system ]] || fail '仅供原机管理员使用'
+case "$1" in
+  --activate-nvda-12x3) upgrade=false ;;
+  --upgrade-rolling) upgrade=true ;;
+  *) fail '须明确选择首次启用或升级现有执行器' ;;
+esac
 lab=/opt/xyz-io-lab
 app=/opt/xyz-io-ladder
 conf=/etc/xyz-io-ladder
@@ -92,18 +97,21 @@ WantedBy=multi-user.target
 EOF
 new=false
 if [[ -e $app || -L $app ]]; then
-  [[ -d $app && ! -L $app && $(stat -c %u:%a "$app") == 0:755 ]] && diff -qr "$work" "$app" >/dev/null ||
+  [[ -d $app && ! -L $app && $(stat -c %u:%a "$app") == 0:755 ]] || fail '原执行程序目录无效'
+  $upgrade || diff -qr "$work" "$app" >/dev/null ||
     fail '已有其他版本，保留服务和账本，未自动覆盖'
   [[ -d $conf && ! -L $conf && $(stat -c %u:%a "$conf") == 0:755 ]] || fail '独立配置异常'
   if [[ -f $service && ! -L $service ]] && cmp -s "$work/service" "$service"; then
     [[ -f $conf/agent && ! -L $conf/agent && $(stat -c %u:%a "$conf/agent") == 0:600 ]] || fail '独立授权缺失，拒绝重建'
-    printf '版本一致，保留授权及账本，不重启运行中的服务。\n'
+    if ! $upgrade; then printf '版本一致，保留授权及账本，不重启运行中的服务。\n'; fi
   else
+    $upgrade && fail '原单元缺失或不匹配，拒绝升级'
     [[ ! -e $service && ! -L $service && -f $conf/installing && ! -L $conf/installing &&
        $(stat -c %u:%a "$conf/installing") == 0:600 ]] || fail '存在其他配置，未覆盖'
     new=true
   fi
 else
+  $upgrade && fail '升级仅允许已启用的独立执行器，不创建新授权'
   for path in "$service" "$service.d" "$conf" /var/lib/{,private/}xyz-io-ladder; do
     [[ ! -e $path && ! -L $path ]] || fail '已有独立状态，拒绝覆盖'
   done
@@ -124,6 +132,110 @@ fi
    $(id -u xyz-io-ladder) != 0 && $(id -Gn xyz-io-ladder) == xyz-io-ladder &&
    $(getent passwd xyz-io-ladder) == *:/nonexistent:/usr/sbin/nologin ]] &&
   getent passwd xyz-io-ladder | cmp -s - "$conf/identity" || fail '独立服务身份不符，未启动'
+# 只检查服务自己的脱敏回报，不读账本内容。回报来自持有互斥锁的既有服务。
+flat_report() {
+  local pid
+  pid=$(systemctl show -p MainPID --value "$unit") || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ ]] && systemctl is-active --quiet "$unit" || return 1
+  env -i PATH="$PATH" "$node" -e '
+    const [pid,phase,since] = process.argv.slice(1);
+    const reject = () => process.exit(1);
+    const req = require("node:http").get({ hostname:"127.0.0.1", port:18745, path:"/v1/ladder",
+      headers:{"X-XYZ-Lab":"1"}, signal:AbortSignal.timeout(1200), agent:false }, res=>{
+      if(res.statusCode!==200 || res.headers["x-worker-pid"]!==pid || res.headers["content-type"]!=="application/json") reject();
+      let body="";
+      res.on("error",reject).on("data",chunk=>{ body+=chunk; if(body.length>2048) reject() }).on("end",()=>{
+        const r=JSON.parse(body), now=Date.now();
+        if(!res.complete || r.schema!==1 || r.symbol!=="NVDA" || !Number.isSafeInteger(r.at) ||
+          r.at>now || now-r.at>3000 || !Number.isSafeInteger(r.checkedAt) || r.checkedAt>r.at ||
+          now-r.checkedAt>30000 || r.checkedAt<Number(since) || r.xyzQty!==0 || r.ioQty!==0 ||
+          r.layers!==0 || r.side!==null || !Number.isSafeInteger(r.cycles) ||
+          ![r.cashUsdc,r.feeUsdc,r.fundingUsdc].every(Number.isFinite)) reject();
+        const paused = r.state==="halted" && r.reason==="paused";
+        if(phase==="before" ? !(paused || ["waiting","watching"].includes(r.state)) : !paused) reject();
+        if(phase==="after" ? r.rolling?.policy!=="percentile-v1" : "rolling" in r) reject();
+        const state=[r.cycles,r.cashUsdc,r.feeUsdc,r.fundingUsdc,r.lastAt,r.lastAction];
+        console.log(require("node:crypto").createHash("sha256").update(JSON.stringify(state)).digest("hex"));
+      });
+    });
+    req.on("error", reject).on("upgrade", reject);
+  ' "$pid" "$1" "$2" 2>/dev/null
+}
+wait_flat() {
+  local value attempt
+  for attempt in {1..35}; do
+    if value=$(flat_report "$1" "$2") && [[ $value == "$baseline" ]]; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+restore_ladder() {
+  trap - EXIT HUP INT TERM
+  printf '切换未完成，保留停新和原有账本。\n' >&2
+  if [[ -d $backup ]]; then
+    systemctl stop "$unit" || exit 1
+    if [[ -d $app ]]; then mv -T "$app" "$work" || exit 1; fi
+    mv -T "$backup" "$app" || exit 1
+  fi
+  systemctl start "$unit" || exit 1
+  printf '已恢复旧程序，保持停新，请核对执行器状态。\n' >&2
+  rm -rf -- "$work"
+  exit 1
+}
+if $upgrade; then
+  backup=$app.r11
+  paused=$conf/paused
+  state=/var/lib/xyz-io-ladder
+  [[ ! -e $conf/installing && ! -L $conf/installing && $(stat -c %u:%a "$service") == 0:644 &&
+     -z $(systemctl show -p DropInPaths --value "$unit") && $(systemctl show -p FragmentPath --value "$unit") == "$service" &&
+     $(systemctl show -p NeedDaemonReload --value "$unit") == no ]] && systemctl is-active --quiet "$unit" ||
+    fail '原执行器未运行或加载配置不一致，未升级'
+  [[ -d $state && ! -L $state && $(stat -c %U:%a "$state") == xyz-io-ladder:700 &&
+     -f $state/state.json && ! -L $state/state.json && $(stat -c %U:%a "$state/state.json") == xyz-io-ladder:600 ]] ||
+    fail '没有有效的既有账本，未升级'
+  invalid=$(find "$app" \( ! -uid 0 -o -perm /022 -o ! \( -type d -o -type f \) \) -print -quit)
+  [[ -z $invalid ]] && cmp -s "$app/service" "$service" && cmp -s "$app/package.json" "$work/package.json" ||
+    fail '原程序或权限不匹配，未升级'
+  if diff -qr "$work" "$app" >/dev/null; then
+    printf '已安装相同动态版本，未重启或修改停新状态。\n'
+    exit 0
+  fi
+  prior=$(cd "$app" && sha256sum ladder/*.ts live/*.ts src/*.ts | sha256sum)
+  [[ ${prior%% *} == 72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5 &&
+     ! -e $backup && ! -L $backup ]] || fail '仅支持从正式 r11 升级，原程序和备份保留'
+  baseline=$(flat_report before 0) || fail '当前未核实双腿空仓无单或仍有在途，原执行器保持运行'
+  [[ $baseline =~ ^[0-9a-f]{64}$ ]] || fail '原核账回报不完整'
+  own_pause=
+  if [[ ! -e $paused && ! -L $paused ]]; then
+    # 以不覆盖的方式创建，已有或并发的手动停新永不撤销。
+    (set -C; : >"$paused") || fail '停新状态有变化，未升级'
+    own_pause=$(stat -c '%d:%i:%y:%z' "$paused")
+  fi
+  [[ -f $paused && ! -L $paused && $(stat -c %u "$paused") == 0 ]] || fail '暂停标记不符，未升级'
+  printf '正在停新并等待原执行器再次核实空仓无单，保留原账户、授权及账本。\n'
+  wait_flat paused "$(date +%s%3N)" || fail '未取得暂停后的空仓证明，保留原进程及停新标记'
+  journal_stamp=$(stat -c '%d:%i:%y:%z' "$state/state.json")
+  trap restore_ladder EXIT
+  trap 'exit 1' HUP INT TERM
+  systemctl stop "$unit"
+  [[ $(systemctl show -p ActiveState --value "$unit") == inactive && -f $paused &&
+     $(stat -c '%d:%i:%y:%z' "$state/state.json") == "$journal_stamp" ]] || fail '停止期间状态发生变化'
+  mv -T "$app" "$backup"
+  mv -T "$work" "$app"
+  start=$(date +%s%3N)
+  systemctl start "$unit"
+  wait_flat after "$start" || fail '新程序未能在停新状态核实原账户与账本'
+  [[ $(stat -c '%d:%i:%y:%z' "$state/state.json") == "$journal_stamp" ]] || fail '升级期间原账本发生变化'
+  trap - EXIT HUP INT TERM
+  if [[ -n $own_pause && $(stat -c '%d:%i:%y:%z' "$paused") == "$own_pause" ]]; then
+    rm -- "$paused"
+    printf '滚动分位已生效，恢复原有运行状态。先积累至少 30 组、跨 5 分钟的新行情。\n'
+  else
+    printf '滚动分位已生效，保留管理员停新状态。\n'
+  fi
+  exit 0
+fi
+
 if $new; then
   if [[ -e $conf/agent || -L $conf/agent ]]; then
     [[ -f $conf/agent && ! -L $conf/agent && $(stat -c %u:%a "$conf/agent") == 0:600 ]] || fail '原授权异常'

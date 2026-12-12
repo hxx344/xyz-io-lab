@@ -73,6 +73,11 @@ function limit(quote: bigint, market: Market, buy: boolean, slipBps: bigint): bi
   return price;
 }
 
+// 独立阶梯策略没有追价预算。原始顶档必须满足交易所报价精度，不能因截位变成无效限价。
+export function topLimit(book: Book, market: Market, buy: boolean): string {
+  return formatUnits(limit(parseUnits(buy ? book.ask : book.bid), market, buy, 0n));
+}
+
 export function planEntry(input: {
   now: number; freeUsdc: string; markets: Pair<Market>; books: Pair<Book>; capacity: Pair<Capacity>;
 }): { orders: [Planned, Planned]; cap: string; estimatedLoss: string } {

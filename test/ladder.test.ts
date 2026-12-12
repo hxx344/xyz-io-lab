@@ -3,10 +3,11 @@ import test, { type TestContext } from 'node:test';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { engine, type Driver } from '../ladder/engine.ts';
+import { coversFees } from '../ladder/strategy.ts';
 import { journal } from '../ladder/store.ts';
 import { amounts, settle } from '../ladder/accounting.ts';
 import { signedOrders } from '../live/sign.ts';
-import { formatUnits, parseUnits, type Dex } from '../live/sizing.ts';
+import { formatUnits, parseUnits, topLimit, type Dex } from '../live/sizing.ts';
 import type { Proof } from '../live/reconcile.ts';
 import { rollingBands, type BandRow } from '../src/reference-replay.ts';
 import { publicExecution } from '../src/reference-capture.ts';
@@ -20,21 +21,38 @@ test('三档按同品种过去的样本估计，当前尖峰、重发、断线�
     aAt:t-200, aDepthAt:t-200, bAt:t-100, bDepthAt:t-100,
     aBid0:x,aBid1k:x,aAsk0:x+0.01,aAsk1k:x+0.01,bBid0:99.99,bBid1k:99.99,bAsk0:100,bAsk1k:100,
   });
-  for (let i=1;i<=30;i++) { bank.record(row(10000*i)); bank.record(row(10000*i)); }
+  for (let i=1;i<=30;i++) {
+    const v = row(10000*i, i <= 24 ? 100.0252 : i <= 28 ? 100.0293 : 100.0316);
+    bank.record(v); bank.record(v);
+  }
   assert.equal(bank.view(300000).pairs[0].bands,null);
   bank.record(row(310000,101));
   const current = bank.view(310000).pairs[0];
   assert.equal(current.samples,30);
-  assert.deepEqual(current.bands,{open:[8,9,10],close:[0.5,1,1.5]});
+  assert.deepEqual(current.bands,{open:[2.52,2.93,3.16],close:[0.63,1.26,1.89]});
+  assert.ok(current.peakSell! < 3.17 && current.peakBuy! < 0 && bank.valid(current));
   assert.ok(current.sellXyz! > 99);
   assert.equal(bank.view(310000).pairs[1].samples,0);
   bank.record({ ...row(320000), aAt:310000 });
   assert.equal(bank.view(320000).pairs[0].observedAt,310000);
   bank.record({ kind:'gap', symbol:row(1).symbol, reason:'l2_conflict' });
+  assert.ok(!bank.valid(current));
   assert.equal(bank.view(320000).pairs[0].bands,null);
   bank.record(row(330000));
   bank.record({kind:'disconnect'});
   assert.equal(bank.view(330000).pairs[0].observedAt,null);
+  for (let j=1;j<=31;j++) bank.record(row(330000+j*10000,100.022));
+  assert.deepEqual(bank.view(640000).pairs[0].bands,{open:[2.2],close:[0.55]});
+  bank.record(row(701000));
+  assert.equal(bank.view(701000).pairs[0].samples,0);
+  for (let j=1;j<=31;j++) bank.record(row(701000+j*10000));
+  assert.equal(bank.view(1011000).pairs[0].bands,null);
+  for (let j=1;j<=65;j++) bank.record({ ...row(1011000+j*60000,99.96),bookSource:'l2' });
+  const reversed = bank.view(4911000).pairs[0];
+  assert.equal(reversed.samples,60);
+  assert.equal(reversed.book,'l2');
+  assert.ok(reversed.peakBuy! > 2 && reversed.peakSell! < 0);
+  assert.deepEqual(reversed.bands?.open,[2]);
 });
 function setup(t: TestContext) {
   const sim = simulator(t), { key, transport } = sim.args();
@@ -46,7 +64,7 @@ function setup(t: TestContext) {
   log.init();
   const flags = { paused:false, flip:false, stopped:true, stale:false };
   const api: Driver = {
-    user: sim.user, verify: async () => now + 1e7, pause: () => flags.paused,
+    user: sim.user, verify: async () => now + 1e7, pause: () => flags.paused, valid: () => true,
     guard() { if (!flags.stopped) throw Error('OLD_WRITER'); },
     sign: g => signedOrders(g.orders,g.nonce,g.expiresAfter,key),
     save: log.save,
@@ -73,10 +91,11 @@ function setup(t: TestContext) {
     return { symbol:'NVDA',observedAt:now,sourceAt:now-50,samples:100,
       sellXyz:-edge,buyXyz:edge,bands };
   }
-  async function tick(edge: number, bands = start, dt = 1500) {
+  async function tick(edge: number, bands = start, dt = 1500, top?: number) {
     now += dt;
     flags.flip = edge < 0;
     const r = row(edge,bands);
+    if (top !== undefined) r.top = { buyXyz:top, sellXyz:-top };
     await instance.step(r);
     return instance.view(r);
   }
@@ -105,6 +124,12 @@ test('实签合成交易逐档加仓、穿零逐档减仓、重启恢复且下�
   assert.equal(close.receivedUsdc,null);
   assert.equal(close.cashUsdc,Number(formatUnits(sim.fills.reduce((v,f) => v+parseUnits(f.closedPnl)-parseUnits(f.fee),0n))));
   assert.deepEqual(publicExecution(close,Date.now()),close);
+  const {rolling, ...old} = close;
+  assert.deepEqual(publicExecution(old,Date.now()),old);
+  for (const bad of [{extra:'x'}, {submitted:10}, {samples:3601}, {policy:'x'}, {sourceAt:Date.now()+1},
+    {peakSell:NaN}, {book:'x'}, {cost:-1}]) {
+    assert.equal(publicExecution({...close,rolling:{...rolling,...bad}},Date.now()),null);
+  }
   assert.equal(publicExecution({...close,account:sim.user},Date.now()),null);
   assert.equal(publicExecution(close,Date.now()+5001),null);
   assert.equal(log.read().cycle,null);
@@ -119,6 +144,46 @@ test('实签合成交易逐档加仓、穿零逐档减仓、重启恢复且下�
   restart();
   assert.equal((await tick(-10,undefined,7000)).side,'sellXyz');
   assert.equal(sim.changes.length,0);
+});
+test('窄带到价仅是候选，费用过线才按实际顶档开仓，锁档减仓不受开仓预算影响', async t => {
+  const {api,sim,tick,flags} = setup(t);
+  const q = (await api.venue.snapshot('io')).data;
+  assert.throws(() => topLimit({...q,bid:'120.011'}, {asset:1,szDecimals:3}, false),/UNMARKETABLE_LIMIT/);
+  const bands = {open:[2.52],close:[0.63]};
+  assert.equal(coversFees(3.37,0.63),false);
+  assert.equal(coversFees(3.371,0.63),true);
+  let spent = 0;
+  const { snapshot } = api.venue;
+  api.venue.snapshot = async d => {
+    const p = await snapshot(d);
+    const top = d === 'xyz' ? ['120','120.01'] : flags.flip ? ['119.98','119.99']
+      : ++spent === 1 ? ['120.05','120.06'] : ['120.06','120.07'];
+    return {...p, data:{...p.data,bid:top[0],ask:top[1]}};
+  };
+  assert.equal((await tick(2.51,bands)).rolling.reached,0);
+  assert.equal((await tick(2.519999999999,bands,1500,3.37)).reason,'cost');
+  assert.equal(spent,0);
+  assert.equal((await tick(3.31,bands,1500,4.16)).reason,'cost');
+  assert.equal(sim.calls.length,0);
+  const open = await tick(3.31,bands,1500,4.16);
+  assert.equal(open.layers,1);
+  assert.deepEqual([open.rolling.reached,open.rolling.cost,open.rolling.submitted],[3,2,1]);
+  assert.deepEqual(publicExecution(open,Date.now()),open);
+  assert.deepEqual(sim.orders()[0].map(o=>o.p),['120.01','120.06']);
+  assert.equal((await tick(9)).layers,1);
+  flags.paused = true;
+  assert.equal((await tick(-0.62)).layers,1);
+  assert.equal((await tick(-0.63)).cycles,1);
+  assert.ok(sim.orders()[1].every(o => o.r));
+});
+test('复核期间行情连接失效，信号失去资格且不写开仓意图', async t => {
+  const {api,sim,tick,log} = setup(t);
+  const {snapshot} = api.venue;
+  api.venue.snapshot = d => { api.valid = () => false; return snapshot(d); };
+  const r = await tick(3.31,{open:[2.52],close:[0.63]});
+  assert.equal(r.rolling.moved,1);
+  assert.equal(sim.calls.length,0);
+  assert.equal(log.read().cycle,null);
 });
 for (const mode of ['one','partial'] as const) test(mode+' 只减已证实敞口，归零仍锁定停新', async t => {
   const { sim,tick,restart,log } = setup(t);

@@ -1,5 +1,5 @@
 import { check, dexes, type Group, type Intent } from '../live/common.ts';
-import { parseUnits, formatUnits, planEntry, planExit, type Book, type Market, type Pair, type Planned } from '../live/sizing.ts';
+import { parseUnits, formatUnits, planEntry, planExit, topLimit, type Book, type Market, type Pair, type Planned } from '../live/sizing.ts';
 import type { availability } from '../live/venue.ts';
 import { spreads, type BandRow, type Bands } from '../src/reference-replay.ts';
 
@@ -7,6 +7,8 @@ export type Side = 'sellXyz' | 'buyXyz';
 export type Cycle = { intent: Intent; side: Side; bands: Bands; rescues: number; lastMiss?: Group };
 export type Signal = { kind: 'open' | 'close'; side: Side; level: number; threshold: number; bands: Bands };
 export const opposite = (side: Side) => side === 'buyXyz' ? 'sellXyz' : 'buyXyz';
+// 比率转 bp 后，消除二进制表示对恰好到档的末位影响。
+const reached = (edge: number, target: number) => edge + 1e-10 >= target;
 
 export function levels(c: Cycle) {
   const orders = c.intent.groups.filter(g => !g.notSent);
@@ -24,30 +26,35 @@ export function decide(row: BandRow, current: Cycle | null, now: number, allow: 
   const bands = current?.bands ?? row.bands;
   if (!bands || (!current && row.samples < 30)) return null;
   const { open, close } = bands;
-  check([open,close].every(arr => arr.length === 3 && arr.every((v,i) =>
-    Number.isFinite(v) && v > 0 && v < 1000 && (!i || v > arr[i-1]))) &&
-    open.every((v,i) => v >= 8 + i) && close[2] < open[0], 'BAD_BANDS');
+  check(open.length === close.length && open.length >= 1 && open.length <= 3 &&
+    [open,close].every(arr => arr.every((v,i) => Number.isFinite(v) && v > 0 && v <= 1000 && (!i || v > arr[i-1]))) &&
+    close.at(-1)! < open[0], 'BAD_BANDS');
   const side = current?.side ?? (row.sellXyz! > row.buyXyz! ? 'sellXyz' : 'buyXyz');
   const { layers, closed } = current ? levels(current) : { layers: 0, closed: 0 };
-  if (current && layers > 0 && row[opposite(side)]! >= close[closed]) {
+  if (current && layers > 0 && reached(row[opposite(side)]!, close[closed])) {
     return { kind: 'close', side: opposite(side), level: closed, threshold: close[closed], bands };
   }
-  if (!allow || closed || layers >= 3 || row[side]! < open[layers]) return null;
+  if (!allow || closed || layers >= open.length || !reached(row[side]!,open[layers])) return null;
   return { kind: 'open', side, level: layers, threshold: open[layers], bands };
 }
 
-// 取整向盘口内侧，每腿最多让 1 bp；若最小变动超过偏移则只吃顶档。
-function price(order: Planned, book: Book, market: Market) {
-  const quote = parseUnits(order.buy ? book.ask : book.bid);
-  const tick = 10n ** BigInt(Math.max(2 + market.szDecimals, quote.toString().length - 5));
-  const move = quote / (10000n * tick) * tick;
-  return formatUnits(quote + (order.buy ? move : -move));
+// 只按四笔各 1 bp 计现金费。假定平仓买入名义与开仓相同，连卖腿价差上的费用也计入。
+// 这只是首个平档的条件测算，不保证能平仓，也不预测资金费。
+export function coversFees(openBp: number, exitBp: number) {
+  return (openBp + exitBp) * 9999 > 40000;
+}
+function checkCash(orders: Planned[], exitBp: number) {
+  const buy = parseUnits(orders.find(o => o.buy)!.price);
+  const sell = parseUnits(orders.find(o => !o.buy)!.price);
+  const cents = BigInt(Math.floor(exitBp * 100 + 1e-8));
+  const gross = (sell - buy) * 1_000_000n + cents * buy;
+  check(gross * 9999n > buy * 4_000_000n, 'CASH_COST');
 }
 export function prepare(signal: Signal, current: Cycle | null, books: Pair<Book>, markets: Pair<Market>,
   now: number, funds: Awaited<ReturnType<typeof availability>> | null, cash: bigint) {
   const x = books.xyz, i = books.io;
   const spread = spreads(Number(x.bid), Number(x.ask), Number(i.bid), Number(i.ask));
-  check(spread[signal.side] >= signal.threshold && spread[signal.side] <= 1000, 'MOVED');
+  check(reached(spread[signal.side],signal.threshold) && spread[signal.side] <= 1000, 'MOVED');
   let orders: Planned[];
   if (signal.kind === 'open') {
     check(funds && signal.level < 3, 'INVALID_SIZE');
@@ -66,5 +73,8 @@ export function prepare(signal: Signal, current: Cycle | null, books: Pair<Book>
     });
   }
   check(orders[0].buy === (signal.side === 'buyXyz') && orders[1].buy !== orders[0].buy, 'SIDE_CHANGED');
-  return orders.map(o => ({ ...o, price: price(o, books[o.dex], markets[o.dex]) }));
+  // 两腿以全部委托量复核深度，正常限价不向外偏移，异常减险另走原有保护。
+  const limited = orders.map(o => ({ ...o, price: topLimit(books[o.dex], markets[o.dex], o.buy) }));
+  if (signal.kind === 'open') checkCash(limited, signal.bands.close[0]);
+  return limited;
 }
