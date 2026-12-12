@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const BRANCH = 'codex/xyz-io-stable';
+// 与原型及只读展示的 schema 1 整数范围一致。
+export const MAX_VERSION = 1e13 - 1;
 export const REPO = 'hxx344/xyz-io-lab';
 const raw = 'https://raw.githubusercontent.com/' + REPO + '/';
 export const channelUrl = raw + BRANCH + '/channel.json';
@@ -31,7 +33,7 @@ export function manifest(release: Envelope, key = publicKey): Manifest {
   if (typeof body !== 'string' || body.length > 4096 || typeof signature !== 'string'
     || !verify(null, Buffer.from(body), key, Buffer.from(signature, 'base64'))) throw Error('通道签名无效');
   const m: Manifest = JSON.parse(body);
-  if (m.channel !== BRANCH || !Number.isSafeInteger(m.version) || m.version <= 0
+  if (m.channel !== BRANCH || !Number.isSafeInteger(m.version) || m.version <= 0 || m.version > MAX_VERSION
     || !/^[a-f0-9]{40}$/.test(m.commit) || Object.keys(m.hashes).length !== files.length
     || !files.every(name => /^[a-f0-9]{64}$/.test(m.hashes[name]))) throw Error('更新清单格式错误');
   return m;
@@ -169,11 +171,16 @@ export async function recorder(dir: string, key = publicKey) {
   let version = 0;
   let promoted = false;
   const tried = new Set<number>();
-  for (const current of [state.active, known, state.previous]) {
-    if (!current) continue;
+  // 观察程序回退时可能清空 previous。采集故障标记仍须让位于已验签的独立好副本。
+  const candidates = [state.active, known, state.previous].flatMap(current => {
+    if (!current) return [];
+    try { return [{ current, m: checkBundle(current, key) }]; }
+    catch { console.error('采集副本校验失败'); return []; }
+  });
+  candidates.sort((a, b) => Number(String(a.m.version) === failed) - Number(String(b.m.version) === failed));
+  for (const { current, m } of candidates) {
     try {
-      const m = checkBundle(current, key);
-      if (tried.has(m.version) || (String(m.version) === failed && state.previous)) continue;
+      if (tried.has(m.version)) continue;
       tried.add(m.version);
       const build = mkdtempSync(join(tmp, 'run-'));
       for (const name of files) writeFileSync(join(build, name), current.sources[name], { flag: 'wx', mode: 0o600 });

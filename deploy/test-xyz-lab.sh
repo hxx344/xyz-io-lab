@@ -61,8 +61,9 @@ globalThis.fetch = async url => {
 }
 const old = fixture(4), next = fixture(5);
 // 只在临时安装包内调整固定旧引导摘要，生产安装器没有传入摘要或替换公钥的接口。
-const migration = template.replace(/^  legacy=[a-f0-9]{64}$/m, '  legacy=' + sha(old));
-if (migration === template) throw Error('未找到迁移摘要');
+const r4 = 'bf9b40a692db29898fad3127e7f9afc057d1c0cb20afd494f96b7bef46b92ad8';
+if (template.match(/^legacy=.*$/gm)?.join('\n') !== 'legacy=' + r4) throw Error('已发布的 r4 引导摘要不符');
+const migration = template.replace('legacy=' + r4, 'legacy=' + sha(old));
 writeFileSync(work + '/install.sh', installer(template, old));
 writeFileSync(work + '/migrate.sh', installer(migration, next));
 writeFileSync(work + '/old.ts', old);
@@ -73,19 +74,27 @@ JS
 ref=0x1111111111111111111111111111111111111111
 app=/opt/xyz-io-lab
 state=/var/lib/xyz-io-lab
-migrate() {
+unit=/etc/systemd/system/xyz-io-lab
+entry=$app/lab-update.ts
+invoke_installer() {
   local status=0
-  sudo bash "$work/migrate.sh" --migrate "$@" >"$work/result" 2>&1 || status=$?
+  sudo bash "$work/migrate.sh" "$@" >"$work/result" 2>&1 || status=$?
   if grep -Eq '0x[0-9A-Fa-f]{40}|100\.101\.10\.' "$work/result"; then echo '迁移输出包含配置' >&2; exit 1; fi
   return "$status"
+}
+migrate() { invoke_installer --migrate; }
+reject_install() {
+  local reason=$1
+  shift
+  if invoke_installer "$@"; then echo "本应拒绝安装，预期原因为 $reason" >&2; exit 1; fi
+  grep -qF -- "$reason" "$work/result" || { cat "$work/result" >&2; exit 1; }
 }
 reject_migration() {
   local reason=$1
   shift
-  if migrate "$@"; then echo '不应接受本次迁移' >&2; exit 1; fi
-  grep -qF "$reason" "$work/result"
+  reject_install "$reason" --migrate "$@"
 }
-reject_migration '缺少原配置'
+reject_migration '缺少原引导'
 reject_migration '只能单独使用' --import
 [[ ! -e $app/accounts.env && ! -e $app/lab-update.ts && ! -e /etc/systemd/system/xyz-io-lab.timer ]]
 # 在一次性 runner 本机模拟专网网卡和指定设备，不访问真实账户或外部网络。
@@ -98,7 +107,8 @@ systemctl is-active --quiet xyz-io-lab.timer
 systemctl show xyz-io-lab.service --property=DynamicUser | grep -qx DynamicUser=yes
 # 首装缺账户仍能与平台分离运行，再从平台补录地址。所有文件与 IPC 应答只用替身。
 accounts=/opt/xyz-io-lab/accounts.env
-for config in "$accounts" /opt/xyz-io-lab/capture.env; do
+capture=$app/capture.env
+for config in "$accounts" "$capture"; do
   [[ $(sudo stat -c '%u:%h:%a' "$config") == 0:1:600 ]]
 done
 [[ $(sudo cat "$accounts") == "XYZ_REFERENCE=$ref" ]]
@@ -107,6 +117,22 @@ sudo grep -q '"accounts":null' /var/lib/xyz-io-lab/latest.json
 capture_pid() { systemctl show xyz-io-lab-capture.service --property=MainPID --value; }
 pid=$(capture_pid)
 [[ $pid != 0 ]]
+# 普通入口不得绕过迁移。既有引导、两份配置、服务和 PID 均保持不变。
+installed() {
+  local files=("$accounts" "$capture" "$unit.service" "$unit-capture.service" "$unit.timer")
+  sudo stat -c '%i:%u:%a:%s:%y' "${files[@]}" "$app/node"
+  sudo sha256sum "${files[@]}"
+  systemctl show xyz-io-lab.timer --property=ActiveEnterTimestampMonotonic
+}
+before=$(installed)
+reject_install '--migrate' "$ref"
+reject_install '--migrate' "$ref" --import
+sudo mv "$entry" "$work/removed-entry"
+reject_install '已有服务单元但缺少原引导' "$ref" --import
+[[ ! -e $entry ]]
+sudo mv "$work/removed-entry" "$entry"
+sudo cmp "$work/old.ts" "$entry"
+[[ $(installed) == "$before" && $(capture_pid) == "$pid" ]]
 # 未导入自有账户也可迁移。观察启动失败时回退旧引导，采集不受影响。
 sudo touch "$app/test-fail-start"
 reject_migration '已恢复原引导'
@@ -232,8 +258,6 @@ sudo systemctl restart xyz-io-lab-capture.service
 
 # 识别原机失败时不得改变配置、引导或运行中的采集。测试数据全部是本次生成的地址。
 pid=$(capture_pid)
-capture=$app/capture.env
-entry=$app/lab-update.ts
 sudo cp "$capture" "$work/capture"
 sudo cp "$accounts" "$work/accounts"
 sudo chmod 644 "$accounts"
@@ -258,16 +282,45 @@ reject_migration '原配置含无效字符'
 sudo cp "$work/accounts" "$accounts"
 sudo cmp "$work/old.ts" "$entry"
 printf '\n' | sudo tee -a "$entry" >/dev/null
+before=$(installed)
+unknown=$(sudo sha256sum "$entry")
+reject_install '原引导摘要不符' "$ref" --import
 reject_migration '原引导摘要不符'
+[[ $(installed) == "$before" && $(sudo sha256sum "$entry") == "$unknown" ]]
 sudo cp "$work/old.ts" "$entry"
 [[ $(capture_pid) == "$pid" ]]
 
+# 停用、被覆盖或与 systemd 内存不一致的单元均不属于可直接迁移的安装。
+sudo systemctl stop xyz-io-lab.timer
+reject_migration '原服务加载状态不符'
+[[ $(systemctl is-active xyz-io-lab.timer) == inactive ]]
+sudo systemctl start xyz-io-lab.timer
+sudo systemctl disable xyz-io-lab-capture.service
+reject_migration '原服务加载状态不符'
+[[ $(systemctl is-enabled xyz-io-lab-capture.service) == disabled ]]
+sudo systemctl enable xyz-io-lab-capture.service
+sudo cp "$unit.service" "$work/service"
+printf '\n# test\n' | sudo tee -a "$unit.service" >/dev/null
+reject_migration '原服务单元内容不符'
+sudo systemctl daemon-reload
+sudo cp "$work/service" "$unit.service"
+reject_migration '原服务加载状态不符'
+sudo install -d -m 755 "$unit.service.d"
+printf '[Service]\nTimeoutStartSec=241\n' | sudo tee "$unit.service.d/test.conf" >/dev/null
+sudo systemctl daemon-reload
+reject_migration '原服务加载状态不符'
+sudo rm "$unit.service.d/test.conf"
+sudo rmdir "$unit.service.d"
+sudo systemctl daemon-reload
+sudo cmp "$work/old.ts" "$entry"
+[[ $(capture_pid) == "$pid" ]]
+
 # 迁移只换更新器，观察、采集的工作目录与身份不变。签名无效时保留 r4，后续周期可自动恢复。
+segment=$(sudo find "$state/segments" -type f -name '*.jsonl.gz' -print -quit)
+[[ -n $segment ]]
 preserved() {
-  local files=("$accounts" "$capture" /etc/systemd/system/xyz-io-lab{.service,-capture.service,.timer} "$state/segments/progress-v1.json")
-  sudo stat -c '%i:%u:%a:%s:%y' "${files[@]}" "$app/node"
-  sudo sha256sum "${files[@]}"
-  systemctl show xyz-io-lab.timer --property=ActiveEnterTimestampMonotonic
+  installed
+  sudo sha256sum "$state/segments/progress-v1.json" "$segment"
 }
 before=$(preserved)
 versions=$(sudo sha256sum "$state/versions.json")
@@ -307,6 +360,10 @@ post_progress 1 5 --interface 100.101.10.201 -f
 "${local_view[@]}" -f | grep -q '"revision":2,.*"published":5,'
 systemctl is-active --quiet xyz-io-lab.timer
 sudo systemctl stop xyz-io-lab-capture.service
+# 已迁移也必须先核对服务状态，不能误报成功或重启用户停掉的采集。
+reject_migration '原服务加载状态不符'
+[[ $(systemctl is-active xyz-io-lab-capture.service) == inactive ]]
+sudo cmp "$work/next.ts" "$entry"
 sudo find /var/lib/xyz-io-lab/segments -name '*.jsonl.gz' -exec gzip -cd {} \; | grep '"kind":"connect"'
 sudo systemctl disable xyz-io-lab-capture.service
 sudo systemctl disable --now xyz-io-lab.timer

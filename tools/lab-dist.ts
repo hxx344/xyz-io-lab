@@ -21,7 +21,7 @@ function packageRelease(tag: string) {
     verifyArtifacts(pack, version, commit, envelope, read(ref, 'install.sh'));
     output(pack);
     const archive = execFileSync('git', ['archive', '--format=tar.gz', '--prefix=xyz-io-lab-' + tag + '/', commit, '--',
-      ...files.map(file => 'src/' + file)], { windowsHide: true, timeout: 30_000 });
+      ...files.map(file => 'src/' + file)], { windowsHide: true, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
     const assets: Record<string, Buffer | string> = { 'channel.json': raw, 'install.sh': pack.script,
       ['xyz-io-lab-' + tag + '.tar.gz']: archive };
     const sums = Object.entries(assets).map(([name, data]) => {

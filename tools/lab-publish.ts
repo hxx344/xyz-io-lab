@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { sign } from 'node:crypto';
-import { BRANCH, REPO, manifest, sha, type Manifest } from './lab-update.ts';
+import { BRANCH, REPO, MAX_VERSION, manifest, sha, type Manifest } from './lab-update.ts';
 import { build, verifyArtifacts } from './lab-build.ts';
 export { installer } from './lab-build.ts';
 
@@ -15,8 +15,8 @@ function git(args: string[], input?: string) {
 export type Run = { event: string; headBranch: string; headSha: string; status: string; conclusion: string | null };
 
 export function checkRelease(version: number, previous: number | null, commit: string, remote: string, run?: Run) {
-  if (!Number.isSafeInteger(version) || (previous === null ? version !== 5 : version <= previous)) {
-    throw Error('首次发布须为 r5，后续版本号须严格递增');
+  if (!Number.isSafeInteger(version) || version > MAX_VERSION || version !== (previous ?? 4) + 1) {
+    throw Error('首次发布须为 r5，之后在协议范围内逐版递增');
   }
   if (!/^[a-f0-9]{40}$/.test(commit) || commit !== remote || run?.event !== 'push' || run.headBranch !== 'main'
     || run.headSha !== commit || run.status !== 'completed' || run.conclusion !== 'success') {

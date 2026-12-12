@@ -1,6 +1,7 @@
 // 本机按服务器封口的时间窗口回放。专网回传仅写展示摘要，不传文件、账户或委托。
 import { randomInt } from 'node:crypto';
 import { request } from 'node:http';
+import { lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -8,7 +9,8 @@ import { LAB_SYMBOLS, PORT, tailAddress, type Round, type Stage, type Update } f
 import { MAX_RAW_BYTES, readSegment } from '../src/reference-spool.ts';
 import { sync } from './lab-sync.ts';
 import { windowReports } from './lab-window.ts';
-import { channelUrl, manifest } from './lab-update.ts';
+import { channelUrl, manifest, MAX_VERSION } from './lab-update.ts';
+import { labRounds } from './lab-rounds.ts';
 import { labHost } from './lab-host.ts';
 
 export async function publishedVersion() {
@@ -52,14 +54,17 @@ async function exchange(host: string, input?: Update) {
 export async function getProgress(host = labHost()) {
   const { data, localReady, generation } = await exchange(host);
   const view = JSON.parse(data.toString());
-  if (!Number.isSafeInteger(generation) || generation < 1 || view.schema !== 1 || !Number.isSafeInteger(view.version) || view.version < 1 || !Number.isSafeInteger(view.startedAt)
-    || (view.iteration !== null && (!Number.isSafeInteger(view.iteration.revision) || !Array.isArray(view.iteration.rounds)))) {
+  const version = (n: number) => Number.isSafeInteger(n) && n >= 1 && n <= MAX_VERSION;
+  if (!Number.isSafeInteger(generation) || generation < 1 || view.schema !== 1 || !version(view.version) || !Number.isSafeInteger(view.startedAt)
+    || (view.iteration !== null && (!Number.isSafeInteger(view.iteration.revision) || !version(view.iteration.published)
+      || !Array.isArray(view.iteration.rounds)))) {
     throw Error('不支持该摘要版本');
   }
   const last = view.iteration?.rounds.find((r: Round) => r.kind === 'replay');
   if (last && !Number.isSafeInteger(last.to)) throw Error('非法窗口');
   return { generation, localReady, version: Number(view.version), startedAt: Number(view.startedAt),
-    revision: Number(view.iteration?.revision ?? 0), lastTo: last ? Number(last.to) : null };
+    revision: Number(view.iteration?.revision ?? 0), lastPublished: Number(view.iteration?.published ?? 0),
+    lastTo: last ? Number(last.to) : null };
 }
 
 export function replayRound(storage: string, from: number, to: number, version: number): Round {
@@ -75,12 +80,35 @@ export function replayRound(storage: string, from: number, to: number, version: 
   }) };
 }
 
+export function channelCovers(remote: { version: number; lastPublished: number }, published: number) {
+  return published >= Math.max(remote.version, remote.lastPublished);
+}
+
+// 仅启用指挥轮次的本机要求领到在途实验。未启用时独立 CLI 仍能使用。
+export function reportGuard(dir = join(homedir(), '.cache/xyz-io-lab'), actor = process.env.CODEX_THREAD_ID ?? '') {
+  function current() {
+    const path = join(dir, 'rotation.json');
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return null;
+    if (!stat.isFile() || stat.nlink !== 1) throw Error('轮次配置异常');
+    const state = labRounds(dir, actor, ['status']);
+    if (actor !== state.owner || !state.running || state.pending) throw Error('非当班会话或没有在途实验');
+    return state.generation + '/' + state.running;
+  }
+  const initial = current();
+  return () => {
+    if (current() !== initial) throw Error('实验已切换，停止回传');
+  };
+}
+
 export async function publisher(host: string) {
+  const verifyOwner = reportGuard();
   const [initial, published] = await Promise.all([getProgress(host), publishedVersion()]);
   const task = randomInt(1, 1e13);
   let revision = initial.revision;
-  if (published < initial.version) throw Error('通道尚未刷新');
+  if (!channelCovers(initial, published)) throw Error('通道尚未刷新');
   async function send(stage: Stage, round: Round | null = null) {
+    verifyOwner();
     await exchange(host, { generation: initial.generation, task, revision, published, stage, round });
     revision++;
   }

@@ -9,11 +9,18 @@ import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import { PORT, PROGRESS_PORT, LAB_SYMBOLS, exportServer, progressServer, progressState,
   type Round, type Update } from '../src/reference-capture.ts';
 import { openSpool } from '../src/reference-spool.ts';
-import { replayRound, reportWindow } from '../tools/lab-report.ts';
+import { channelCovers, replayRound, reportWindow } from '../tools/lab-report.ts';
 
 const host = '100.74.2.1', peer = '100.74.2.2', loopback = '127.0.0.1';
 const updateFor = (generation: number): Update => ({ generation, task: 1234, revision: 0, published: 4, stage: 'sync', round: null });
 const started = Date.now() - 300_000;
+
+test('签名通道必须同时追上运行版和服务器最近接受的发布号', () => {
+  assert.equal(channelCovers({ version: 4, lastPublished: 6 }, 5), false);
+  assert.equal(channelCovers({ version: 6, lastPublished: 4 }, 5), false);
+  assert.equal(channelCovers({ version: 4, lastPublished: 6 }, 6), true);
+  assert.equal(channelCovers({ version: 4, lastPublished: 0 }, 5), true);
+});
 
 function fixture(t: TestContext) {
   const dir = makeTempDir('iteration-');
@@ -139,7 +146,7 @@ test('展示回放使用当前运行期完整分片、固定参数和真实接�
   spool.write({ kind: 'gap', observedAt: at + 1000, symbol: 'xyz:MU|entropy:MU', reason: 'stale' });
   spool.close();
   const initial = updateFor(local.generation);
-  const init = { generation: local.generation, startedAt: started, lastTo: started + 1, version: 4, localReady: true, revision: 1 };
+  const init = { generation: local.generation, startedAt: started, lastTo: started + 1, version: 4, lastPublished: 4, localReady: true, revision: 1 };
   const result = { latest: spool.reader.index().files.at(-1), storage: dir, version: 4,
     serverAt: Date.now(), remaining: 0, truncated: false } as Parameters<typeof reportWindow>[1];
   const { from, to } = reportWindow(init, result);

@@ -3,7 +3,7 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { BRANCH, channelUrl, cycle, files, sha } from '../tools/lab-update.ts';
+import { BRANCH, channelUrl, cycle, files, manifest, sha } from '../tools/lab-update.ts';
 import { checkRelease, type Run } from '../tools/lab-publish.ts';
 import { installer, verifyArtifacts } from '../tools/lab-build.ts';
 import { makeTempDir } from './helpers/temp-dir.ts';
@@ -21,7 +21,12 @@ function mockBundle(version: number) {
 test('签发只接受当前主线 push 的成功检查，首次 r5，后续版本单调递增', () => {
   const ok: Run = { headSha: head, headBranch: 'main', event: 'push', status: 'completed', conclusion: 'success' };
   checkRelease(5, null, head, head, ok);
-  checkRelease(7, 5, head, head, ok);
+  checkRelease(6, 5, head, head, ok);
+  assert.throws(() => checkRelease(7, 5, head, head, ok));
+  for (const version of [1e13, Number.MAX_SAFE_INTEGER]) {
+    assert.throws(() => checkRelease(version, version - 1, head, head, ok));
+    assert.throws(() => manifest(mockBundle(version).release, publicKey));
+  }
   for (const run of [{ ...ok, headSha: other }, { ...ok, event: 'pull_request' }, { ...ok, headBranch: 'other' },
     { ...ok, status: 'in_progress' }, { ...ok, conclusion: 'failure' }, undefined]) {
     assert.throws(() => checkRelease(5, null, head, head, run));

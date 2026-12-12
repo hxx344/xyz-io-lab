@@ -5,6 +5,7 @@ import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeTempDir } from './helpers/temp-dir.ts';
 import { labRounds } from '../tools/lab-rounds.ts';
+import { reportGuard } from '../tools/lab-report.ts';
 import { LAB_SYMBOLS } from '../src/reference-capture.ts';
 
 function setup(t: TestContext, limit = 12) {
@@ -157,4 +158,23 @@ test('账本中断报告坏行，恢复前不覆盖、不领新轮次', t => {
   assert.throws(begin, /第 2 行/);
   assert.equal(readFileSync(ledger, 'utf8'), broken);
   assert.equal(act(owner, 'status').running, null);
+});
+
+test('摘要回传绑定已领取的当前轮次，旧会话和迟到请求在发送前停止', t => {
+  const dir = makeTempDir('standalone-report-', t);
+  const standalone = reportGuard(dir, '');
+  standalone();
+  writeFileSync(join(dir, 'rotation.json'), '{');
+  assert.throws(standalone);
+  const s = setup(t);
+  assert.throws(() => reportGuard(s.dir, s.owner));
+  const run = s.begin();
+  const verify = reportGuard(s.dir, s.owner);
+  verify();
+  assert.throws(() => reportGuard(s.dir, s.next));
+  s.act(s.owner, 'abort', run);
+  assert.throws(verify);
+  s.begin();
+  assert.throws(verify);
+  reportGuard(s.dir, s.owner)();
 });

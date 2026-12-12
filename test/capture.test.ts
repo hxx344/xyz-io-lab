@@ -140,4 +140,15 @@ test('采集启动核实签名和内容，坏版退回旧版并在停止时封�
     end();
     assert.equal(readFileSync(join(dir, 'segments.closed'), 'utf8'), '1');
   }
+  // r5 观察失败回退到 r4 后不再有 previous，但 r4 曾在未封口时异步崩溃。
+  const good = join(dir, 'capture-good.json');
+  writeFileSync(file, JSON.stringify({ highest: 5, active: bundle(4) }));
+  writeFileSync(good, JSON.stringify(bundle(3)));
+  writeFileSync(join(dir, 'capture-failed'), '4');
+  (await recorder(dir, publicKey))();
+  assert.equal(readFileSync(join(dir, 'segments.closed'), 'utf8'), '3');
+  // 唯一其他副本毁损时不加载坏内容，允许最后再尝试一次已验签的 r4。
+  writeFileSync(good, JSON.stringify(active));
+  (await recorder(dir, publicKey))();
+  assert.equal(readFileSync(join(dir, 'segments.closed'), 'utf8'), '4');
 });

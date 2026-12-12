@@ -54,6 +54,94 @@ cat >"$work/lab-update.ts" <<'XYZ_LAB_ENTRY'
 XYZ_LAB_ENTRY
 [[ $(stat -c %s "$work/lab-update.ts") -gt 1024 ]] || fail '请使用已发布的安装包'
 
+# 安装、补录和迁移共用此入口检查，在运行 Node、导入地址或改写配置之前完成。
+# 旧仓 r1–r4 的 install.sh 写入相同的引导，包含原 Ed25519 公钥。
+legacy=bf9b40a692db29898fad3127e7f9afc057d1c0cb20afd494f96b7bef46b92ad8
+entry=$app/lab-update.ts
+current=0
+if [[ -e $entry || -L $entry ]]; then
+  root_file "$entry" 644 || fail '原引导权限异常'
+  if cmp -s "$work/lab-update.ts" "$entry"; then
+    current=1
+  else
+    printf '%s  %s\n' "$legacy" "$entry" | sha256sum --check --status || fail '原引导摘要不符，未修改'
+    ((migrate)) || fail '检测到旧版引导，请仅使用 --migrate 迁移'
+  fi
+elif ((migrate)); then
+  fail '缺少原引导，无法迁移'
+else
+  for suffix in .service -capture.service .timer; do
+    [[ ! -e $unit$suffix && ! -L $unit$suffix &&
+       $(systemctl show "xyz-io-lab$suffix" --property=LoadState --value) == not-found ]] || fail '已有服务单元但缺少原引导，未修改'
+  done
+fi
+
+make_units() {
+  local node=$1
+cat >"$work/service" <<EOF
+[Unit]
+Description=XYZ IO read-only prototype
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=xyz-io-lab
+DynamicUser=yes
+StateDirectory=xyz-io-lab
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/xyz-io-lab
+EnvironmentFile=$app/accounts.env
+ExecStart=/usr/bin/flock -n .lock $node $app/lab-update.ts
+TimeoutStartSec=240
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectProc=invisible
+InaccessiblePaths=-/etc/trading-platform -/etc/trading-platform-dex -/var/lib/trading-platform -/var/lib/trading-platform-dex
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=384M
+TasksMax=48
+EOF
+sed -e 's/^Type=oneshot$/Type=simple\nRestart=always\nRestartSec=8s\nTimeoutStopSec=12s/' \
+  -e 's/^Description=.*/Description=XYZ IO market stream/' \
+  -e '/^RestrictAddressFamilies=/s/$/ AF_NETLINK/' \
+  -e 's|/accounts.env$|/capture.env|' \
+  -e 's|^ExecStart=/usr/bin/flock -n .lock \(.*\)$|ExecStart=/usr/bin/flock -n -F .capture.lock \1 --capture|' \
+  "$work/service" >"$work/capture"
+printf '\n[Install]\nWantedBy=multi-user.target\n' >>"$work/capture"
+grep -q '^ExecStart=.* --capture$' "$work/capture" || fail '采集入口生成失败'
+cat >"$work/timer" <<'EOF'
+[Unit]
+Description=Check for XYZ IO prototype updates and run every five minutes
+
+[Timer]
+OnActiveSec=5min
+OnUnitInactiveSec=5min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
+# 单元文件匹配不足以证明 systemd 正在使用它，还需排除覆盖、未重载或已停用。
+check_unit() {
+  local path=$1 template=$2 property info
+  local expected=(LoadState=loaded "FragmentPath=$path" DropInPaths= NeedDaemonReload=no)
+  local fields=()
+  cmp -s "$template" "$path" || fail '原服务单元内容不符，未修改'
+  if [[ $path == *.service ]]; then expected+=(User=xyz-io-lab DynamicUser=yes); fi
+  if [[ $path != "$unit.service" ]]; then expected+=(UnitFileState=enabled ActiveState=active); fi
+  for property in "${expected[@]}"; do fields+=("--property=${property%%=*}"); done
+  info=$(systemctl show "${path##*/}" --all "${fields[@]}") || fail '无法核实原服务状态'
+  for property in "${expected[@]}"; do
+    grep -Fqx "$property" <<<"$info" || fail '原服务加载状态不符、未启用或已停止，未修改'
+  done
+}
+
 if ((migrate)); then
   # 只接受原安装器写出的两种账户文件和单一取回范围。配置不作 shell 代码执行。
   for config in "$app/accounts.env" "$app/capture.env"; do
@@ -68,26 +156,24 @@ if ((migrate)); then
     ${accounts[2]} =~ ^IO_ACCOUNT=0x[0-9a-fA-F]{40}$ ) ]] || fail '原账户配置异常'
   [[ ${#capture[@]} == 2 && ${capture[1]} == XYZ_PEER=* ]] || fail '原采集配置异常'
   [[ ${capture[1]} == XYZ_PEER= ]] || valid_peer "${capture[1]#XYZ_PEER=}" || fail '原取回范围异常'
-  for file in "$app/lab-update.ts" "$unit.service" "$unit-capture.service" "$unit.timer"; do
-    root_file "$file" 644 || fail '原引导或服务单元缺失或权限异常'
+  for file in "$unit.service" "$unit-capture.service" "$unit.timer"; do
+    root_file "$file" 644 || fail '原服务单元缺失或权限异常'
   done
-  for service in xyz-io-lab.service xyz-io-lab-capture.service; do
-    [[ $(systemctl show "$service" --property=User --value) == xyz-io-lab &&
-       $(systemctl show "$service" --property=DynamicUser --value) == yes ]] || fail '原服务身份异常'
-  done
-  if cmp -s "$work/lab-update.ts" "$app/lab-update.ts"; then
+  make_units "$app/node"
+  if ! cmp -s "$work/service" "$unit.service"; then make_units /usr/bin/node; fi
+  check_unit "$unit.service" "$work/service"
+  check_unit "$unit-capture.service" "$work/capture"
+  check_unit "$unit.timer" "$work/timer"
+  if ((current)); then
     echo '已使用独立更新通道，跳过替换和服务启动'
     exit 0
   fi
-  # 旧仓 r1–r4 的 install.sh 写入相同的引导，包含原 Ed25519 公钥。拒绝覆盖其他版本。
-  legacy=bf9b40a692db29898fad3127e7f9afc057d1c0cb20afd494f96b7bef46b92ad8
-  printf '%s  %s\n' "$legacy" "$app/lab-update.ts" | sha256sum --check --status || fail '原引导摘要不符，未修改'
-  install -m 644 "$app/lab-update.ts" "$work/previous"
+  install -m 644 "$entry" "$work/previous"
   chmod 644 "$work/lab-update.ts"
-  mv -fT "$work/lab-update.ts" "$app/lab-update.ts"
+  mv -fT "$work/lab-update.ts" "$entry"
   # 新通道暂时不可用时仍可正常观察旧版。仅在服务本身失败时恢复入口。
   if ! systemctl start xyz-io-lab.service; then
-    if ! mv -fT "$work/previous" "$app/lab-update.ts"; then
+    if ! mv -fT "$work/previous" "$entry"; then
       trap - EXIT
       fail "引导恢复失败，原文件保留在 $work/previous"
     fi
@@ -220,53 +306,7 @@ if [[ ! -e $app/capture.env ]]; then
   changed=1
 fi
 
-cat >"$work/service" <<EOF
-[Unit]
-Description=XYZ IO read-only prototype
-After=network-online.target
-
-[Service]
-Type=oneshot
-User=xyz-io-lab
-DynamicUser=yes
-StateDirectory=xyz-io-lab
-StateDirectoryMode=0700
-WorkingDirectory=/var/lib/xyz-io-lab
-EnvironmentFile=$app/accounts.env
-ExecStart=/usr/bin/flock -n .lock $node $app/lab-update.ts
-TimeoutStartSec=240
-UMask=0077
-NoNewPrivileges=yes
-PrivateTmp=yes
-PrivateDevices=yes
-ProtectHome=yes
-ProtectSystem=strict
-ProtectProc=invisible
-InaccessiblePaths=-/etc/trading-platform -/etc/trading-platform-dex -/var/lib/trading-platform -/var/lib/trading-platform-dex
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-MemoryMax=384M
-TasksMax=48
-EOF
-sed -e 's/^Type=oneshot$/Type=simple\nRestart=always\nRestartSec=8s\nTimeoutStopSec=12s/' \
-  -e 's/^Description=.*/Description=XYZ IO market stream/' \
-  -e '/^RestrictAddressFamilies=/s/$/ AF_NETLINK/' \
-  -e 's|/accounts.env$|/capture.env|' \
-  -e 's|^ExecStart=/usr/bin/flock -n .lock \(.*\)$|ExecStart=/usr/bin/flock -n -F .capture.lock \1 --capture|' \
-  "$work/service" >"$work/capture"
-printf '\n[Install]\nWantedBy=multi-user.target\n' >>"$work/capture"
-grep -q '^ExecStart=.* --capture$' "$work/capture" || fail '采集入口生成失败'
-cat >"$work/timer" <<'EOF'
-[Unit]
-Description=Check for XYZ IO prototype updates and run every five minutes
-
-[Timer]
-OnActiveSec=5min
-OnUnitInactiveSec=5min
-AccuracySec=5s
-
-[Install]
-WantedBy=timers.target
-EOF
+make_units "$node"
 
 put() {
   if ! cmp -s "$1" "$2"; then
