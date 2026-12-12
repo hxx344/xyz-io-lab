@@ -16,16 +16,17 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 sudo useradd --system --no-create-home trading-platform-dex
-# 部分托管镜像让 runner 拥有 /opt。此时在 /run 下复现管理员拥有的父目录，不能放宽生产路径校验。
+# 部分托管镜像让 runner 拥有 /opt。此时在 /var/lib 下复现管理员拥有的父目录，不能放宽生产路径校验。
 app=/opt/xyz-io-lab
 stat -c 'fixture parent %n uid=%u mode=%a' / /opt /run /var/lib
 if [[ $(stat -c %u /opt) != 0 ]] || (( (8#$(stat -c %a /opt) & 8#022) != 0 )); then
-  [[ ! -e /run/xyz-test-opt && ! -L /run/xyz-test-opt ]]
-  sudo install -d -m 755 /run/xyz-test-opt
-  app=/run/xyz-test-opt/xyz-io-lab
+  [[ ! -e /var/lib/xyz-test-opt && ! -L /var/lib/xyz-test-opt ]]
+  sudo install -d -m 755 /var/lib/xyz-test-opt
+  app=/var/lib/xyz-test-opt/xyz-io-lab
 fi
 sudo install -d -m 755 "$app"
 sudo install -m 755 "$(command -v node)" "$app/node"
+sudo "$app/node" -v
 sudo install -d -o trading-platform-dex -m 700 /var/lib/trading-platform-dex
 cat <<'EOF' | sudo tee /etc/systemd/system/trading-platform-dex.service >/dev/null
 [Service]
@@ -42,7 +43,7 @@ import { receiver } from './live/receipt.ts';
 const work=process.argv[2], dexUid=Number(process.argv[3]), source=path=>readFileSync(path,'utf8');
 if (!Number.isSafeInteger(dexUid) || dexUid<=0) throw Error('synthetic uid');
 const app=process.argv[4];
-if (!['/opt/xyz-io-lab','/run/xyz-test-opt/xyz-io-lab'].includes(app)) throw Error('fixture path');
+if (!['/opt/xyz-io-lab','/var/lib/xyz-test-opt/xyz-io-lab'].includes(app)) throw Error('fixture path');
 const random=()=> '0x'+randomBytes(32).toString('hex');
 const key=random(), master=random(), user=addressOf(master).toLowerCase(), agent=addressOf(key).toLowerCase();
 const write=(p,s)=>writeFileSync(work+'/'+p,s,{mode:0o600});
