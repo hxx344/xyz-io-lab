@@ -15,9 +15,28 @@
 ## 失败和回退
 
 - 同一执行单元排他。凭据仅在原机的一次性进程内经匿名管道传递，源文件变化或旧服务恢复时阻断写入。未经校验的服务器、未知授权、已过期的挂单与持仓快照均拒绝开仓。
-- 调用传输前同步落盘批次的唯一标记、两条客户编号、数量、方向、时间和签名有效期，不持久化请求签名。断线、重启、超时、撤单成功或只查到一条腿都不能触发新开。重启只核账和减险。
-- 出现单腿、部分成交或响应不明，立即仅撤本轮余单。按本轮可归属的净成交和最新同向实际持仓取小，仅以只减仓限价 IOC 平掉本轮敞口，不补开另一腿。查单、完整逐笔成交、挂单和最终两侧仓位必须相符，查无不能证明未成交。重试有独立上限。无法归属、失联或状态不一致，记录人工核查状态并保留锁止。
+- 调用传输前同步落盘批次的唯一标记、两条客户编号、数量、方向、时间和签名有效期，不持久化请求签名。断线、重启、超时、撤单成功或只查到一条腿都不能触发新开。原机命令重启只读既有结果或提示人工核查。进程内可根据已落盘的意图执行有界撤单、对账与减险。
+- 出现单腿、部分成交或响应不明，立即仅撤本轮余单。核实本轮净成交与最新同向实际持仓完全相符后向下取整，仅以只减仓限价 IOC 平掉本轮敞口，不补开另一腿。查单、完整逐笔成交、挂单和最终两侧仓位必须相符，查无不能证明未成交。重试有独立上限。无法归属、失联或状态不一致，记录人工核查状态并保留锁止。
 - 故障时保留单次标记、计时和在途记录，不卸载或重置。先确认原单终态、挂单和持仓，再停用测时工具。只读原型可继续使用 r5，无需改动平台或采集服务。
+
+## 运行约束
+
+1. 在交易账户所在原机运行。公开地址文件必须同时记录相同的自有 XYZ 和 IO 地址。先由管理员停用旧签名服务。平台自动策略开关关闭仍不足以证明签名进程已经退出。不要在测时期间用其他客户端交易。原机临时任务不负责启动或停用旧服务。
+2. 只读程序可先查账户资格、近期成交、持仓、挂单和盘口。原机以排他方式持久占用一次导入机会，再打开钱包内容。代理公钥归属和有效期验证通过后才交给独立用户进程。每批签名前及持久化后重新检查服务和源文件。导入标志位于 `/var/lib/xyz-io-once-guard`，订单与时延在 `/var/lib/xyz-io-live-one`。不要删除两处记录。
+3. 入场取现货 USDC 总额扣冻结额、两盘两个方向可交易金额中的最小值，再取 1.5%。按共用步长向下取整，计入 10 bp 价格改善余量。每腿达到交易所最小名义额，入场限价偏移最多 5 bp。卖出成交改善可能让实际成交额高于委托名义额，单独标记后只减险。每笔预留 30 bp 费用，以限价测算的往返成本达到 1 USDC 即拒绝。整点前两分钟至整点后五秒不新开。
+4. 入场以新盘口触发。两腿时间差最多一秒，任一来源超过两秒不采用。优先从 WS 取价，减险时可补读 HTTP 顶档，双源失效时仅对已确认的本轮净成交按其成交价限价减险。每腿最多三次，依次限制为 5、15 和 30 bp。不能减净时保留未结状态。任何异常都不会补开、增加风险或自动重新启动。
+5. 成交归零后按逐笔买卖金额重算已实现价差、核对交易所盈亏，再扣实际费用。跨结算或证据不完整时净收益保留未知。报告中的 `dispatch` 是调用客户端传输时刻，`flushed` 是请求写出通知，`headers` 和 `ack` 分别是响应头与完整应答到达。实际撮合推送和逐单查验分开计时。跨机器单向耗时无法由这些时间点精确推算。
+
+账户查询按当前进程的滚动分钟记录请求权重。开仓前复用同次公开预检中的市场编号和代理归属，重新查余额、有效额度、持仓、挂单与最近成交。给核账、撤单和本机其他请求预留余量。外部进程消耗的同 IP 配额在此不可见。单侧无应答时，另一侧仍按三秒内的现场和可归属的成交决定减险。对账保留本轮已观察的成交见证，更新较慢的历史不能删除冲突。每批发送后与每次核对后分别写入计时证据，观测写入失败不妨碍撤余单。
+
+| 结果 | 含义 |
+| --- | --- |
+| BLOCKED | 当前运行的条件不满足，检查具体原因。是否已经导入签名钱包由原机导入标志确定。 |
+| FLAT / PARTIAL_FLAT / NO_FILL | 本轮全量、部分或未成交，核对已归零。缺失证据与时延字段单列。 |
+| LOCKED | 存在已核实的历史结果，未重新读取钱包或重开。 |
+| ATTENTION | 在途、归属或证据不明。保留现场并核对实际持仓和挂单，不根据此状态重新下单。 |
+
+[统一账户模式](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/account-abstraction-modes) · [费率](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees) · [资金费结算](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding)
 
 ## 文件和验证
 
@@ -25,7 +44,7 @@
 
 ## 依据
 
-[API 钱包与 nonce](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/nonces-and-api-wallets) · [委托和撤销](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint) · [价格与数量](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size) · [订单查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint) · [WebSocket 订阅](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions)
+[API 钱包与 nonce](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/nonces-and-api-wallets) · [委托和撤销](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint) · [价格与数量](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size) · [订单查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint) · [WebSocket 订阅](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions) · [请求权重](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits)
 
 ## 结果回传补充（R3）
 

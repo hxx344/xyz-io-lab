@@ -1,9 +1,9 @@
-## 独立原型 r5
+## 独立采集器 r6
 
-XYZ–IO 的源码、测试、安装验收、签名通道和发行包已迁至独立仓库。保留 r4 的采集、回放和展示协议，不改变交易账户或执行权限。
+加入专网只读的单次测时密文取回。仅允许原先指定的专网设备访问固定路径。采集器不能解密报告，平台研究室与普通回放均不显示测时交易数据。保持九文件签名分发，行情采集与回放口径不变。
 
-- 旧机先核对附件 `install.sh` 的 SHA-256，再执行 `sudo bash install.sh --migrate`。已有账户副本、专网取回范围和分片保留。旧通道仍提供 r4。
-- 首装执行 `sudo bash install.sh <参考公开地址> [--peer <本机TailscaleIPv4>]`。
-- 本机 `npm run status` 可分别核实签名发布号与服务器运行号。发布完成并不表示原机已迁移。
+- r5 原机从已签通道自动检查更新。旧仓 r4 仅需一次 [迁移](https://github.com/hxx344/xyz-io-lab/blob/main/docs/migration.md)。
+- 单次手动测时程序使用独立的 live-N 标签和制品。安装、升级或重启本采集器均不会启动该程序、导入签名钱包或交易。
+- 运行版以服务器回读为准。本机可运行 `npm run status`，升级前后分开统计时延和行情窗口。
 
-[安装和验证](https://github.com/hxx344/xyz-io-lab#readme) · [迁移与回退](https://github.com/hxx344/xyz-io-lab/blob/main/docs/migration.md)
+[安装与使用](https://github.com/hxx344/xyz-io-lab#readme) · [证据与回退](https://github.com/hxx344/xyz-io-lab/blob/main/docs/execution-latency.md)
