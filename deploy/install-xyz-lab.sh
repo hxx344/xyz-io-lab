@@ -129,11 +129,18 @@ EOF
 
 # 单元文件匹配不足以证明 systemd 正在使用它，还需排除覆盖、未重载或已停用。
 check_unit() {
-  local path=$1 template=$2 property info
+  local path=$1 template=$2 property info cmd loaded
   local expected=(LoadState=loaded "FragmentPath=$path" DropInPaths= NeedDaemonReload=no)
   local fields=()
   cmp -s "$template" "$path" || fail '原服务单元内容不符，未修改'
-  if [[ $path == *.service ]]; then expected+=(User=xyz-io-lab DynamicUser=yes); fi
+  if [[ $path == *.service ]]; then
+    expected+=(User=xyz-io-lab DynamicUser=yes WorkingDirectory=/var/lib/xyz-io-lab)
+    # 还原旧时间戳时 NeedDaemonReload 可能为 no，另核对内存里唯一的启动命令。
+    cmd=$(sed -n 's/^ExecStart=//p' "$template")
+    loaded=$(systemctl show "${path##*/}" --property=ExecStart --value) || fail '无法核实原服务启动命令'
+    [[ -n $cmd && $loaded == "{ path=/usr/bin/flock ; argv[]=$cmd ; ignore_errors=no ; "* &&
+      ${loaded#*"argv[]="} != *"argv[]="* ]] || fail '原服务加载状态不符，启动命令已变化，未修改'
+  fi
   if [[ $path != "$unit.service" ]]; then expected+=(UnitFileState=enabled ActiveState=active); fi
   for property in "${expected[@]}"; do fields+=("--property=${property%%=*}"); done
   info=$(systemctl show "${path##*/}" --all "${fields[@]}") || fail '无法核实原服务状态'
