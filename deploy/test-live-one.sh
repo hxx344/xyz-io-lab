@@ -54,6 +54,8 @@ for (const name of ['success','bad','pre','main','rev','corrupt','tamper']) {
     }
     if (p==='live/broker.ts') {
       s=replace(s,"'Type=exec', 'DynamicUser=yes'", "'Type=exec', 'PrivateNetwork=yes', 'DynamicUser=yes'");
+      // 仅临时机可额外报告固定阶段码，不记录异常原文、进程管道或文件内容。
+      s=replace(s,"'OLD_SIGNER_PRESENT','API_WALLET_REQUIRED']", "'OLD_SIGNER_PRESENT','API_WALLET_REQUIRED','IMPORT_GUARD','WORKER_FAILED','WORKER_PROTOCOL','HOST_ONLY']");
     }
     if (p==='live/worker.ts') {
       s=replace(s,"import { client, connect } from './network.ts';", "import { simulator } from './sim.ts';\nimport {readFileSync,accessSync,constants,writeFileSync,appendFileSync,existsSync} from 'node:fs';");
@@ -106,14 +108,23 @@ expect() {
   if grep -F -- "$1" "$work/out" >/dev/null; then return; else
     [[ $? == 1 ]] || { echo 'grep failed'; exit 1; }
   fi
-  echo "expected $1"; exit 1
+  echo "expected $1 at check ${BASH_LINENO[1]:-0}"
+  grep -oE '"(status|reason)":"[A-Z_]{2,48}"' "$work/out" | head -n 2 || :
+  for step in starts key-ready claimed; do
+    if sudo test -e "$state-$case_name/$step"; then echo "reached $step"; fi
+  done
+  sudo journalctl -u "xyz-io-live-one-$case_name.service" --no-pager -o cat |
+    grep -oE '(code=[a-z]+, status=[0-9]+(/[A-Z_]+)?|Failed at step [A-Z_]+|[Ss]tarted |[Ff]inished )' | tail -n 5 || :
+  exit 1
 }
 absent() {
   if "$@" >/dev/null; then echo 'sensitive value in test output'; exit 1; else
     [[ $? == 1 ]] || { echo 'grep failed'; exit 1; }
   fi
 }
+case_name=success
 blocked() {
+  local case_name=$1
   if invoke "$1"; then echo 'expected refusal'; exit 1; fi
   expect "$2"
   absent grep -F -f "$work/seed" "$work/out"
@@ -168,7 +179,7 @@ sudo test ! -e "$state-rev/claimed"
 blocked rev IMPORT_STATE_UNVERIFIED
 [[ $(sudo stat -c %s "$state-rev/starts") == 1 ]]
 
-invoke success || { echo 'synthetic one-shot failed'; exit 1; }
+invoke success || { expect '"status":"FLAT"'; echo 'synthetic one-shot failed'; exit 1; }
 node --input-type=module - "$work/out" <<'JS'
 import {readFileSync} from 'node:fs';
 const r=JSON.parse(readFileSync(process.argv[2],'utf8'));
