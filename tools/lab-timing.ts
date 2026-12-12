@@ -141,6 +141,19 @@ const states = ['verified','local','pending','incomplete','conflict','unavailabl
 type State = typeof states[number];
 type Audit = { schema: 1; state: State; at: number; remote: Remote['state']; accounting: ReturnType<typeof reconcileTiming> | null };
 
+function proof(dir: string, at: number) {
+  requireMatch(lstatSync(dir).isDirectory());
+  const e = receipt(dir, at);
+  const local = legacyRows(dir, at);
+  const fallback = local && reconcileTiming(e, local);
+  const path = join(dir, 'nvda-fills-' + e.match + '.json');
+  const saved = read<Saved>(path);
+  if (saved) requireMatch(saved.schema === 1 && saved.match === e.match && hash(saved.rows) === saved.checksum);
+  const verified = saved && reconcileTiming(e, saved.rows);
+  if (verified && fallback) requireMatch(isDeepStrictEqual(verified.rows, fallback.rows));
+  return { e, path, verified, fallback };
+}
+
 export async function auditTiming(base: string, fetch: (match: string) => Promise<Remote>) {
   try {
     const trial = read<Trial>(join(base, 'display-trial.json'));
@@ -157,21 +170,16 @@ export async function auditTiming(base: string, fetch: (match: string) => Promis
     try {
       const audit: Audit = { schema: 1, at: trial.at, state: 'pending', remote: 'pending', accounting: null };
       try {
-        const e = receipt(dir, trial.at);
-        const local = legacyRows(dir, e.at);
-        const fallback = local && reconcileTiming(e, local);
-        const path = join(dir, 'nvda-fills-' + e.match + '.json');
-        const saved = read<Saved>(path);
-        if (saved) requireMatch(saved.schema === 1 && saved.match === e.match && hash(saved.rows) === saved.checksum);
-        const response: Remote = saved ? { state: 'available', at: e.at, rows: saved.rows } :
+        const { e, path, verified, fallback } = proof(dir, trial.at);
+        const response: Remote = verified ? { state: 'available', at: e.at, rows: verified.rows } :
           await fetch(e.match).catch(() => ({ state: 'unavailable' as const }));
         requireMatch(['available','unavailable','pending','incomplete'].includes(response.state));
         audit.remote = response.state;
         if (response.state === 'available') {
           requireMatch(response.at === e.at);
-          const result = reconcileTiming(e, response.rows);
+          const result = verified ?? reconcileTiming(e, response.rows);
           requireMatch(!fallback || isDeepStrictEqual(result.rows, fallback.rows));
-          if (!saved) store(path, { schema: 1, match: e.match, rows: result.rows, checksum: hash(result.rows) }, check);
+          if (!verified) store(path, { schema: 1, match: e.match, rows: result.rows, checksum: hash(result.rows) }, check);
           audit.accounting = result;
           audit.state = 'verified';
         } else {
@@ -185,43 +193,48 @@ export async function auditTiming(base: string, fetch: (match: string) => Promis
   } catch { return { state: 'unavailable' as const }; }
 }
 
-export async function syncTiming(host: string, version: number): Promise<{ state: State; remote?: Remote['state']; calibration?: Calibration } | null> {
+export async function syncTiming(host: string, version?: number): Promise<{ state: State; remote?: Remote['state']; calibration?: Calibration } | null> {
   try {
     if (host !== labHost()) return null;
-    return await auditTiming(root, match => version >= 8 ? fetchRows(host, match) : Promise.resolve({ state: 'pending' }));
+    return await auditTiming(root, match => version === undefined || version >= 8 ? fetchRows(host, match) : Promise.resolve({ state: 'pending' }));
   } catch { return { state: 'unavailable' as const }; }
 }
 
-export function timingStatus(base = root) {
+// 派生报告不充当证据。离线时同样从回执、服务器缓存及既有原件核对分腿，防止总额相同但分配变化。
+export function checkedTiming(base: string): { state: State; remote?: Remote['state']; calibration?: Calibration } | null {
   try {
     const trial = read<Trial>(join(base, 'display-trial.json'));
     if (trial?.state !== 'flat') return null;
-    const audit = read<Audit>(join(base, 'timing', report));
+    const dir = join(base, 'timing');
+    requireMatch(lstatSync(dir).isDirectory());
+    const audit = read<Audit>(join(dir, report));
     if (!audit || audit.at !== trial.at) return { state: 'pending' as const };
     requireMatch(audit.schema === 1 && states.includes(audit.state)
       && ['available','unavailable','pending','incomplete','conflict'].includes(audit.remote));
-    return { state: audit.state, remote: audit.remote };
-  } catch { return { state: 'unavailable' as const }; }
+    if (audit.state !== 'verified' && audit.state !== 'local') return { state: audit.state, remote: audit.remote };
+    const { verified, fallback } = proof(dir, trial.at);
+    const result = verified ?? fallback;
+    requireMatch(result && (audit.state === 'verified') === !!verified && (audit.remote === 'available') === !!verified
+      && audit.remote !== 'conflict' && isDeepStrictEqual(result, audit.accounting));
+    return { state: audit.state, remote: audit.remote, calibration: result.calibration };
+  } catch { return { state: 'conflict', remote: 'conflict' }; }
+}
+
+export function timingStatus(base = root) {
+  const t = checkedTiming(base);
+  return t && { state: t.state, remote: t.remote };
 }
 
 export function localCalibration(storage: string): Calibration | undefined {
   try {
     const source = createHash('sha256').update(labHost()).digest('hex');
     if (storage !== join(root, 'sources', source)) return;
-    const status = timingStatus();
-    if (status?.state !== 'verified' && status?.state !== 'local') return;
-    const dir = join(root, 'timing');
-    const audit = read<Audit>(join(dir, report));
-    if (!audit?.accounting) return;
-    const e = receipt(dir, audit.at);
-    return reconcileTiming(e, audit.accounting.rows).calibration;
+    return checkedTiming(root)?.calibration;
   } catch { return; }
 }
 
 if (import.meta.main) {
-  const { getProgress } = await import('./lab-report.ts');
-  const version = await getProgress().then(info => info.version).catch(() => 0);
-  const result = await syncTiming(labHost(), version);
+  const result = await syncTiming(labHost());
   console.log(JSON.stringify(result));
   if (result?.state !== 'verified' && result?.state !== 'local') process.exitCode = 1;
 }

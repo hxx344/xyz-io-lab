@@ -6,7 +6,7 @@ import { summary } from '../live/report.ts';
 import type { LiveResult, Mark } from '../live/common.ts';
 import { observeTiming, timingReply } from '../src/reference-capture.ts';
 import { timingFills } from '../src/reference-observe.ts';
-import { auditTiming, receiptEvidence, reconcileTiming, timingStatus } from '../tools/lab-timing.ts';
+import { auditTiming, checkedTiming, receiptEvidence, reconcileTiming, timingStatus } from '../tools/lab-timing.ts';
 import { sensitivity } from '../tools/lab-window.ts';
 import { makeTempDir } from './helpers/temp-dir.ts';
 
@@ -123,6 +123,14 @@ test('同步失败可重试，核准后无重复下载或写入，原始凭据�
   assert.equal(attempts, 2);
   assert.equal(statSync(file, { bigint: true }).ino, first.ino);
   assert.doesNotMatch(readFileSync(file, 'utf8'), /private|oid|tid|0x/);
+  const derived = JSON.parse(readFileSync(file, 'utf8'));
+  derived.accounting.rows[0].fee = '0.01';
+  derived.accounting.rows[2].fee = '0.03';
+  save(file, derived);
+  assert.equal(timingStatus(base)?.state, 'conflict');
+  assert.equal(checkedTiming(base)?.calibration, undefined);
+  assert.equal((await auditTiming(base, fetch))?.state, 'verified');
+  assert.ok(checkedTiming(base)?.calibration);
   const legacy = { schema: 1, source: 'user-verified-server-evidence', at, settledRebateUsdc: null,
     fields: ['coin','time','side','sz','px','fee','closedPnl'],
     rows: rows.map(r => [r.coin, r.time, r.side, r.sz, r.px, r.fee, r.closedPnl]) };
@@ -131,6 +139,8 @@ test('同步失败可重试，核准后无重复下载或写入，原始凭据�
   legacy.rows[0][5] = '0.01';
   legacy.rows[2][5] = '0.03';
   save(join(dir, 'nvda-fees-verified.json'), legacy);
+  assert.equal(timingStatus(base)?.state, 'conflict');
+  assert.equal(checkedTiming(base)?.calibration, undefined);
   assert.equal((await auditTiming(base, fetch))?.state, 'conflict');
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).accounting, null);
   assert.equal(attempts, 2);
