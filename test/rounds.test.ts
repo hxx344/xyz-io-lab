@@ -71,7 +71,7 @@ test('只允许当前会话领一轮，失败恢复、重复、无证据、错�
 test('跨过八条展示历史，12 轮即封存，只有该候选能接班并继承窗口截止', t => {
   const { act, begin, complete, owner, automationId, next, newId } = setup(t);
   for (let i = 0; i < 11; i++) assert.equal(complete(100 + i).pending, null);
-  const { pending, completed } = complete(111);
+  const { pending, completed, ids } = complete(111);
   assert.equal(completed, 12);
   assert.throws(begin);
   const ticket = pending!.ticket;
@@ -88,7 +88,7 @@ test('跨过八条展示历史，12 轮即封存，只有该候选能接班并�
   assert.equal(after.completed, 0);
   assert.equal(after.generation, 2);
   assert.equal(after.lastTo, 112);
-  assert.deepEqual(after.retired.at(-1), { owner, automationId });
+  assert.deepEqual(after.retired.at(-1), { owner, automationId, ids });
   assert.throws(begin);
   assert.throws(() => act(owner, 'reset', ticket));
   assert.ok(act(next, 'begin', newId).running);
@@ -269,6 +269,8 @@ test('前任缺迁移前字段时按交接索引恢复，展示六轮仍须完�
   act(owner, 'bind', ticket, next);
   act(next, 'stage', ticket, newId);
   const current = act(next, 'accept', ticket, newId);
+  delete current.retired[1].ids; // 旧版在交接时只保留会话和任务。
+  writeFileSync(state, JSON.stringify(current));
   const ledger = join(dir, 'experiments.jsonl'), path = join(dir, 'display-baseline.json');
   const original = readFileSync(ledger, 'utf8'), rotation = readFileSync(state, 'utf8');
   const records = original.trim().split('\n').map(line => JSON.parse(line));
@@ -298,12 +300,36 @@ test('前任缺迁移前字段时按交接索引恢复，展示六轮仍须完�
   writeFileSync(ledger, records.map((row, i) => JSON.stringify(i === 6 ? { ...row, run: undefined } : row)).join('\n') + '\n');
   assert.throws(read);
   writeFileSync(ledger, original);
-  writeFileSync(path, '损坏的可选索引不影响完整账本');
-  assert.equal(read().length, 6);
+  writeFileSync(path, '旧任没有可信索引时即使恰好十二条也不能推定');
+  assert.throws(read);
   writeFileSync(path, JSON.stringify(index));
   writeFileSync(ledger, legacy);
   writeFileSync(join(dir, ids[6] + '.json'), '{}');
   assert.throws(read, /明细/);
+});
+
+test('交接只选记账时保存的编号，写完明细又中止的同窗记录无法填补缺失的正式结果', t => {
+  const { dir, complete, begin, evidence, owner, next, newId, act } = setup(t, 2);
+  const run = begin(), aborted = evidence(run, 100);
+  act(owner, 'abort', run);
+  complete(100);
+  const { pending, ids } = complete(101);
+  const ticket = pending!.ticket;
+  act(owner, 'bind', ticket, next);
+  act(next, 'stage', ticket, newId);
+  const current = act(next, 'accept', ticket, newId);
+  const index = join(dir, 'display-baseline.json');
+  writeFileSync(index, JSON.stringify({ generation: 1, limit: 2, ids: [aborted, ids[1]] }));
+  const read = () => recentStudies(dir, current);
+  assert.deepEqual(read().map(row => row.id), [...ids].reverse());
+  current.retired[1].ids = [ids[0], ids[0]];
+  assert.throws(read);
+  current.retired[1].ids = ids;
+  const ledger = join(dir, 'experiments.jsonl');
+  const retained = readFileSync(ledger, 'utf8').trim().split('\n').filter(line => JSON.parse(line).id !== ids[0]);
+  writeFileSync(ledger, retained.join('\n') + '\n');
+  assert.equal(retained.length, 2);
+  assert.throws(read);
 });
 
 test('离线焦点仅供当轮重试，迟到的更新和旧任不能覆盖新焦点，换轮后不继承', async t => {
@@ -319,11 +345,13 @@ test('离线焦点仅供当轮重试，迟到的更新和旧任不能覆盖新�
   assert.deepEqual(posts[0].board.rows, []);
   await publishResearch(dir, owner, { after, focus: '晚到的开题' }, send);
   assert.equal(posts.length, 1);
+  let newest!: Promise<void>;
   await assert.rejects(publishResearch(dir, owner, { focus: '旧焦点' }, async input => {
     assert.equal(input, undefined);
-    await publishResearch(dir, owner, { focus: '核对新窗口' }, send);
+    newest = publishResearch(dir, owner, { focus: '核对新窗口' }, send);
     return send();
   }), /变化/);
+  await newest;
   assert.equal(posts.at(-1)!.board.focus, '核对新窗口');
   await assert.rejects(publishResearch(dir, owner, {}, async () => {
     act(owner, 'abort', run);
@@ -338,6 +366,47 @@ test('离线焦点仅供当轮重试，迟到的更新和旧任不能覆盖新�
   await publishResearch(dir, owner, {}, send);
   assert.equal(posts.at(-1)!.board.phase, 'running');
   assert.equal(posts.at(-1)!.board.focus, null);
+});
+
+function pausePost(send: ReturnType<typeof endpoint>['send']) {
+  let arrived!: () => void, resume!: () => void;
+  const pending = new Promise<void>(resolve => { arrived = resolve; });
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  return { pending, resume, async send(input?: ResearchUpdate) {
+    if (input) { arrived(); await gate; }
+    return send(input);
+  } };
+}
+
+test('开始通知的 POST 尚未到达时可立即中止，后续通知必须等旧请求回读后再判断是否已同步', async t => {
+  const { dir, owner, act, begin } = setup(t);
+  const { send, posts } = endpoint();
+  await publishResearch(dir, owner, {}, send);
+  const run = begin(), paused = pausePost(send);
+  const start = publishResearch(dir, owner, { after: act(owner, 'status') }, paused.send);
+  await paused.pending;
+  const after = act(owner, 'abort', run);
+  const abort = publishResearch(dir, owner, { after }, send);
+  paused.resume();
+  await assert.rejects(start, /变化/);
+  await abort;
+  assert.deepEqual(posts.map(p => p.board.phase), ['idle', 'running', 'idle']);
+});
+
+test('焦点在上一次 POST 途中改回原值，旧请求不能报告成功或覆盖最终焦点', async t => {
+  const { dir, owner, begin } = setup(t);
+  const { send, posts } = endpoint();
+  begin();
+  const focus = '核对封口';
+  await publishResearch(dir, owner, { focus }, send);
+  const paused = pausePost(send);
+  const previous = publishResearch(dir, owner, { focus: '核对时间' }, paused.send);
+  await paused.pending;
+  const latest = publishResearch(dir, owner, { focus }, send);
+  paused.resume();
+  await assert.rejects(previous, /变化/);
+  await latest;
+  assert.deepEqual(posts.map(p => p.board.focus), [focus, '核对时间', focus]);
 });
 
 test('测时声明仅取两字段，不能倒退、同刻冲突或混入额外内容', async t => {

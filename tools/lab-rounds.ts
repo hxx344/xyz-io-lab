@@ -10,7 +10,7 @@ type Owner = { owner: string; automationId: string };
 type Pending = { ticket: string; successor?: string; automationId?: string };
 export type Rotation = Owner & {
   generation: number; limit: number; completed: number; lastTo: number; ids: string[];
-  running: string | null; pending: Pending | null; retired: Owner[];
+  running: string | null; pending: Pending | null; retired: (Owner & { ids?: string[] })[];
 };
 
 const lockName = createHash('sha256').update('xyz-io-lab/rotation').digest('hex');
@@ -86,32 +86,33 @@ function detail(dir: string, row: ReturnType<typeof completedRow>) {
   return details.display as unknown;
 }
 
-// 迁移前的早期行没有 run 和 status。只接受交接前从该任已记账编号保存的索引，不补写旧行。
-function previousStudies(dir: string, rows: ReturnType<typeof ledger>, owner: string, generation: number, limit: number) {
-  const completed = rows.filter(row => row.owner === owner && row.generation === generation && row.source === 'server'
-    && row.status === 'done' && uuid(row.run));
-  if (completed.length === limit) return { records: completed.sort((a, b) => a.from - b.from), indexed: false };
+// 旧版交接没有保存 ids。只信交接前留存的本任索引，写过完成明细也可能因中止而未记账。
+function baseline(dir: string, generation: number, limit: number) {
   const path = join(dir, 'display-baseline.json');
   const info = lstatSync(path, { throwIfNoEntry: false });
-  if (completed.length > limit || !info?.isFile() || info.nlink !== 1 || info.size > 256 * 1024) throw Error('前任轮次不完整');
+  if (!info?.isFile() || info.nlink !== 1 || info.size > 256 * 1024) throw Error('前任轮次不完整');
   const index = JSON.parse(readFileSync(path, 'utf8'));
-  const ids = index?.ids;
-  if (index?.generation !== generation || index.limit !== limit || Object.keys(index).length !== 3
-    || !Array.isArray(ids) || ids.length !== limit || new Set(ids).size !== limit
-    || ids.some(id => typeof id !== 'string' || !id) || completed.some(row => !ids.includes(row.id))) {
+  if (index?.generation !== generation || index.limit !== limit || Object.keys(index).length !== 3) {
     throw Error('前任索引与账本不符');
   }
-  const records = ids.map(id => {
+  return index.ids as string[];
+}
+
+function previousStudies(dir: string, rows: ReturnType<typeof ledger>, s: Rotation, generation: number) {
+  const retired = s.retired[generation];
+  const ids = retired.ids === undefined ? baseline(dir, generation, s.limit) : retired.ids;
+  if (!Array.isArray(ids) || ids.length !== s.limit || new Set(ids).size !== s.limit
+    || ids.some(id => typeof id !== 'string' || !id)) throw Error('前任索引与账本不符');
+  return ids.map(id => {
     const matches = rows.filter(row => row.id === id);
     const row = matches[0];
-    if (matches.length !== 1 || row.owner !== owner || row.generation !== generation || row.source !== 'server'
+    if (matches.length !== 1 || row.owner !== retired.owner || row.generation !== generation || row.source !== 'server'
       || (row.status !== undefined && row.status !== 'done') || (row.run !== undefined && !uuid(row.run))
       || !positive(row.from) || !positive(row.to) || row.to <= row.from || row.to - row.from > 86_400_000) {
       throw Error('前任索引与窗口不符');
     }
     return row;
   });
-  return { records, indexed: true };
 }
 
 // 当前任只认已记账的编号。第 0 任未采用这一计数规则，不能据此补齐历史。
@@ -122,10 +123,10 @@ export function recentStudies(dir: string, s: Rotation) {
   for (let generation = s.generation; generation > 0 && result.length < 6; generation--) {
     const current = generation === s.generation;
     const owner = current ? s.owner : s.retired[generation].owner;
-    const { records, indexed } = current ? { records: s.ids.map(id => rows.find(row => row.id === id)), indexed: false }
-      : previousStudies(dir, rows, owner, generation, s.limit);
+    const records = current ? s.ids.map(id => rows.find(row => row.id === id)) : previousStudies(dir, rows, s, generation);
     for (let i = records.length - 1; i >= 0; i--) {
-      const row = indexed && result.length >= 6 ? records[i] : completedRow(rows, records[i]?.run, owner, generation, 0);
+      // 迁移前的早期行没有 run 和 status。允许它们作为窗口上界，但不允许用于展示。
+      const row = !current && result.length >= 6 ? records[i] : completedRow(rows, records[i]?.run, owner, generation, 0);
       if (row.to > upper || (!result.length && row.to !== s.lastTo)) throw Error('账本与窗口不符');
       upper = row.from;
       if (result.length < 6) {
@@ -167,7 +168,7 @@ function change(dir: string, s: Rotation, actor: string, [op, token, id]: string
       && (!p.automationId || p.automationId === id)) {
       p.automationId = id;
     } else if (op === 'accept' && actor === p.successor && p.automationId && id === p.automationId) {
-      s.retired.push({ owner: s.owner, automationId: s.automationId });
+      s.retired.push({ owner: s.owner, automationId: s.automationId, ids: [...s.ids] });
       s.owner = actor;
       s.automationId = id;
       s.generation++;

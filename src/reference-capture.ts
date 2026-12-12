@@ -149,9 +149,10 @@ function compatible(next: Research, previous: Research | null, iteration: Iterat
         (next.trial.at === trial.at && next.trial.state !== trial.state))) return false;
   }
   for (const [index, row] of next.rows.entries()) {
-    const match = iteration?.rounds.find(r => r.kind === 'replay' && r.from === row.from && r.to === row.to);
+    const match = iteration?.rounds.find(r => r.kind === 'replay' && r.from < row.to && r.to > row.from);
     if (match?.kind === 'replay') {
-      if (row.version !== match.version || match.pairs.reduce((sum, p) => sum + p.samples, 0) !== row.samples) return false;
+      if (row.from !== match.from || row.to !== match.to || row.version !== match.version
+        || match.pairs.reduce((sum, p) => sum + p.samples, 0) !== row.samples) return false;
     } else if (!index && row.to !== previous?.rows[0]?.to) return false;
   }
   return true;
@@ -283,13 +284,19 @@ function storeResearch(dir: string, reader: Reader, version: number, store: Retu
   let current: Research | null = null, damaged = false;
   const read = () => {
     reader.checkDirectory();
-    return readDocument<Research>(path, data =>
-      validateResearch(data, Date.now(), Math.max(version, store.read()?.published ?? 0)));
+    // 落盘格式与当前时钟分离。重启时墙钟暂时落后不等于历史记录损坏。
+    return readDocument<Research>(path, data => validateResearch(data, 1e13 - 1, 1e13 - 1));
   };
   try { current = read(); }
   catch { damaged = true; console.error('研究进度不可读，保留原文件，继续行情采集与回放'); }
   return {
-    view() { return damaged || (current && current.at > Date.now()) ? null : current; },
+    view() {
+      if (damaged || !current || current.at > Date.now()) return null;
+      const iteration = store.read();
+      if (current.rows.some(r => r.version > Math.max(version, iteration?.published ?? 0))
+        || !compatible(current, current, iteration)) return null;
+      return current;
+    },
     update(input: ResearchUpdate) {
       if (damaged) return 503;
       fields(input, 'board generation previous revision');

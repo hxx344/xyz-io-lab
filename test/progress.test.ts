@@ -315,3 +315,43 @@ test('整任完成后接班保留已验证的窗口，不沿用原运行期的�
   assert.equal(again.view(true).research?.completed,0);
   assert.equal(again.view(true).iteration?.revision,1);
 });
+
+test('首份研究摘要的早期窗口不能跳过同时间段回放的核对', t => {
+  const {local}=fixture(t);
+  const u = updateFor(local.generation), at = Date.now();
+  const replay = (from:number):Round => ({kind:'replay',version:4,from,to:from+500,pairs:LAB_SYMBOLS.map(symbol=>({
+    symbol,samples:1,gaps:0,entries:0,signals:0,netUsd:null,drawdownUsd:null}))});
+  const old = replay(at-2000), recent=replay(at-1000);
+  for (const [revision,round] of [old,recent].entries()) assert.equal(local.update({...u,revision,round,stage:'done'}),200);
+  const rows=[recent,old].map(({from,to,version},i)=>({generation:1,round:2-i,from,to,version,samples:7,
+    topic:null,finding:null,next:null}));
+  const show=(change:object)=>local.updateResearch({generation:local.generation,revision:2,previous:0,
+    board:{schema:1,generation:1,completed:2,limit:12,phase:'idle',focus:null,trial:null,
+      rows:[rows[0],{...rows[1],...change}]}});
+  assert.equal(show({from:old.from+1,samples:1}),409);
+  assert.equal(show({to:old.to+1}),409);
+  assert.equal(show({samples:1}),409);
+  assert.equal(show({}),200);
+});
+
+test('进度刚写入后服务器重启遇到时钟回拨，追平后自动恢复，研究与回放均可继续', t => {
+  let now=started;
+  t.mock.method(Date,'now',()=>now);
+  const {local,restart}=fixture(t);
+  assert.equal(local.update(updateFor(local.generation)),200);
+  const board: ResearchUpdate['board']={schema:1,generation:1,completed:0,limit:12,phase:'running',
+    focus:'核对行情',trial:null,rows:[]};
+  assert.equal(local.updateResearch({generation:local.generation,revision:1,previous:0,board}),200);
+  now-=5000;
+  const later=restart();
+  assert.throws(()=>later.view(true));
+  now+=5001;
+  assert.equal(later.view(true).research?.focus,'核对行情');
+  assert.equal(later.updateResearch({generation:later.generation,revision:1,previous:started,board:{...board,focus:'核对时间'}}),200);
+  now--;
+  const again=restart();
+  assert.equal(again.view(true).research,null);
+  assert.equal(again.view(true).iteration?.revision,1);
+  now++;
+  assert.equal(again.view(true).research?.focus,'核对时间');
+});

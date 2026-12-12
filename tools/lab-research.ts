@@ -1,16 +1,34 @@
 // 仅镜像已完成的研究和明确撰写的展示短句。此入口不记账、不发布回放、不访问交易文件。
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { displayText, validateResearch, type Research, type ResearchUpdate, type Trial } from '../src/reference-capture.ts';
+import { syncLock } from './lab-archive.ts';
 import { labHost } from './lab-host.ts';
 import { researchExchange } from './lab-report.ts';
 import { recentStudies, withRotation, type Rotation } from './lab-rounds.ts';
 
 type Transport = (input?: ResearchUpdate) => Promise<{ data: Buffer; generation: number }>;
 type Options = { after?: Rotation; focus?: string };
+
+// 仅串行展示请求。轮次变更和焦点落盘不等待网络，等待上限覆盖上一条通知的三次 2.5 秒请求。
+const publication = createHash('sha256').update('xyz-io-lab/research-publication').digest('hex');
+async function publicationLock(dir: string) {
+  const deadline = performance.now() + 8500;
+  let wait = 25;
+  for (;;) {
+    try { return syncLock(dir, publication); }
+    catch (error) {
+      const left = deadline - performance.now();
+      if (left <= 0) throw error;
+      await delay(Math.min(wait, left));
+      wait = Math.min(wait * 2, 200);
+    }
+  }
+}
 
 function localFile(dir: string, name: string, max: number) {
   const path = join(dir, name);
@@ -82,11 +100,24 @@ export async function publishResearch(dir: string, actor: string, options: Optio
   });
   // 配置缺失或服务器离线时，焦点已保存在本机，可在本轮内用 sync 重试。
   const send = transport ?? researchExchange.bind(null, labHost());
+  const verify = () => withRotation(dir, latest => {
+    if (!isDeepStrictEqual(latest, state) || !isDeepStrictEqual(focusFor(dir, latest), focus)) {
+      throw Error('本机进度已变化，停止回传');
+    }
+  });
+  const lock = await publicationLock(dir);
+  try {
+    verify();
+    await mirror(dir, state, focus?.focus ?? null, send, verify);
+  } finally { lock.close(); }
+}
+
+async function mirror(dir: string, state: Rotation, focus: string | null, send: Transport, verify: () => void) {
   const { generation, revision, maxVersion, research } = await readRemote(send);
   const board: ResearchUpdate['board'] = {
     schema: 1, generation: state.generation, completed: state.completed, limit: state.limit,
     phase: state.running ? 'running' : state.pending ? 'handover' : 'idle',
-    focus: focus?.focus ?? null, rows: studies(dir, state), trial: trialFile(dir),
+    focus, rows: studies(dir, state), trial: trialFile(dir),
   };
   const now = Date.now();
   validateResearch({ ...board, at: now }, now, maxVersion);
@@ -94,16 +125,13 @@ export async function publishResearch(dir: string, actor: string, options: Optio
   if (prior && (!board.trial || board.trial.at < prior.at)) board.trial = { at: prior.at, state: prior.state };
   if (prior && board.trial?.at === prior.at && prior.state !== board.trial.state) throw Error('同一时刻的测时声明冲突');
 
-  withRotation(dir, latest => {
-    if (!isDeepStrictEqual(latest, state) || !isDeepStrictEqual(focusFor(dir, latest), focus)) {
-      throw Error('本机进度已变化，停止回传');
-    }
-  });
+  verify();
   const previous = research?.at ?? 0;
   if (isDeepStrictEqual(research, { ...board, at: previous })) return;
   await send({ generation, revision, previous, board });
   const confirmed = await readRemote(send);
-  if (confirmed.generation !== generation || !confirmed.research || confirmed.research.at <= previous
+  verify();
+  if (confirmed.generation !== generation || confirmed.revision !== revision || !confirmed.research || confirmed.research.at <= previous
     || !isDeepStrictEqual(confirmed.research, { ...board, at: confirmed.research.at })) {
     throw Error('研究进度回读不符');
   }
