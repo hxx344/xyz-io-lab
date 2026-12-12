@@ -1,10 +1,10 @@
-import { check, dexes, type Intent } from '../live/common.ts';
+import { check, dexes, type Group, type Intent } from '../live/common.ts';
 import { parseUnits, formatUnits, planEntry, planExit, type Book, type Market, type Pair, type Planned } from '../live/sizing.ts';
 import type { availability } from '../live/venue.ts';
 import { spreads, type BandRow, type Bands } from '../src/reference-replay.ts';
 
 export type Side = 'sellXyz' | 'buyXyz';
-export type Cycle = { intent: Intent; side: Side; bands: Bands; rescues: number };
+export type Cycle = { intent: Intent; side: Side; bands: Bands; rescues: number; lastMiss?: Group };
 export type Signal = { kind: 'open' | 'close'; side: Side; level: number; threshold: number; bands: Bands };
 export const opposite = (side: Side) => side === 'buyXyz' ? 'sellXyz' : 'buyXyz';
 

@@ -501,7 +501,7 @@ export function publicExecution(value: unknown, now: number) {
   const band = (v: unknown) => Array.isArray(v) && v.length === 3 && v.every(x => typeof x === 'number' && x > 0 && x <= 1100);
   if (r.schema !== 1 || typeof at !== 'number' || !time(at) || now - at > 5000 || r.symbol !== 'NVDA' ||
     !['waiting','watching','holding','checking','halted','attention'].some(s => s === r.state) ||
-    !['checking','stale','ready','authorization','settlement','limit','unknown','quota','paused','warming','blocked',
+    !['checking','stale','ready','authorization','network','external','settlement','limit','unknown','quota','paused','warming','blocked',
       'loss','partial','uncertain'].some(s => s === r.reason) ||
     ![null,'open','close','reduce'].some(s => s === r.lastAction) || ![null,'sellXyz','buyXyz'].some(s => s === r.side) ||
     ![null,0,1,2,3].some(s => s === r.layers) || !time(r.lastAt) || !time(r.checkedAt) ||
@@ -577,7 +577,10 @@ const bands=v=>v?v.map(x=>x.toFixed(1)).join(' / '):'积累中';
 const states={waiting:'等待',watching:'等待开仓',holding:'持仓中',checking:'核账中',halted:'已停新',attention:'需核查'};
 const causes={checking:'核账中',authorization:'等待钱包授权',warming:'积累样本',stale:'等待新报价',settlement:'损益待核',limit:'额度或金额受限',unknown:'成交待核',quota:'请求额度不足',paused:'手动停新',blocked:'账户或服务检查未通过',loss:'达到现金停开线',partial:'部分成交或持仓异常',uncertain:'回报曾中断'};
 const actions={open:'开仓',close:'平仓',reduce:'异常减仓'};
-function draw(data){
+causes.external='其他仓单占用，停止加仓';causes.network='交易所连接中断';
+let aging;
+function draw(data,since=performance.now()){
+  clearTimeout(aging);
   const l=data?.live, msg=l&&causes[l.reason];
   put('clock',data?'采集 r'+data.version+'　北京时间 '+time(data.at):'连接中断，已隐藏旧数据');
   put('status',l?states[l.state]+(msg&&msg!==states[l.state]?' · '+msg:''):'执行器未连接');
@@ -588,21 +591,28 @@ function draw(data){
   put('cycles',n(l?.cycles));put('cash',n(l?.cashUsdc));el('cash').className=l?.cashUsdc>0?'pos':l?.cashUsdc<0?'neg':'';
   put('income',l?'手续费 '+n(l.feeUsdc)+'　资金费 '+n(l.fundingUsdc)+'　预计返还 '+n(l.expectedRebateUsdc,9)+'（自返 '+n(l.selfUsdc,9)+'，推荐 '+n(l.referralUsdc,9)+'）　实收未知':'');
   put('event',l?'核账 '+time(l.checkedAt)+'　最近委托 '+(l.lastAction?actions[l.lastAction]+' '+time(l.lastAt):'暂无'):'尚未取得独立执行器回报');
+  drawRows(data,since);
+}
+function drawRows(data,since){
   const list=el('rows');list.replaceChildren();
+  const elapsed=performance.now()-since;
+  let expire=Infinity;
   for(const p of data?.pairs??[]){
-    const age=p.sourceAt==null?null:data.at-p.sourceAt, fresh=age!==null&&age>=0&&age<2000;
+    const age=p.sourceAt==null?null:data.at-p.sourceAt+elapsed, fresh=age!==null&&age>=0&&age<2000;
+    if(fresh)expire=Math.min(expire,2000-age);
     const tr=list.insertRow();
     const values=[p.symbol,fresh?n(p.sellXyz,2):'—',fresh?n(p.buyXyz,2):'—',bands(p.bands?.open),bands(p.bands?.close),n(p.samples),age==null?'缺失':(age/1000).toFixed(1)+' 秒'+(fresh?'':' · 过期')];
     values.forEach((v,i)=>{const c=tr.insertCell();c.textContent=v;if(!fresh&&i===6)c.className='old';if(fresh&&(i===1||i===2)&&Number(v)>0)c.className='pos'});
   }
   if(!list.rows.length){const c=list.insertRow().insertCell();c.colSpan=7;c.textContent='等待采集连接'}
+  if(isFinite(expire))aging=setTimeout(()=>drawRows(data,since),Math.ceil(expire));
 }
 let timer,seq=0;
 async function refresh(){
-  const id=++seq; clearTimeout(timer); if(document.hidden){draw(null);return}
+  const id=++seq, since=performance.now(); clearTimeout(timer); if(document.hidden){draw(null);return}
   try{
     const res=await fetch('/v1/monitor',{headers:{'X-XYZ-Lab':'1'},cache:'no-store',redirect:'error',signal:AbortSignal.timeout(2400)});
-    if(!res.ok)throw Error();const data=await res.json();if(id===seq)draw(data);
+    if(!res.ok)throw Error();const data=await res.json();if(id===seq)draw(data,since);
   }catch{if(id===seq)draw(null)}
   if(id===seq)timer=setTimeout(refresh,1500);
 }

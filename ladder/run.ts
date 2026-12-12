@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { lstatSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -28,7 +28,8 @@ export function statusServer(view: () => object) {
       req.headers.host !== '127.0.0.1:18745' || req.headers.origin !== undefined || req.headers['x-xyz-lab'] !== '1') {
       res.writeHead(403).end(); return;
     }
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(view()));
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+      'X-Worker-Pid': String(process.pid) }).end(JSON.stringify(view()));
   });
   srv.maxConnections = 4;
   srv.maxRequestsPerSocket = 1;
@@ -41,30 +42,41 @@ async function run() {
   check(user === account(process.env.IO_ACCOUNT) && user !== account(process.env.XYZ_REFERENCE), 'ACCOUNT_BINDING');
   const agent = account(execFileSync(process.execPath, [signer,'--address'], { ...opts, stdio: ['ignore','pipe','ignore'] }).trim());
   const store = journal(process.env.STATE_DIRECTORY!, digest(user + '/' + agent));
-  if (process.argv[2] === '--enroll') return store.init();
+  if (process.argv[2] === '--enroll') {
+    if (existsSync(process.env.STATE_DIRECTORY + '/state.json')) store.read();
+    else store.init();
+    return;
+  }
   check(process.argv[2] === '--nvda-12x3' && process.env.STATE_DIRECTORY === '/var/lib/xyz-io-ladder', 'EXPLICIT_MODE');
   const state = store.read();
   const net = client(new Trace());
   const bands = rollingBands(['NVDA']);
   const row = () => bands.view(Date.now()).pairs[0];
-  let approved = false;
+  let approval: 'ready' | 'checking' | 'authorization' | 'blocked' | 'network' = 'checking';
   const app = engine(state, {
     user, guard, save: store.save,
     pause: () => !!lstatSync('/etc/xyz-io-ladder/paused', { throwIfNoEntry: false }),
     venue: { ...net, feed: { ready: () => false, book: () => undefined, pushes: [], polluted: () => false } },
     verify: async () => {
-      guard();
-      approved = false;
-      const until = await agentExpiry(net.info, user, agent, Date.now);
-      approved = true;
-      return until;
+      try {
+        guard();
+        const until = await agentExpiry(net.info, user, agent, Date.now);
+        approval = 'ready';
+        return until;
+      } catch (err) {
+        const code = err instanceof Error ? err.message : '';
+        approval = code === 'AGENT_OWNER_MISMATCH' || code === 'AGENT_NOT_LISTED' ? 'authorization'
+          : code === 'INFO_UNAVAILABLE' ? 'network' : 'blocked';
+        throw err;
+      }
     },
     sign: (group: Group) => JSON.parse(execFileSync(process.execPath, [signer,'--sign'], { ...opts,
       stdio: ['pipe','pipe','ignore'], input: JSON.stringify({ agent, group }) })),
   });
   const server = statusServer(() => {
     const result = app.view(row());
-    return approved ? result : { ...result, state: 'waiting', reason: 'authorization' };
+    return approval === 'ready' ? result : { ...result, state: approval === 'authorization' || approval === 'checking'
+      ? 'waiting' : 'attention', reason: approval };
   });
   await new Promise<void>((resolve,reject) => server.once('error',reject).listen(18745,'127.0.0.1',resolve));
   const close = startStream(null, bands.record, () => process.exit(1));
@@ -73,7 +85,7 @@ async function run() {
   while (!stopping) {
     await app.step(row());
     const view = app.view(row());
-    await pause(!approved ? 20000 : view.reason === 'blocked' ? 10000 : view.reason === 'unknown' ? 2000 : 300);
+    await pause(String(approval) !== 'ready' ? 20000 : view.reason === 'blocked' ? 10000 : view.reason === 'unknown' ? 2000 : 300);
   }
   net.close();
   server.close();

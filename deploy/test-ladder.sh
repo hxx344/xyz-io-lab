@@ -22,7 +22,16 @@ trap 'sudo journalctl -u xyz-io-ladder.service -u xyz-io-ladder-enroll --no-page
 sudo systemctl start trading-platform-dex.service
 if install_ladder; then exit 1; fi
 sudo systemctl stop trading-platform-dex.service
+sudo sed -i 's/^IO_ACCOUNT=.*1$/IO_ACCOUNT=0x0000000000000000000000000000000000000003/' "$lab/accounts.env"
+if install_ladder; then exit 1; fi
+[[ ! -e /etc/xyz-io-ladder ]]
+sudo sed -i 's/^IO_ACCOUNT=.*3$/IO_ACCOUNT=0x0000000000000000000000000000000000000001/' "$lab/accounts.env"
+# 首次授权落盘后模拟 systemd-run 中断，重试保持同一钱包。
+sed 's/^  systemd-run --quiet/  exit 91\n  systemd-run --quiet/' dist/isolated.sh >dist/interrupted.sh
+if sudo bash dist/interrupted.sh --activate-nvda-12x3 >/dev/null; then exit 1; else [[ $? == 91 ]]; fi
+keyhash=$(sudo sha256sum /etc/xyz-io-ladder/agent)
 install_ladder
+[[ $(sudo sha256sum /etc/xyz-io-ladder/agent) == "$keyhash" ]]
 pid=$(systemctl show -p MainPID --value "$unit")
 [[ $pid != 0 ]]
 before=$(sudo sha256sum /etc/xyz-io-ladder/agent /var/lib/xyz-io-ladder/state.json)
@@ -30,8 +39,12 @@ install_ladder
 [[ $(systemctl show -p MainPID --value "$unit") == "$pid" ]]
 [[ $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18745/v1/ladder) == 403 ]]
 [[ $(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-XYZ-Lab: 1' http://127.0.0.1:18745/v1/ladder) == 403 ]]
-answer=$(curl -fsS -H 'X-XYZ-Lab: 1' http://127.0.0.1:18745/v1/ladder)
-[[ $answer == *'"reason":"authorization"'* && $answer == *'"xyzQty":null'* && $answer != *'0x'* ]]
+for i in {1..10}; do
+  answer=$(curl -fsS -H 'X-XYZ-Lab: 1' http://127.0.0.1:18745/v1/ladder)
+  if [[ $answer == *'"reason":"network"'* ]]; then break; fi
+  sleep 1
+done
+[[ $answer == *'"reason":"network"'* && $answer == *'"xyzQty":null'* && $answer != *'0x'* ]]
 sudo -u nobody test ! -r /etc/xyz-io-ladder/agent
 sudo -u nobody test ! -r /var/lib/xyz-io-ladder/state.json
 sudo systemctl restart "$unit"

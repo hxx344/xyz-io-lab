@@ -80,7 +80,7 @@ function setup(t: TestContext) {
     await instance.step(r);
     return instance.view(r);
   }
-  return { sim, tick, log, api, flags, restart: () => { instance = engine(log.read(),api); } };
+  return { sim, tick, log, api, flags, delay: (ms:number) => { now += ms; }, restart: () => { instance = engine(log.read(),api); } };
 }
 
 test('实签合成交易逐档加仓、穿零逐档减仓、重启恢复且下一轮可反向', async t => {
@@ -180,4 +180,67 @@ test('单独发行，不包含旧导入、旧账本、自动更新和实测入�
   const {script} = ladderPackage();
   assert.doesNotMatch(script,/live-keys\.json|openImport\(|nvda-one\.sh|lab-update\.ts|--capture/);
   assert.match(script,/--activate-nvda-12x3/);
+});
+
+test('同一轮加仓或平仓双腿均零成交不触发强平，不计档，重启延续原仓', async t => {
+  const {sim, tick, restart} = setup(t);
+  await tick(10);
+  sim.state.mode = 'miss';
+  assert.equal((await tick(16)).layers,1);
+  restart();
+  sim.state.mode = 'rejectExit';
+  assert.equal((await tick(-3)).layers,1);
+  sim.state.mode = 'both';
+  assert.equal((await tick(16)).layers,2);
+  assert.equal((await tick(-1)).layers,1);
+  assert.equal((await tick(-2)).cycles,1);
+});
+test('拒单腿从未建单且盘口缺失，仅减已证实另一腿并保持停新', async t => {
+  const {sim, tick, api} = setup(t);
+  sim.state.mode='one';
+  const {info, snapshot} = api.venue;
+  api.venue.info = async q => q.type === 'orderStatus' && sim.statuses.get(String(q.oid))?.order.coin==='io:NVDA'
+    ? {status:'unknownOid'} : info(q);
+  await tick(10);
+  api.venue.snapshot = async d => { assert.equal(d,'xyz'); return snapshot(d); };
+  const r = await tick(20);
+  assert.equal(sim.orders().length,2);
+  assert.equal(sim.orders()[1].length,1);
+  assert.ok(sim.orders()[1][0].r);
+  assert.equal(sim.positions.xyz,0n);
+  assert.equal(r.xyzQty,null);
+  assert.equal(r.reason,'partial');
+});
+test('持久意图丢回执时不再加仓，仍能核实后平仓', async t => {
+  const {sim,tick,log,restart} = setup(t);
+  await tick(9);
+  const s = log.read();
+  delete s.cycle!.intent.groups[0].ack;
+  log.save(s);
+  restart();
+  assert.equal((await tick(13)).reason,'uncertain');
+  assert.equal(sim.calls.length,1);
+  assert.equal((await tick(-1)).layers,0);
+});
+test('持仓来源过期和外部仓位分别挡开，已归属仓位仍能减', async t => {
+  const {sim,tick,api,delay} = setup(t);
+  const {info} = api.venue;
+  let late=true;
+  api.venue.info = async q => {
+    const data = await info(q) as any;
+    if (q.type==='clearinghouseState') {
+      if (late) data.time -= 2900;
+      else if (sim.calls.length) data.assetPositions.push({position:{coin:q.dex+':OTHER',szi:'0.2'}});
+    }
+    return data;
+  };
+  const sign=api.sign;
+  api.sign=g=>{if(late)delay(200);return sign(g)};
+  await tick(9);
+  assert.equal(sim.calls.length,0);
+  late=false;
+  await tick(9);
+  await tick(11);
+  assert.equal(sim.calls.length,1);
+  assert.equal((await tick(-1)).layers,0);
 });

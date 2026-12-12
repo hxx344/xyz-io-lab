@@ -1,8 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { both, check, dexes, parallel, Trace, type Group } from '../live/common.ts';
+import { both, check, coin, decimal, dexes, list, parallel, record, Trace, type Group } from '../live/common.ts';
 import { books, freshPair, type Transport, type Sample } from '../live/network.ts';
 import { inspect, receipts, type Proof } from '../live/reconcile.ts';
-import { formatUnits, parseUnits, planExit, type Market, type Pair, type Planned } from '../live/sizing.ts';
+import { formatUnits, parseUnits, planExit, type Dex, type Market, type Pair, type Planned } from '../live/sizing.ts';
 import { availability, markets, positions, quiet, sameMarkets } from '../live/venue.ts';
 import type { BandRow } from '../src/reference-replay.ts';
 import { accountTotals, amounts, cash, settle, type Totals } from './accounting.ts';
@@ -23,7 +23,11 @@ export function engine(s: State, api: Driver) {
   const { venue: t, user } = api;
   let totals: Totals | null = null, proof: Proof | undefined, checked = 0, inspected = 0;
   let busy = false, lastFrame = 0, expiry = 0, pending = !!s.cycle, failures = 0;
-  let reason = 'checking', paused = false;
+  let reason = 'checking', paused = false, external = false, snapshotAt = 0;
+  function uncertain(g: Group) {
+    return !g.ack || g.ack.length !== g.orders.length || g.ack.some(a => a.state === 'unknown' || a.state === 'resting');
+  }
+  if (s.cycle?.intent.groups.some(uncertain) && !s.stop) { s.stop = 'uncertain'; save(); }
   function save() {
     // 写盘异常不可在内存状态上继续下单。
     try { api.save(s); } catch { throw Error('JOURNAL_FAILED'); }
@@ -37,26 +41,63 @@ export function engine(s: State, api: Driver) {
   }
   async function reconcile() {
     checked = 0;
+    snapshotAt = 0;
+    external = false;
     proof = undefined;
     totals = null;
     const cycle = s.cycle;
     if (!cycle) {
-      await positions(t.info, user, Date.now, true);
+      const flat = await positions(t.info, user, Date.now, true);
+      snapshotAt = Math.min(flat.xyz.time, flat.io.time);
       totals = s.total;
     } else {
       const intent = cycle.intent;
       let p: Proof;
-      try { p = await inspect(intent, t, user, new Trace()); }
+      const venue = { ...t, info: async (q: Record<string, unknown>) => {
+        const data = await t.info(q);
+        if (q.type === 'clearinghouseState') {
+          for (const item of list(record(data).assetPositions)) {
+            const pos = record(record(item).position);
+            if (pos.coin !== coin(q.dex as Dex) && parseUnits(decimal(pos.szi)) !== 0n) external = true;
+          }
+        }
+        if (q.type === 'frontendOpenOrders' && list(data).length) external = true;
+        return data;
+      } };
+      try { p = await inspect(intent, venue, user, new Trace()); }
       finally { save(); }
+      snapshotAt = Math.min(p.current.xyz.time, p.current.io.time);
+      const last = intent.groups.at(-1)!;
+      const items = intent.groups.flatMap(g => g.orders.map((o,i) => ({o, ack:g.ack?.[i]})));
+      // 明确拒绝可能没有订单号。仅另一条腿有可逐笔证明的净敞口时，允许该腿只减，双腿终态仍待核。
+      const onlyRejectedMissing = !p.proven && !p.allTerminal && p.toReduce.length === 1 && !p.active.size && !p.inconsistentPush &&
+        snapshotAt >= last.nonce && dexes.every(d => !p.unsafe[d] && (p.net[d] === 0n || p.toReduce.includes(d))) &&
+        p.evidence.orders.every((o,i) => o.status?.terminal ||
+          (!o.status && !o.rows.length && items[i].ack?.state === 'rejected' && p.net[o.dex] === 0n));
       if (!p.proven) {
+        if (onlyRejectedMissing) {
+          s.stop = 'partial';
+          intent.halt = true;
+          pending = true;
+          proof = p;
+          checked = Date.now();
+          save();
+          return;
+        }
         if (++failures >= 3 && !s.stop) { s.stop = 'uncertain'; save(); }
         reason = 'unknown';
         return;
       }
       failures = 0;
       pending = false;
-      const partial = p.evidence.orders.some(o => {
-        const item = intent.groups.flatMap(g => g.orders).find(i => i.cloid === o.cloid)!;
+      if (p.fills && !intent.halt && p.evidence.orders.slice(-last.orders.length).every(o => o.status?.qty === 0n)) {
+        // 两边均明确未成交，不改变层级和已锁定阈值。后续若出现矛盾成交，inspect 会阻断归属。
+        cycle.lastMiss = intent.groups.pop();
+        save();
+      }
+      const partial = p.evidence.orders.some((o,i) => {
+        const item = items[i].o;
+        if (cycle.lastMiss?.orders.some(x => x.cloid === item.cloid)) return false;
         return o.status?.qty !== parseUnits(item.size) ||
           (!item.reduceOnly && o.rows.reduce((v,f) => v + parseUnits(f.sz)*parseUnits(f.px), 0n) > 12n * 10n**16n);
       });
@@ -79,9 +120,9 @@ export function engine(s: State, api: Driver) {
       save();
     }
     checked = Date.now();
-    reason = totals ? 'ready' : 'settlement';
+    reason = external ? 'external' : totals ? 'ready' : 'settlement';
   }
-  async function send(orders: Planned[], pair: Pair<Sample>, m: Pair<Market>, signal: Signal | null, row: BandRow) {
+  async function send(orders: Planned[], quotes: Sample[], m: Pair<Market>, signal: Signal | null, row: BandRow) {
     const opening = signal?.kind === 'open';
     const nonce = Date.now();
     const g: Group = { seq: (s.cycle?.intent.groups.length ?? 0) + 1, kind: opening ? 'entry' : 'exit',
@@ -91,7 +132,9 @@ export function engine(s: State, api: Driver) {
     function fresh() {
       const now = Date.now();
       return now >= nonce && now - nonce < 1000 && now - checked < 3000 && expiry > now + 60000 &&
-        freshPair(pair, now, 2000) && (!signal || eligible(row, now)) && (!opening || !api.pause());
+        now - snapshotAt < 3000 && snapshotAt <= now + 500 && quotes.length === orders.length &&
+        quotes.every(({data:q}) => q.time > now - 2000 && q.time <= now + 250 && q.at > now - 2000 && q.at <= now) &&
+        (!signal || eligible(row, now)) && (!opening || (!external && !api.pause()));
     }
     api.guard();
     if (!fresh()) { reason = 'stale'; return; }
@@ -122,6 +165,7 @@ export function engine(s: State, api: Driver) {
     reason = 'checking';
     try { g.ack = receipts(await t.exchange(payload, g.seq), g); }
     catch { s.stop ??= 'uncertain'; }
+    if (uncertain(g)) s.stop ??= 'uncertain';
     save();
     await reconcile();
   }
@@ -132,20 +176,20 @@ export function engine(s: State, api: Driver) {
       !c ? quiet(t.info, user, Date.now() - 5000) : null]);
     if (c) check(sameMarkets(c.intent.markets, m), 'MARKETS_CHANGED');
     await reconcile();
-    if (!checked || c !== s.cycle || (opening && (!totals || paused || s.stop))) return;
+    if (!checked || c !== s.cycle || (opening && (external || !totals || paused || s.stop))) return;
     if (c?.intent.halt && signal) return;
-    const pair = await parallel(d => t.snapshot(d));
-    const now = Date.now();
-    check(freshPair(pair, now, 1050) && (!signal || eligible(row, now)), 'STALE_BOOK');
-    const data = books(pair);
     if (!signal) {
-      check(c?.intent.halt && proof?.proven && !proof.flat && c.rescues < 3, 'BLOCKED');
-      const orders = proof.toReduce.map(d => planExit(d, m[d], data[d], now, formatUnits(proof!.net[d]), c.rescues));
+      check(c?.intent.halt && proof && !proof.flat && c.rescues < 3, 'BLOCKED');
+      const quotes = await Promise.all(proof.toReduce.map(d => t.snapshot(d)));
+      const orders = proof.toReduce.map((d,i) => planExit(d, m[d], quotes[i].data, Date.now(), formatUnits(proof!.net[d]), c.rescues));
       check(orders.length, 'NO_POSITION');
-      await send(orders, pair, m, null, row);
+      await send(orders, quotes, m, null, row);
     } else {
-      const orders = prepare(signal, c, data, m, now, funds, totals ? cash(totals) : 0n);
-      await send(orders, pair, m, signal, row);
+      const pair = await parallel(d => t.snapshot(d));
+      const now = Date.now();
+      check(freshPair(pair, now, 1050) && eligible(row, now), 'STALE_BOOK');
+      const orders = prepare(signal, c, books(pair), m, now, funds, totals ? cash(totals) : 0n);
+      await send(orders, [pair.xyz,pair.io], m, signal, row);
     }
   }
   async function step(row: BandRow) {
@@ -164,14 +208,14 @@ export function engine(s: State, api: Driver) {
         if (!checked || before !== s.cycle) return;
       }
       if (s.cycle?.intent.halt) {
-        if (proof?.proven && !proof.flat && s.cycle.rescues < 3) await act(row, null);
+        if (proof && !proof.flat && s.cycle.rescues < 3) await act(row, null);
         return;
       }
       if (pending || proof?.flat && s.cycle || !row.observedAt || row.observedAt <= lastFrame || row.sourceAt! <= s.nonce) return;
       lastFrame = row.observedAt;
-      const signal = decide(row, s.cycle, Date.now(), !paused && !s.stop && !!totals);
+      const signal = decide(row, s.cycle, Date.now(), !external && !paused && !s.stop && !!totals);
       if (!eligible(row, Date.now())) reason = 'stale';
-      else if (totals) reason = !s.cycle && !row.bands ? 'warming' : 'ready';
+      else if (totals) reason = external ? 'external' : !s.cycle && !row.bands ? 'warming' : 'ready';
       if (!signal || (!s.cycle && Date.now() - s.nonce < 6000)) return;
       await act(row, signal);
     } catch (err) {
@@ -185,7 +229,7 @@ export function engine(s: State, api: Driver) {
   function view(row: BandRow) {
     const at = Date.now(), c = s.cycle;
     const known = !pending && checked > 0 && at >= checked && at - checked <= 45000;
-    const state = reason === 'blocked' || reason === 'unknown' || c?.intent.halt ? 'attention'
+    const state = reason === 'blocked' || reason === 'unknown' || external || c?.intent.halt ? 'attention'
       : !known ? 'checking' : s.stop || paused ? 'halted' : c ? 'holding'
       : reason === 'ready' && eligible(row, at) && row.bands ? 'watching' : 'waiting';
     return { schema: 1, at, symbol: 'NVDA', state, reason: s.stop ?? (paused ? 'paused' : reason),

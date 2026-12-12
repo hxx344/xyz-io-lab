@@ -33,7 +33,8 @@ export function journal(dir: string, identity: string) {
     check(typeof data === 'string' && digest(data) === checksum, 'BAD_STATE');
     const s: State = JSON.parse(data);
     check(s.version === 1 && s.identity === identity && integer(s.nonce) <= Date.now() && integer(s.cycles) >= 0 &&
-      (s.cycle === null || (s.cycle.intent.identity === identity && s.cycle.intent.groups.at(-1)?.nonce === s.nonce)) &&
+      (s.cycle === null || (s.cycle.intent.identity === identity &&
+        Math.max(s.cycle.intent.groups.at(-1)?.nonce ?? 0, s.cycle.lastMiss?.nonce ?? 0) === s.nonce)) &&
       (s.stop || cash(s.total) > -parseUnits('1')), 'WRONG_STATE');
     return s;
   }
