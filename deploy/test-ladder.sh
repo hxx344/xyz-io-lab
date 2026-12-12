@@ -14,7 +14,10 @@ printf 'XYZ_REFERENCE=0x%040d\nXYZ_ACCOUNT=0x%040d\nIO_ACCOUNT=0x%040d\n' 2 1 1 
   sudo tee "$lab/accounts.env" >/dev/null
 sudo chmod 600 "$lab/accounts.env"
 # 托管 runner 的 /opt 可能属于 runner。在受保护的夹具目录验收，内核禁止服务对外收发。
+# 缩短离线重试和核账时间，首次安装的旧版和待升级的新版必须使用相同的测试周期。
 sed -e 's|/opt|/var/lib/lab-ci|g' -e 's/^RestartSec=10$/RestartSec=1/' \
+  -e 's/now - checked >= 20000/now - checked >= 1000/' \
+  -e "s/String(approval) !== 'ready' ? 20000/String(approval) !== 'ready' ? 1000/" \
   -e '/^Type=simple$/a IPAddressDeny=any\nIPAddressAllow=localhost\nRestrictNetworkInterfaces=lo' \
   dist/nvda-ladder.sh >dist/isolated.sh
 install_ladder() { sudo bash dist/isolated.sh --activate-nvda-12x3 >/dev/null; }
@@ -68,11 +71,12 @@ sudo systemctl stop "$unit"
 sed -e 's/const until = await agentExpiry(net.info, user, agent, Date.now);/const until = Date.now() + 3600000;/' \
   -e 's/const close = startStream(null, bands.record, .*);/const close = () => {};/' \
   -e '/^  const net = client(new Trace());$/a\  net.info = async q => q.type === "clearinghouseState" ? {time:Date.now(),assetPositions:[]} : [];' \
-  -e 's/now - checked >= 20000/now - checked >= 1000/' \
   -e 's/for attempt in {1..35}/for attempt in {1..9}/' dist/isolated.sh >dist/mock.sh
 sed -n '/^cat >"\$work\/ladder\/run.ts" /,/^LADDER_CODE$/p' dist/mock.sh | sed '1d;$d' |
   sed '/^    const result = app.view(row());/a\    if (existsSync("/etc/xyz-io-ladder/simulate-hold")) return {...result,state:"holding",xyzQty:1,ioQty:-1}; return {...result,rolling:undefined};' |
   sudo tee "$app/ladder/run.ts" >/dev/null
+grep -Fq 'now - checked >= 1000)' "$app/ladder/engine.ts"
+grep -Fq 'now - checked >= 1000)' dist/mock.sh
 prior=$(cd "$app" && LC_ALL=C sha256sum ladder/*.ts live/*.ts src/*.ts | sha256sum)
 sed -i "s/72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5/${prior%% *}/" dist/mock.sh
 sed "s/policy: 'percentile-v1'/policy: 'rejected-v1'/" dist/mock.sh >dist/fail-upgrade.sh
