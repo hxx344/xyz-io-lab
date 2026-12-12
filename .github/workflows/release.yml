@@ -1,0 +1,29 @@
+name: release
+on:
+  push:
+    tags: ['r[0-9]*']
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+      - name: Verify signed channel, source revision and install script
+        run: node tools/lab-dist.ts "$GITHUB_REF_NAME"
+      - name: Publish checked artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "XYZ–IO Lab $GITHUB_REF_NAME" \
+            --notes-file docs/release.md dist/install.sh dist/channel.json dist/xyz-io-lab-*.tar.gz dist/SHA256SUMS

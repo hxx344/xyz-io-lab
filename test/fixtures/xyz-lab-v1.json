@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "version": 4,
+  "startedAt": 1797037185000,
+  "segments": 0,
+  "bytes": 0,
+  "lastSealMs": null,
+  "stream": {
+    "from": 1797037185000,
+    "to": 1797037200000,
+    "cpuPercent": 1,
+    "rssBytes": 100000000,
+    "pairs": [
+      { "symbol": "NVDA", "xyz": 4, "io": 2, "advances": 5, "samples": 2, "stale": 11 },
+      { "symbol": "DRAM", "xyz": 5, "io": 2, "advances": 5, "samples": 2, "stale": 0 },
+      { "symbol": "SNDK", "xyz": 6, "io": 2, "advances": 5, "samples": 2, "stale": 0 },
+      { "symbol": "EWY", "xyz": 7, "io": 2, "advances": 5, "samples": 2, "stale": 0 },
+      { "symbol": "MU", "xyz": 8, "io": 2, "advances": 5, "samples": 2, "stale": 0 },
+      { "symbol": "SOXL", "xyz": 9, "io": 2, "advances": 5, "samples": 2, "stale": 0 },
+      { "symbol": "NBIS", "xyz": 10, "io": 2, "advances": 5, "samples": 2, "stale": 0 }
+    ]
+  },
+  "iteration": {
+    "revision": 3,
+    "at": 1797037200000,
+    "stage": "done",
+    "published": 5,
+    "rounds": [
+      {
+        "kind": "replay",
+        "version": 4,
+        "from": 1797037185000,
+        "to": 1797037199000,
+        "pairs": [
+          { "symbol": "NVDA", "samples": 2, "gaps": 1, "signals": 1, "entries": 1, "netUsd": null, "drawdownUsd": null },
+          { "symbol": "DRAM", "samples": 2, "gaps": 0, "signals": 1, "entries": 1, "netUsd": -1.25, "drawdownUsd": 1.5 },
+          { "symbol": "SNDK", "samples": 2, "gaps": 0, "signals": 1, "entries": 1, "netUsd": 0, "drawdownUsd": 0 },
+          { "symbol": "EWY", "samples": 2, "gaps": 0, "signals": 0, "entries": 0, "netUsd": null, "drawdownUsd": null },
+          { "symbol": "MU", "samples": 2, "gaps": 0, "signals": 0, "entries": 0, "netUsd": null, "drawdownUsd": null },
+          { "symbol": "SOXL", "samples": 2, "gaps": 0, "signals": 0, "entries": 0, "netUsd": null, "drawdownUsd": null },
+          { "symbol": "NBIS", "samples": 2, "gaps": 0, "signals": 0, "entries": 0, "netUsd": null, "drawdownUsd": null }
+        ]
+      },
+      {
+        "kind": "performance",
+        "version": 3,
+        "from": 1797037140000,
+        "to": 1797037170000,
+        "samples": 7,
+        "beforeMs": 25,
+        "afterMs": 4
+      }
+    ]
+  }
+}

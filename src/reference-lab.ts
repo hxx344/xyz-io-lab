@@ -1,0 +1,86 @@
+// Node 24.15+。服务器只运行 --self-test 与 --observe，本地可对导入的 JSONL 做回放。
+import { createReadStream } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { readHistory, readRates } from './reference-history.ts';
+import { analyzeInventory } from './reference-inventory.ts';
+import { observe } from './reference-observe.ts';
+import { replayReference } from './reference-replay.ts';
+import { startCapture } from './reference-capture.ts';
+import { ReferenceDataError, type ReferenceSample } from './reference-types.ts';
+
+function address(value?: string) {
+  if (!value || !/^0x[0-9a-fA-F]{40}$/.test(value)) throw Error('公开地址无效');
+  return value;
+}
+
+async function selfTest() {
+  if (typeof startCapture !== 'function') throw Error('缺少常驻采集入口');
+  const fill = { at: 100, pos: 0, qty: 1, tid: 1, oid: 1, price: 100, realizedPnlUsd: 0, feeUsd: 0, reduceOnly: false };
+  const { events } = analyzeInventory([{ ...fill, coin: 'xyz:TEST', side: 'buy' }, { ...fill, coin: 'io:TEST', side: 'sell' }], []);
+  const sample = { symbol: 'xyz:TEST|entropy:TEST', t: 110, receivedAt: 110, decisionAt: 110, ratio: 1,
+    aAt: 110, bAt: 110, aDepthAt: 110, bDepthAt: 110, aIndex: 100, bIndex: 100, aBid0: 100, aAsk0: 100, aBid1k: 100, aAsk1k: 100,
+    bBid0: 100, bAsk0: 100, bBid1k: 100, bAsk1k: 100 };
+  const r = replayReference({ symbol: 'TEST', samples: [sample], events, funding: [], mode: 'guarded',
+    from: 90, to: 120, delayMs: 10, maxAgeMs: 50, clipUsd: 300, feeBps: 1, slipBps: 0 });
+  if (r.entries !== 1 || !r.forcedExit || r.netUsd !== -0.12) throw Error('离线回放失败');
+  const empty = await observe({ reference: '0x' + '1'.repeat(40) }, async () => []);
+  if (!empty.readOnly || empty.followAllowed || empty.recent.length) throw Error('观察模式自检失败');
+  return { readOnly: true };
+}
+
+export async function replayWindow(reference: string, dir: string, from: number, to: number, symbols: string[]) {
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to <= from || to > Date.now()
+    || to - from > 7 * 86400_000 || !symbols.length || symbols.length > 32 || new Set(symbols).size !== symbols.length
+    || !symbols.every(s => /^[A-Za-z0-9_.-]{1,32}$/.test(s))) throw Error('回放区间或标的错误');
+  const history = await readHistory(address(reference), from, to);
+  const { events, summary } = analyzeInventory(history.fills, history.funding);
+  const results = [];
+  for (const symbol of symbols) {
+    const key = 'xyz:' + symbol + '|entropy:' + symbol;
+    const file = join(dir, createHash('sha256').update(key).digest('hex') + '.jsonl');
+    const samples: ReferenceSample[] = [];
+    for await (const line of createInterface({ input: createReadStream(file), crlfDelay: Infinity })) {
+      if (!line.trim()) continue;
+      const row = JSON.parse(line);
+      if (row.symbol !== key || !Number.isSafeInteger(row.t)) throw Error('样本标的或时间不符');
+      if (row.t >= from && row.t < to) samples.push(row);
+    }
+    const funding = events.some(e => e.symbol === symbol) ? await readRates(symbol, from, to) : [];
+    const stat = summary.bySymbol[symbol];
+    const variants = [];
+    for (const mode of ['direction', 'inventory', 'guarded'] as const) {
+      for (const slipBps of [1, 3]) {
+        const r = replayReference({ symbol, samples, events, funding, from, to, mode, clipUsd: 300, delayMs: 1000,
+          maxAgeMs: 30_000, feeBps: 0.864, slipBps });
+        const incomplete = !stat?.fills || stat.chainBreaks || stat.unmatchedFills || history.coverage.fillsStart === 'unknown'
+          || (mode !== 'direction' && stat.orders.unknown);
+        variants.push({ ...r, slipBps, netUsd: incomplete ? null : r.netUsd, maxDrawdownUsd: incomplete ? null : r.maxDrawdownUsd });
+      }
+    }
+    results.push({ symbol, samples: samples.length, variants });
+  }
+  return { from, to, coverage: history.coverage, summary, results };
+}
+
+if (import.meta.main) {
+  const [mode, dir, from, to, symbols] = process.argv.slice(2);
+  try {
+    let data;
+    if (mode === '--self-test') data = await selfTest();
+    else {
+      const reference = address(process.env.XYZ_REFERENCE);
+      const xyz = process.env.XYZ_ACCOUNT ? address(process.env.XYZ_ACCOUNT) : undefined;
+      const io = process.env.IO_ACCOUNT ? address(process.env.IO_ACCOUNT) : undefined;
+      if (mode === '--observe') data = await observe({ reference, xyz, io });
+      else if (mode === '--replay') data = await replayWindow(reference, dir, Number(from), Number(to), symbols.split(','));
+      else throw Error('未知命令');
+    }
+    console.log(JSON.stringify({ ok: true, at: Date.now(), data }));
+  } catch (err) {
+    const upstream = err instanceof ReferenceDataError;
+    console.error(upstream ? '交易所暂不可用' : '请核对参数、输入数据和原型版本');
+    process.exitCode = upstream ? 75 : 1;
+  }
+}
