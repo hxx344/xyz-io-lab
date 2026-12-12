@@ -110,10 +110,12 @@ expect() {
   fi
   echo "expected $1 at check ${BASH_LINENO[1]:-0}"
   grep -oE '"(status|reason)":"[A-Z_]{2,48}"' "$work/out" | head -n 2 || :
+  local case_suffix="-$case_name"
+  if [[ $case_name == success || $case_name == tamper ]]; then case_suffix=''; fi
   for step in starts key-ready claimed; do
-    if sudo test -e "$state-$case_name/$step"; then echo "reached $step"; fi
+    if sudo test -e "$state$case_suffix/$step"; then echo "reached $step"; fi
   done
-  sudo journalctl -u "xyz-io-live-one-$case_name.service" --no-pager -o cat |
+  sudo journalctl -u "xyz-io-live-one$case_suffix.service" --no-pager -o cat |
     grep -oE '(code=[a-z]+, status=[0-9]+(/[A-Z_]+)?|Failed at step [A-Z_]+|[Ss]tarted |[Ff]inished )' | tail -n 5 || :
   exit 1
 }
@@ -174,7 +176,7 @@ sudo test -f "$guard-rev/imported"
 sudo touch "$cred"
 sudo touch /run/xyz-resume-test
 if wait "$pid"; then echo 'revocation bypass'; exit 1; fi
-expect SOURCE_REVOKED
+case_name=rev expect SOURCE_REVOKED
 sudo test ! -e "$state-rev/claimed"
 blocked rev IMPORT_STATE_UNVERIFIED
 [[ $(sudo stat -c %s "$state-rev/starts") == 1 ]]
