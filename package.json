@@ -10,6 +10,7 @@
     "check": "tsc --noEmit",
     "test": "node --test \"test/*.test.ts\"",
     "build": "node tools/lab-build.ts",
+    "build:one": "node tools/live-package.ts",
     "release": "node tools/lab-publish.ts",
     "status": "node --use-env-proxy tools/lab-status.ts",
     "sync": "node tools/lab-sync.ts",

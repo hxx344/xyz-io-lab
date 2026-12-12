@@ -236,6 +236,30 @@ probe=(curl --noproxy '*' -sS --max-time 3 -H 'X-XYZ-Lab: 1' http://100.101.10.2
 # 平台独立账户只需访问回环摘要，只有专网指定设备能提交数字和枚举。
 local_view=(curl --noproxy '*' -sS --max-time 3 -H 'X-XYZ-Lab: 1' http://127.0.0.1:18744/v1/progress)
 "${local_view[@]}" -f | grep -q '"iteration":null'
+# 仅原机 root 写的固定文件可读。回环、错误设备、命名管道、链接和任意文件均不得返回。
+sudo install -d -m 755 /run/xyz-io-timing
+box=/run/xyz-io-timing/report.bin
+timing=(curl --noproxy '*' -sS --max-time 3 -H 'X-XYZ-Lab: 1' http://100.101.10.200:18743/v1/timing)
+[[ $("${timing[@]}" -o /dev/null -w '%{http_code}') == 403 ]]
+missing_box() { [[ $("${timing[@]}" --interface 100.101.10.201 -o /dev/null -w '%{http_code}') == 404 ]]; }
+missing_box
+sudo mkfifo "$box"
+missing_box
+sudo rm "$box"
+sudo ln -s /etc/hostname "$box"
+missing_box
+sudo rm "$box"
+sudo install -m 644 /dev/null "$box"
+printf 'XYZ-TIME-1\n%0200d' 1 | sudo tee "$box" >/dev/null
+"${timing[@]}" --interface 100.101.10.201 -f >"$work/box"
+cmp "$box" "$work/box"
+sudo chmod 666 "$box"
+missing_box
+sudo chmod 644 "$box"
+sudo truncate -s 131073 "$box"
+missing_box
+sudo rm "$box"
+sudo rmdir /run/xyz-io-timing
 read_generation() {
   generation=$(curl --noproxy '*' -fsS --max-time 3 -D - -o /dev/null -H 'X-XYZ-Lab: 1' --interface 100.101.10.201 \
     http://100.101.10.200:18743/v1/progress | awk 'tolower($1) == "x-xyz-generation:" {sub(/\r$/, "", $2);print $2}')

@@ -41,3 +41,19 @@ jobs:
             sudo apt-get install -y acl
           fi
           bash deploy/test-xyz-lab.sh
+
+  one-shot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+      - name: Test manual one-shot isolation using a simulated venue
+        run: |
+          npm run build:one
+          bash -n dist/nvda-one.sh
+          bash deploy/test-live-one.sh

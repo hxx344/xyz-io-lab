@@ -1,0 +1,136 @@
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { TestContext } from 'node:test';
+import { both, coin, Trace, type Fill } from '../../live/common.ts';
+import { execute, type Run } from '../../live/engine.ts';
+import { journal } from '../../live/ledger.ts';
+import { streamState } from '../../live/network.ts';
+import { addressOf } from '../../live/sign.ts';
+import { formatUnits, parseUnits, type Dex } from '../../live/sizing.ts';
+
+type Wire = { a: number; b: boolean; p: string; s: string; c: string; r: boolean; t: { limit: { tif: string } } };
+type Send = {
+  action: { type: 'order'; orders: Wire[] } | { type: 'cancelByCloid'; cancels: {asset:number;cloid:string}[] };
+  nonce: number; expiresAfter: number;
+};
+type Outcome = 'both' | 'miss' | 'one' | 'partial' | 'resting' | 'double' | 'rejectExit';
+
+export function simulator(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'xyz-one-sim-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledger = journal(dir);
+  const user = '0x' + '1'.repeat(40);
+  const key = '0x' + randomBytes(32).toString('hex');
+  const agent = addressOf(key).toLowerCase();
+  const calls: Send[] = [], fills: Fill[] = [];
+  const state = {
+    mode: 'both' as Outcome, loseAck: false, noPush: false, unknown: false, loss: false, open: false,
+    low: false, stale: false, late: 0, auth: true, leverage: 1, cap: 950, wrongCoin: false, fundingFail: false,
+    canceled: false, delayLedger: false, beforeHistory: false,
+  };
+  const positions = both(() => 0n);
+  const statuses = new Map<string, any>();
+  let trace = new Trace();
+  let stream = streamState(user, trace);
+  function book(d: Dex) {
+    const offset = d === 'xyz' ? 0 : 1;
+    return { coin: coin(d), time: Date.now() - 10,
+      levels: [[{ px: String(120 + offset), sz: '10' }], [{ px: String(120.1 + offset), sz: '10' }]] };
+  }
+  function connect() {
+    trace = new Trace();
+    stream = streamState(user, trace);
+    stream.accept({ channel: 'userFills', data: { isSnapshot: true, user, fills: [...fills] } }, trace.stamp());
+    for (const d of ['xyz', 'io'] as const) stream.accept({ channel: 'l2Book', data: book(d) }, trace.stamp());
+  }
+  const info = async (req: Record<string,unknown>): Promise<any> => {
+    const d = req.dex as Dex;
+    switch (req.type) {
+      case 'perpDexs': return [null, { name: 'other' }, { name: 'io' }, { name: 'xyz' }];
+      case 'meta': return { collateralToken: 0, universe: [{ name: d + ':OTHER', isDelisted: true },
+        { name: state.wrongCoin ? 'NVDA' : coin(d), szDecimals: 3 }] };
+      case 'userRole': return { role: 'agent', data: { user: state.auth ? user : '0x' + '3'.repeat(40) } };
+      case 'extraAgents': return [{ address: agent, validUntil: Date.now() + 600000 }];
+      case 'userAbstraction': return 'unifiedAccount';
+      case 'activeAssetData': return { user, coin: req.coin, markPx: '120.5', leverage: { type: 'cross', value: state.leverage },
+        availableToTrade: ['1000.0000000001', '1000'], maxTradeSzs: ['5', '5'] };
+      case 'userRateLimit': return { nRequestsUsed: 400, nRequestsCap: state.low ? 407 : 2000, nRequestsSurplus: 0 };
+      case 'spotClearinghouseState': return { balances: [{ coin: 'USDC', token: 0, total: String(state.cap), hold: '5' }] };
+      case 'clearinghouseState': return {
+        time: Date.now() - (state.stale ? 10_000 : 0),
+        assetPositions: positions[d] === 0n ? [] : [{ position: { coin: coin(d), szi: formatUnits(positions[d]) } }],
+      };
+      case 'frontendOpenOrders': return state.open ? [{ coin: coin(d) }] :
+        [...statuses.values()].filter(v => v.status === 'open' && v.order.coin === coin(d)).map(v => v.order);
+      case 'orderStatus': return !state.unknown && statuses.has(String(req.oid)) ?
+        { status: 'order', order: statuses.get(String(req.oid)) } : { status: 'unknownOid' };
+      case 'userFillsByTime': {
+        if (state.late-- > 0) return [];
+        return fills.map(f => ({...f, feeToken: 'USDC'}));
+      }
+      case 'userFunding': {
+        if (state.fundingFail) throw Error('offline');
+        return fills.length ? [{ time: fills[0].time, delta: { coin: fills[0].coin, type: 'funding', usdc: '0.001' } }] : [];
+      }
+      case 'l2Book': return book(String(req.coin).startsWith('xyz:') ? 'xyz' : 'io');
+      default: throw Error('unhandled');
+    }
+  };
+  const exchange = async (data: object, seq: number) => {
+    const raw = data as Send;
+    const { action, nonce, expiresAfter } = raw;
+    // 不保存签名。模拟传输点重新开账本，应已持久记录所有客户编号。
+    if (!ledger.taken() || ledger.read()?.groups.at(-1)?.nonce !== nonce) state.beforeHistory = true;
+    calls.push({ action, nonce, expiresAfter });
+    trace.mark('dispatch', seq);
+    trace.mark('flushed', seq);
+    if (action.type === 'cancelByCloid') {
+      state.canceled = true;
+      for (const c of action.cancels) {
+        const ref = statuses.get(c.cloid);
+        if (ref?.status === 'open') ref.status = 'canceled';
+      }
+      trace.mark('ack', seq);
+      return { status: 'ok', response: { type: 'cancel', data: { statuses: action.cancels.map(() => 'success') } } };
+    }
+    const reports = action.orders.map((o,i) => {
+      const d: Dex = o.a === 130001 ? 'xyz' : 'io';
+      const oid = statuses.size + 101, at = Date.now();
+      const reject = o.r ? state.mode === 'rejectExit' :
+        (state.mode === 'miss' || (i && ['one', 'resting'].includes(state.mode)));
+      const rest = !o.r && i === 1 && state.mode === 'resting';
+      const qty = reject ? 0n : !o.r && i === 1 && state.mode === 'partial' ? 20_00000n : parseUnits(o.s);
+      const remaining = parseUnits(o.s) - qty;
+      statuses.set(o.c, {
+        order: { cloid: o.c, oid, coin: coin(d), timestamp: at, side: o.b ? 'B' : 'A', origSz: o.s,
+          sz: formatUnits(remaining), limitPx: o.p, reduceOnly: o.r },
+        status: rest ? 'open' : remaining ? 'canceled' : 'filled', statusTimestamp: at,
+      });
+      if (rest) return { resting: { oid } };
+      if (reject) return { error: 'no liquidity' };
+      const f: Fill = { oid, tid: 1000 + oid, time: at, coin: coin(d), side: o.b ? 'B' : 'A',
+        sz: formatUnits(qty), px: o.p, fee: state.loss ? '0.6' : '0.002',
+        startPosition: formatUnits(positions[d]), closedPnl: o.r ? '-0.01' : '0' };
+      positions[d] += o.b ? qty : -qty;
+      fills.push(f);
+      if (!state.noPush) {
+        const packet = { channel: 'userFills', data: { user, isSnapshot: false, fills: [{ ...f, feeToken: 'USDC' }] } };
+        stream.accept(packet, trace.stamp());
+        if (state.mode === 'double') stream.accept(packet, trace.stamp());
+      }
+      return { filled: { oid, totalSz: f.sz } };
+    });
+    if (state.loseAck) throw Error('transport lost');
+    trace.mark('ack', seq);
+    return { status: 'ok', response: { type: 'order', data: { statuses: reports } } };
+  };
+  connect();
+  function args(): Run {
+    return { user, key, ledger, trace, authorize: async () => {}, delay: async () => {},
+      transport: { info, exchange, feed: stream.feed } };
+  }
+  return { state, args, run: () => execute(args()), dir, user, fills, positions, statuses, calls, connect, ledger,
+    orders: () => calls.flatMap(c => c.action.type === 'order' ? [c.action.orders] : []) };
+}

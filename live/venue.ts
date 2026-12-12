@@ -1,0 +1,155 @@
+import { account, both, check, coin, decimal, dexes, integer, list, parallel, record,
+  type Fill, type Info, type Position } from './common.ts';
+import { formatUnits, parseUnits, type Book, type Capacity, type Dex, type Market, type Pair } from './sizing.ts';
+
+export async function markets(info: Info) {
+  const [all, meta] = await Promise.all([info({ type: 'perpDexs' }), parallel(dex => info({ type: 'meta', dex }))]);
+  const dexs = list(all);
+  check(dexs[0] === null, 'NO_MAIN_DEX');
+  return both((dex): Market => {
+    const indices = dexs.flatMap((row, i) => i && row && record(row).name === dex ? [i] : []);
+    const data = record(meta[dex]);
+    const symbols = list(data.universe);
+    const matches = symbols.flatMap((value, i) => record(value).name === coin(dex) ? [i] : []);
+    check(indices.length === 1 && indices[0] < 9990 && matches.length === 1 && matches[0] < 10000
+      && data.collateralToken === 0, 'MARKET_MISMATCH');
+    const instrument = record(symbols[matches[0]]);
+    const szDecimals = integer(instrument.szDecimals);
+    check(szDecimals <= 6 && [false, undefined].includes(instrument.isDelisted as boolean | undefined), 'MARKET_CLOSED');
+    return { asset: 100000 + indices[0] * 10000 + matches[0], szDecimals };
+  });
+}
+
+export async function agentExpiry(info: Info, user: string, agent: string, now: () => number) {
+  check(account(user) === user && account(agent) === agent && agent !== user, 'API_WALLET_REQUIRED');
+  const [role, agents] = await Promise.all([
+    info({ type: 'userRole', user: agent }), info({ type: 'extraAgents', user }),
+  ]);
+  const r = record(role);
+  check(r.role === 'agent' && account(record(r.data).user) === user, 'AGENT_OWNER_MISMATCH');
+  const named = list(agents).map(v => record(v)).filter(v => account(v.address) === agent);
+  check(named.length <= 1, 'DUPLICATE_AGENT');
+  let expiry: unknown;
+  if (named.length) expiry = named[0].validUntil;
+  else {
+    const main = record(await info({ type: 'webData2', user }));
+    check(account(main.user) === user && account(main.agentAddress) === agent, 'AGENT_NOT_LISTED');
+    expiry = main.agentValidUntil;
+  }
+  const until = integer(expiry);
+  check(until > now() + 120_000, 'AGENT_EXPIRING');
+  return until;
+}
+
+export function freeBalance(raw: unknown) {
+  const balances = list(record(raw).balances).map(row => record(row));
+  const matching = balances.filter(b => b.coin === 'USDC' || b.token === 0);
+  check(matching.length === 1 && matching[0].coin === 'USDC' && matching[0].token === 0, 'USDC_REQUIRED');
+  const total = parseUnits(decimal(matching[0].total)), hold = parseUnits(decimal(matching[0].hold));
+  check(total >= hold && hold >= 0n, 'INVALID_HOLD');
+  return formatUnits(total - hold);
+}
+
+export function capacity(raw: unknown, user: string, dex: Dex): Capacity {
+  const data = record(raw);
+  check(account(data.user) === user && data.coin === coin(dex), 'CAPACITY_IDENTITY');
+  const setting = record(data.leverage);
+  check(setting.type === 'cross' || setting.type === 'isolated', 'LEVERAGE_MODE');
+  const pair = (raw: unknown): [string, string] => {
+    const values = list(raw);
+    check(values.length === 2, 'CAPACITY_SHAPE');
+    return [decimal(values[0]), decimal(values[1])];
+  };
+  return { leverage: integer(setting.value, 1), markPx: decimal(data.markPx),
+    availableToTrade: pair(data.availableToTrade), maxTradeSzs: pair(data.maxTradeSzs) };
+}
+
+export async function availability(info: Info, user: string) {
+  const [mode, spot, quota, limits] = await Promise.all([
+    info({ type: 'userAbstraction', user }), info({ type: 'spotClearinghouseState', user }),
+    info({ type: 'userRateLimit', user }),
+    parallel(async dex => capacity(await info({ type: 'activeAssetData', user, coin: coin(dex) }), user, dex)),
+  ]);
+  check(mode === 'unifiedAccount', 'UNIFIED_REQUIRED');
+  const q = record(quota);
+  // 预留撤单、过期请求和独立的只减仓额度，不调用预购请求或账户配置动作。
+  check(integer(q.nRequestsCap) - integer(q.nRequestsUsed) + integer(q.nRequestsSurplus ?? 0) >= 80, 'LOW_REQUEST_BUDGET');
+  check(dexes.every(d => limits[d].leverage === 1), 'LEVERAGE_NOT_ONE');
+  return { freeUsdc: freeBalance(spot), capacity: limits };
+}
+
+export function position(state: unknown, orders: unknown, dex: Dex, now: number, entry: boolean): Position {
+  const r = record(state);
+  const time = integer(r.time, 1);
+  check(now - time <= 3000 && time <= now + 500, 'OLD_POSITION');
+  const all = list(r.assetPositions).map(v => record(record(v).position));
+  const open = list(orders);
+  // 原机授权时两个盘均无仓无单。任何其他仓位或在途单都阻止入场。
+  if (entry) check(open.length === 0 && all.every(v => parseUnits(decimal(v.szi)) === 0n), 'NOT_FLAT');
+  check(all.every(v => typeof v.coin === 'string' && v.coin.startsWith(dex + ':')), 'POSITION_DEX');
+  const matches = all.filter(p => p.coin === coin(dex));
+  check(matches.length <= 1, 'DUPLICATE_POSITION');
+  const qty = matches.length ? parseUnits(decimal(matches[0].szi)) : 0n;
+  const ids: string[] = [];
+  for (const value of open) {
+    const order = record(value);
+    check(typeof order.coin === 'string' && order.coin.startsWith(dex + ':'), 'ORDER_DEX');
+    if (order.coin === coin(dex)) {
+      check(typeof order.cloid === 'string' && /^0x[\da-f]{32}$/.test(order.cloid), 'UNOWNED_ORDER');
+      ids.push(order.cloid);
+    }
+  }
+  return { time, qty, open: ids };
+}
+
+export async function positions(info: Info, user: string, now: () => number, entry = false) {
+  const data = await parallel(dex => Promise.all([
+    info({ type: 'clearinghouseState', dex, user }), info({ type: 'frontendOpenOrders', dex, user }),
+  ]));
+  const time = now();
+  return both(d => position(data[d][0], data[d][1], d, time, entry));
+}
+
+export function top(value: unknown, dex: Dex, at: number): Book {
+  const r = record(value);
+  check(r.coin === coin(dex), 'BAD_BOOK_ID');
+  const levels = list(r.levels);
+  check(levels.length === 2, 'BOOK_SIDES');
+  const [bid, ask] = levels.map(side => record(list(side)[0], 'EMPTY_BOOK'));
+  return { at, time: integer(r.time, 1), bid: decimal(bid.px), ask: decimal(ask.px),
+    bidSize: decimal(bid.sz), askSize: decimal(ask.sz) };
+}
+
+export function fill(raw: unknown): Fill {
+  const v = record(raw);
+  check((v.coin === 'io:NVDA' || v.coin === 'xyz:NVDA') && (v.side === 'B' || v.side === 'A')
+    && v.feeToken === 'USDC' && !v.liquidation, 'INVALID_FILL');
+  const result = {
+    coin: v.coin, side: v.side, oid: integer(v.oid, 1), tid: integer(v.tid), time: integer(v.time, 1),
+    sz: decimal(v.sz), px: decimal(v.px), fee: decimal(v.fee), startPosition: decimal(v.startPosition),
+    closedPnl: decimal(v.closedPnl),
+  } satisfies Fill;
+  check(parseUnits(result.sz) > 0n && parseUnits(result.px) > 0n, 'INVALID_FILL');
+  return result;
+}
+
+export async function funding(info: Info, user: string, from: number, end: number) {
+  const rows = list(await info({ type: 'userFunding', user, startTime: from, endTime: end }));
+  check(rows.length < 500, 'FUNDING_TRUNCATED');
+  const seen = new Set<string>();
+  let total = 0n;
+  for (const row of rows) {
+    const value = record(row), delta = record(value.delta);
+    check(typeof delta.coin === 'string' && delta.type === 'funding', 'BAD_FUNDING');
+    if (!dexes.some(d => coin(d) === delta.coin)) continue;
+    const key = String(delta.coin) + '/' + integer(value.time, 1);
+    check(!seen.has(key) && Number(value.time) >= from && Number(value.time) <= end, 'AMBIGUOUS_FUNDING');
+    seen.add(key);
+    total += parseUnits(decimal(delta.usdc));
+  }
+  return total;
+}
+
+export function sameMarkets(a: Pair<Market>, b: Pair<Market>) {
+  return dexes.every(d => a[d].asset === b[d].asset && a[d].szDecimals === b[d].szDecimals);
+}

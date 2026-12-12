@@ -275,6 +275,26 @@ export function progressServer(progress: Progress) {
   });
 }
 
+// 只透传 root 写出的限定长度密文。目录和文件均是固定路径，原型没有解密、签名或写入权限。
+export function timingBox(dir = '/run/xyz-io-timing', owner = 0) {
+  const d = lstatSync(dir);
+  if (!d.isDirectory() || d.uid !== owner || (d.mode & 0o7777) !== 0o755) throw Error('报告目录异常');
+  const file = join(dir, 'report.bin');
+  const st = lstatSync(file);
+  if (!st.isFile() || st.uid !== owner || st.nlink !== 1 || (st.mode & 0o7777) !== 0o644 ||
+    st.size < 104 || st.size > 128 * 1024) throw Error('报告文件异常');
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = fstatSync(fd);
+    if (info.ino !== st.ino || info.dev !== st.dev || !info.isFile() || info.size !== st.size ||
+      info.mode !== st.mode || info.uid !== owner || info.nlink !== 1) throw Error('报告已经变化');
+    const bytes = Buffer.alloc(info.size);
+    if (readSync(fd, bytes, 0, info.size, 0) !== info.size ||
+      bytes.subarray(0, 11).toString('ascii') !== 'XYZ-TIME-1\n') throw Error('无效报告');
+    return bytes;
+  } finally { closeSync(fd); }
+}
+
 // 只接受指定设备直接发来的请求，不信任转发头。没有配置时不开端口。
 export function exportServer(dir: string, version: number, host: string, peer: string,
   reader = segmentReader(dir), metrics?: () => Record<string, unknown> | undefined,
@@ -292,6 +312,9 @@ export function exportServer(dir: string, version: number, host: string, peer: s
         res.setHeader('X-XYZ-Local', localReady() ? '1' : '0');
         res.setHeader('X-XYZ-Generation', progress.generation);
         try { sendProgress(res, progress); } catch { res.writeHead(503).end(); }
+      } else if (req.url === '/v1/timing') {
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.end(timingBox());
       } else if (req.url === '/v1/index') {
         const { spool, ...index } = reader.index();
         const telemetry = { spool, stream: metrics?.() ?? null };

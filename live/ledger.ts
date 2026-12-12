@@ -1,0 +1,95 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { check, integer, type Intent, type LiveResult, type Trace } from './common.ts';
+
+export type Ledger = {
+  taken(): boolean;
+  read(): Intent | undefined;
+  save(state: Intent, first: boolean): void;
+  trace(t: Trace): void;
+  finish(r: LiveResult): void;
+};
+
+export const digest = (data: string) => createHash('sha256').update(data).digest('hex');
+
+function durable(dir: string, name: string, text: string, exclusive = false) {
+  const path = join(dir, name);
+  const tmp = exclusive ? path : join(dir, '.write-' + randomBytes(10).toString('hex'));
+  const fd = openSync(tmp, 'wx', 0o600);
+  try {
+    writeFileSync(fd, text, 'utf8');
+    fsyncSync(fd);
+  } finally { closeSync(fd); }
+  if (!exclusive) renameSync(tmp, path);
+  if (process.platform !== 'win32') {
+    const parent = openSync(dir, 'r');
+    try { fsyncSync(parent); } finally { closeSync(parent); }
+  }
+}
+
+export function journal(dir: string): Ledger {
+  const base = lstatSync(dir);
+  check(base.isDirectory() && (process.platform === 'win32' ||
+    ((base.mode & 0o777) === 0o700 && base.uid === process.getuid?.())), 'STATE_DIR');
+  function has(name: string) {
+    const stat = lstatSync(join(dir, name), { throwIfNoEntry: false });
+    if (!stat) return false;
+    check(stat.isFile() && stat.nlink === 1 && stat.size < 1024 * 1024 &&
+      (process.platform === 'win32' || (stat.uid === base.uid && (stat.mode & 0o777) === 0o600)), 'STATE_FILE');
+    return true;
+  }
+  const text = (name: string) => readFileSync(join(dir, name), 'utf8');
+  const taken = () => has('claimed') || has('intent.json');
+  return {
+    taken,
+    read() {
+      if (!taken()) return;
+      check(has('claimed') && has('intent.json'), 'PARTIAL_JOURNAL');
+      const data = JSON.parse(text('intent.json'));
+      check(typeof data.body === 'string' && digest(data.body) === data.hash, 'DAMAGED_JOURNAL');
+      const s: Intent = JSON.parse(data.body);
+      check(s?.version === 1 && s.identity === text('claimed') && /^[a-f0-9]{64}$/.test(s.identity) &&
+        typeof s.done === 'boolean' && typeof s.halt === 'boolean' && integer(s.at, 1) && integer(s.attempts) <= 3
+        && Array.isArray(s.groups) && s.groups.length >= 1 && s.groups.length <= 12, 'INVALID_JOURNAL');
+      let last = 0;
+      const ids = new Set<string>();
+      for (const [i, g] of s.groups.entries()) {
+        check(g.seq === i + 1 && integer(g.nonce, 1) > last && g.expiresAfter === g.nonce + 5000
+          && (i === 0 ? g.kind === 'entry' : g.kind === 'exit' || g.kind === 'cancel')
+          && Array.isArray(g.orders) && g.orders.length > 0 && g.orders.length <= 2, 'INVALID_GROUP');
+        last = g.nonce;
+        for (const o of g.orders) {
+          check((o.dex === 'xyz' || o.dex === 'io') && o.asset === s.markets[o.dex]?.asset &&
+            /^0x[0-9a-f]{32}$/.test(o.cloid) && typeof o.buy === 'boolean', 'INVALID_ITEM');
+          if (g.kind === 'cancel') {
+            check(ids.has(o.cloid) && g.canceledSeq && g.canceledSeq < g.seq &&
+              s.groups[g.canceledSeq - 1].orders.some(v => v.cloid === o.cloid && v.asset === o.asset), 'INVALID_CANCEL');
+          } else {
+            check(!ids.has(o.cloid) && o.reduceOnly === (i !== 0), 'DUPLICATE_ORDER');
+            ids.add(o.cloid);
+          }
+        }
+      }
+      const [a, b] = s.groups[0].orders;
+      check(a && b && a.dex !== b.dex && a.buy !== b.buy && a.size === b.size, 'INVALID_ENTRY');
+      return s;
+    },
+    save(state, first) {
+      if (first) {
+        check(!taken(), 'ALREADY_USED');
+        // 先以 O_EXCL 持久占用资格。即使在下一次写入前断电，也不能重新开仓。
+        durable(dir, 'claimed', state.identity, true);
+      }
+      check(has('claimed') && text('claimed') === state.identity && (first || has('intent.json')), 'STATE_CONFLICT');
+      const body = JSON.stringify(state);
+      durable(dir, 'intent.json', JSON.stringify({ body, hash: digest(body) }));
+    },
+    trace(t) {
+      durable(dir, 'latency-' + t.id + '.json', JSON.stringify({ schema: 1, process: t.id, marks: t.marks }));
+    },
+    finish(r) {
+      durable(dir, 'result.json', JSON.stringify(r));
+    },
+  };
+}
