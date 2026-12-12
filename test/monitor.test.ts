@@ -63,6 +63,28 @@ test('有效采集报价不代表执行器可以开仓，显示与切换依赖�
   assert.equal(cells.length, 0);
 });
 
+test('新鲜报价只计同帧双边可用的品种，自动到期并区分空窗与断线', () => {
+  const { draw, nodes, cells, advance } = monitorFixture();
+  const quote = { symbol: 'NVDA', sourceAt: 1, sellXyz: 0, buyXyz: -1, samples: 0 };
+  const data = { at: 2000, pairs: [quote, { ...quote, symbol: 'MU', sourceAt: 10 },
+    { ...quote, symbol: 'EWY', sourceAt: null }, { ...quote, symbol: 'DRAM', sourceAt: 2001 },
+    { ...quote, symbol: 'SNDK', sourceAt: 1800, buyXyz: null }] };
+  draw(data);
+  assert.equal(nodes.freshness.textContent, '新鲜报价 2 / 5');
+  assert.deepEqual(cells.slice(29, 32).map(c => c.textContent), ['报价不全', '—', '—']);
+  advance(1);
+  assert.equal(nodes.freshness.textContent, '新鲜报价 1 / 5');
+  assert.equal(cells[22].textContent, '时间异常');
+  advance(9);
+  assert.equal(nodes.freshness.textContent, '新鲜报价 0 / 5 · 已连接');
+  draw({ at: 2000, pairs: [] });
+  assert.equal(nodes.freshness.textContent, '暂无采集品种');
+  draw(null);
+  assert.equal(nodes.freshness.textContent, '等待采集连接');
+  draw(data);
+  assert.equal(nodes.freshness.textContent, '新鲜报价 2 / 5');
+});
+
 test('采集费用取深度触档方向的顶档和首平目标，计入卖出溢价手续费', () => {
   const { draw, nodes } = monitorFixture();
   const nvda = { symbol: 'NVDA', sellXyz: 0.81, buyXyz: -2, sourceAt: 1, samples: 130,

@@ -572,6 +572,8 @@ td:first-child{position:sticky;left:0;background:white}tr:first-child td{backgro
 tr:last-child td{border:none}.wrap{overflow:auto;margin:15px 0 8px}.old{color:#8a5b22}.hint{font-size:12px}#income{margin:8px 0}
 .feeRow{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 12px;margin:12px 0 4px;padding:9px 12px;background:#f2f6f8;border-radius:6px;font-size:13px}
 .feeRow strong{font-size:13px;color:#314b5c}
+#freshness{font-size:13px;font-weight:600;white-space:nowrap}
+.bandTitle{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 14px}
 .scrollHint{display:none}
 @media(max-width:760px){#targets{white-space:pre-line;line-height:1.7}.wrap{margin-top:6px}.scrollHint{display:block}main{padding:16px 10px}header{margin:0 4px 14px}h1{font-size:19px}.panel{padding:15px 13px}.grid{grid-template-columns:1fr 1fr;gap:14px 8px}b{font-size:18px}table{font-size:13px}th,td{padding:10px 6px}#status{font-size:12px}header span{font-size:12px}}
 </style></head><body><main>
@@ -587,7 +589,7 @@ tr:last-child td{border:none}.wrap{overflow:auto;margin:15px 0 8px}.old{color:#8
 </div><p id="income"></p><p id="event">仓位和盈亏未知</p>
 <p class="hint">每档每腿上限 12 USDC · 三档单侧上限 36 · 累计现金亏损 1 停新 · 预计返还不计入现金</p>
 </section>
-<section class="panel"><div class="line"><h2>滚动价差带 · 采集估计</h2><small>近 1 小时 · 单位 bp · 仅 NVDA 参与实盘</small></div>
+<section class="panel"><div class="line"><div class="bandTitle"><h2>滚动价差带 · 采集估计</h2><span id="freshness">等待采集连接</span></div><small>近 1 小时 · 单位 bp · 仅 NVDA 参与实盘</small></div>
 <div class="feeRow"><strong>NVDA 费用试算</strong><span id="feeCheck">等待采集报价</span></div>
 <p class="hint">假设反向在首档平仓，开平买入金额相同，四笔手续费各 1 bp。未核实顶档可成交量，不含滑点、资金费和返还。</p>
 <small class="scrollHint">左右滑动查看三档阈值和样本数</small>
@@ -665,17 +667,27 @@ function drawRows(data,since){
     }
   }else put('quotes',l?'执行器仍按旧规则运行，下方动态档位仅供对照。':'');
   el('quotes').className=l&&!w?'old':'';
-  for(const p of data?.pairs??[]){
-    const age=p.sourceAt==null?null:data.at-p.sourceAt+elapsed, fresh=age!==null&&age>=0&&age<2000;
-    if(fresh)expire=Math.min(expire,2000-age);
+  const pairs=data?.pairs??[];
+  let count=0;
+  for(const p of pairs){
+    // 源时间晚于服务器快照时，本帧始终无效，不能靠浏览器计时变为新鲜。
+    const missing=p.sourceAt==null;
+    const invalid=!missing&&(!Number.isSafeInteger(p.sourceAt)||p.sourceAt<=0||p.sourceAt>data.at);
+    const age=missing||invalid?null:data.at-p.sourceAt+elapsed;
+    const fresh=age!==null&&age>=0&&age<2000&&Number.isFinite(p.sellXyz)&&Number.isFinite(p.buyXyz);
+    if(fresh){count++;expire=Math.min(expire,2000-age)}
     if(p.symbol==='NVDA')estimate=feeEstimate(p,fresh);
     const tr=list.insertRow();
-    const ageText=age==null?'缺失':age<0?'时间异常':fresh?Math.floor(age)+' ms':(age/1000).toFixed(1)+' 秒 · 过期';
+    const ageText=invalid?'时间异常':missing?'缺失':fresh?Math.floor(age)+' ms':
+      age>=2000?(age/1000).toFixed(1)+' 秒 · 过期':'报价不全';
     const values=[p.symbol,ageText,fresh?n(p.sellXyz,2):'—',fresh?n(p.buyXyz,2):'—',bands(p.bands?.open),bands(p.bands?.close),n(p.samples)];
     values.forEach((v,i)=>{const c=tr.insertCell();c.textContent=v;if(!fresh&&i===1)c.className='old';if(fresh&&(i===2||i===3)&&Number(v)>0)c.className='pos'});
   }
   put('feeCheck',estimate);
-  if(!list.rows.length){const c=list.insertRow().insertCell();c.colSpan=7;c.textContent='等待采集连接'}
+  const empty=data?'暂无采集品种':'等待采集连接';
+  put('freshness',!pairs.length?empty:'新鲜报价 '+count+' / '+pairs.length+(count?'':' · 已连接'));
+  el('freshness').className=count?'':'old';
+  if(!list.rows.length){const c=list.insertRow().insertCell();c.colSpan=7;c.textContent=empty}
   if(isFinite(expire))aging=setTimeout(()=>drawRows(data,since),Math.ceil(expire));
 }
 let timer,seq=0;
