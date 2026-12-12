@@ -1,9 +1,9 @@
-## 独立采集器 r7
+## 独立采集器 r8
 
-平台研究室现在可以按任次展示当前课题、最近六轮的研究发现与下一步，并分开显示回放及单次测时声明。原有回放、历史归档和九文件更新通道保持兼容。
+已有完整 NVDA 归零回执的指定设备可在常规同步中自动取得四笔脱敏成交，分腿核对实扣和盈亏。IO 预计返佣分列自返与推荐转返，实际到账单独记录。没有凭证时实收保留未知。
 
-- r5、r6 由已签通道自动检查升级。旧仓 r4 先进行一次[迁移](https://github.com/hxx344/xyz-io-lab/blob/main/docs/migration.md)。
-- 仅在新版展示端主动请求时返回扩展。旧展示端继续获取原 v1 数据。原型不依赖平台交易进程，不新开端口。
-- 开始、阶段切换、结束和交接分别回传。断开连接不影响本机有效计数，重送相同事件不刷新时间。研究与更新程序都不加载下单程序。
+- r5 至 r7 复用已有签名通道。无需改服务或手动录入。旧仓 r4 先进行一次[迁移](https://github.com/hxx344/xyz-io-lab/blob/main/docs/migration.md)。
+- 原机只做固定时段的公开查询。专网只向指定设备提供回执匹配结果，回环和行情分片不含明细。单次程序、交易权限和现金风控保持隔离。
+- 本机增加三种实测延迟下的费用和盈亏平衡测算。原展示基准、历史记录和有效轮数不变。
 
-[进度回传](https://github.com/hxx344/xyz-io-lab/blob/main/docs/research-progress.md) · [安装与使用](https://github.com/hxx344/xyz-io-lab#readme)
+[自动对账与回放](https://github.com/hxx344/xyz-io-lab/blob/r8/docs/timing-accounting.md) · [安装与使用](https://github.com/hxx344/xyz-io-lab#readme)

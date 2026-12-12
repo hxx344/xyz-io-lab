@@ -4,10 +4,28 @@ import { readWindow, type LabRow } from './lab-archive.ts';
 import { analyzeInventory } from '../src/reference-inventory.ts';
 import { replayReference } from '../src/reference-replay.ts';
 import type { ReferenceFill, ReferenceSample } from '../src/reference-types.ts';
+import { localCalibration, type Calibration } from './lab-timing.ts';
 
 const universe = ['NVDA', 'DRAM', 'SNDK', 'EWY', 'MU', 'SOXL', 'NBIS'];
 
-function accumulator(symbol: string, from: number, to: number, versions: Set<number>) {
+// 同一条信号分别等待行情到客户端发送、订单核实、双腿推送的实测时长。只做敏感性比较。
+export function sensitivity(input: Parameters<typeof replayReference>[0], profile: Calibration, incomplete: boolean) {
+  return (['dispatch', 'confirmed', 'push'] as const).map(stage => {
+    const delayMs = Math.ceil(profile[stage]);
+    let xyzUsd = 0, ioUsd = 0;
+    const r = replayReference({ ...input, delayMs, feeBps: 0, onTrade(a, b) { xyzUsd += a; ioUsd += b; } });
+    const known = !incomplete && r.entries > 0 && !r.pendingSignals && r.netUsd !== null && r.fundingUsd !== null;
+    const fees = (xyzUsd * profile.xyzFeeBps + ioUsd * profile.ioFeeBps) / 10000;
+    const rebate = ioUsd * profile.ioPositiveBps * 1.3 / 10000;
+    const cost = fees + r.slippageUsd - (r.fundingUsd ?? 0);
+    return { stage, delayMs, slipBps: input.slipBps, signals: r.signals, entries: r.entries, closed: r.closed,
+      pending: r.pendingSignals, missed: r.missedSignals, forcedExit: r.forcedExit, validSamples: r.validSamples,
+      cashBreakEvenGrossUsd: known ? cost : null, expectedBreakEvenGrossUsd: known ? cost - rebate : null,
+      cashNetUsd: known ? r.netUsd! - fees : null, expectedNetUsd: known ? r.netUsd! - fees + rebate : null };
+  });
+}
+
+function accumulator(symbol: string, from: number, to: number, versions: Set<number>, calibration?: Calibration) {
   const fills: ReferenceFill[] = [], samples: ReferenceSample[] = [], delays: number[] = [];
   const flags = new Map<string, boolean | null>(), seen = new Map<string, number>();
   let unknownUpdates = 0, gaps = 0, snapshots = 0;
@@ -64,21 +82,25 @@ function accumulator(symbol: string, from: number, to: number, versions: Set<num
         variants.push({ ...r, slipBps, netUsd: unknown ? null : r.netUsd, maxDrawdownUsd: unknown ? null : r.maxDrawdownUsd });
       }
     }
+    const calibrated = calibration && symbol === 'NVDA' ? sensitivity({ symbol, events, samples, funding: [], from, to,
+      mode: 'guarded', clipUsd: 300, delayMs: 1, maxAgeMs: 2000, feeBps: 0, slipBps: 3 }, calibration,
+      Boolean(incomplete || stats?.orders.unknown)) : undefined;
     return { symbol, from, to, versions: [...versions], snapshots, unknownUpdates, samples: samples.length, gaps, holes, edges,
+      ...(calibrated && { calibrated }),
       lagMs: percentiles(delays), xyzLagMs: percentiles(xyzLatency), ioLagMs: percentiles(ioLatency),
       orders: summary.orders, events: stats?.events, variants };
   }
   return { gap, event, sample, finish };
 }
 
-export function windowReports(dir: string, symbols: string[], from: number, to: number) {
+export function windowReports(dir: string, symbols: string[], from: number, to: number, calibration?: Calibration) {
   if (![from, to].every(Number.isSafeInteger) || from < 0 || to <= from || to - from > 86_400_000
     || !symbols.length || symbols.length > 32 || new Set(symbols).size !== symbols.length
     || symbols.some(s => !/^[A-Za-z0-9._-]{1,32}$/.test(s))) throw Error('标的或时段无效，单次最多一天');
   const versions = new Set<number>();
   const pairs = new Map<string, ReturnType<typeof accumulator>>(), coins = new Map<string, ReturnType<typeof accumulator>>();
   for (const s of symbols) {
-    const target = accumulator(s, from, to, versions);
+    const target = accumulator(s, from, to, versions, calibration);
     pairs.set('xyz:' + s + '|entropy:' + s, target);
     for (const dex of ['xyz:', 'io:']) coins.set(dex + s, target);
   }
@@ -103,6 +125,6 @@ export function windowReport(dir: string, symbol: string, from: number, to: numb
 if (import.meta.main) {
   const [dir, arg, from, to] = process.argv.slice(2);
   const symbols = arg === '--all' ? universe : arg.split(',');
-  const result = windowReports(resolve(dir), symbols, Number(from), Number(to));
+  const result = windowReports(resolve(dir), symbols, Number(from), Number(to), localCalibration(resolve(dir)));
   console.log(JSON.stringify(symbols.length === 1 ? result.reports[0] : result));
 }

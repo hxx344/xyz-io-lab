@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { ReferenceDataError } from './reference-types.ts';
 import { readHistory, requestInfo, type InfoRequest } from './reference-history.ts';
 import { analyzeInventory } from './reference-inventory.ts';
@@ -17,6 +18,85 @@ function units(v: unknown) {
   if (typeof v !== 'string' || !/^-?\d{1,14}(?:\.\d{1,8})?$/.test(v)) return null;
   const [whole, frac = ''] = v.split('.');
   return BigInt(whole + frac.padEnd(8, '0'));
+}
+
+// 仅用于已结束的单次测时。保留十进制精度，绝不从两盘合计费用反推单腿费。
+export function fixed(v: unknown) {
+  const n = units(v);
+  if (n === null) throw Error('测时数值无效');
+  return n;
+}
+
+export function amountText(n: bigint, digits = 8) {
+  const s = (n < 0n ? -n : n).toString().padStart(digits + 1, '0');
+  return (n < 0n ? '-' : '') + s.slice(0, -digits) + ('.' + s.slice(-digits)).replace(/\.?0+$/, '');
+}
+
+export type TimingRow = {
+  coin: 'xyz:NVDA' | 'io:NVDA'; time: number; side: 'A' | 'B'; sz: string; px: string;
+  fee: string; feeToken: 'USDC'; closedPnl: string;
+};
+
+// 空仓起止，一腿一开一平。排序固定为 XYZ 开平、IO 开平，同毫秒的两盘成交各保留一笔。
+export function timingFills(input: unknown, at: number, fromVenue = false) {
+  if (!time(at) || !Array.isArray(input) || input.length !== 4) throw Error('测时成交不完整');
+  const seen = new Set<string>();
+  const parts = input.map(item => {
+    const r = record(item);
+    if (!r || (r.coin !== 'xyz:NVDA' && r.coin !== 'io:NVDA') || (r.side !== 'A' && r.side !== 'B')
+      || typeof r.feeToken !== 'string' || r.feeToken.trim() !== 'USDC'
+      || typeof r.time !== 'number' || !time(r.time) || r.time < at - 10_000 || r.time > at
+      || fixed(r.px) <= 0n || fixed(r.sz) <= 0n) throw Error('测时成交不符');
+    if (fromVenue) {
+      const key = r.coin + '/' + String(r.tid);
+      if (typeof r.tid !== 'number' || !Number.isSafeInteger(r.tid) || r.tid < 0 || r.liquidation || seen.has(key)) throw Error('重复或无效成交');
+      seen.add(key);
+    }
+    const row: TimingRow = { coin: r.coin, time: r.time, side: r.side, sz: amountText(fixed(r.sz)),
+      px: amountText(fixed(r.px)), fee: amountText(fixed(r.fee)), feeToken: 'USDC', closedPnl: amountText(fixed(r.closedPnl)) };
+    return { row, pos: fromVenue ? fixed(r.startPosition) : null };
+  });
+  const qty = fixed(parts[0].row.sz);
+  function leg(coin: TimingRow['coin']) {
+    const pair = parts.filter(p => p.row.coin === coin).sort((a, b) => a.row.time - b.row.time);
+    if (pair.length !== 2) throw Error('分腿缺失');
+    const [{ row: entry }, { row: exit }] = pair;
+    const signed = entry.side === 'B' ? qty : -qty;
+    if (entry.side === exit.side || entry.time >= exit.time || fixed(entry.sz) !== qty || fixed(exit.sz) !== qty
+      || fixed(entry.closedPnl) !== 0n || (fromVenue && (pair[0].pos !== 0n || pair[1].pos !== signed))) {
+      throw Error('分腿未闭合');
+    }
+    const gross = signed * (fixed(exit.px) - fixed(entry.px)) / SCALE;
+    const diff = gross - fixed(exit.closedPnl);
+    if (diff > 100n || diff < -100n) throw Error('分腿已实现盈亏不符');
+    const charges = [fixed(entry.fee), fixed(exit.fee)];
+    return { entry, exit, gross, fee: charges[0] + charges[1],
+      positive: charges.reduce((sum, fee) => fee > 0n ? sum + fee : sum, 0n) };
+  }
+  const xyz = leg('xyz:NVDA'), io = leg('io:NVDA');
+  if (xyz.entry.side === io.entry.side || Math.max(xyz.entry.time, io.entry.time) >= Math.min(xyz.exit.time, io.exit.time)) {
+    throw Error('双腿方向或开平顺序不符');
+  }
+  const rows = [xyz.entry, xyz.exit, io.entry, io.exit];
+  return { xyz, io, rows, times: rows.map(r => r.time), qty, fee: xyz.fee + io.fee, gross: xyz.gross + io.gross };
+}
+
+// 仅用双方各自已经持有的证据匹配回执。调用方不提供地址、时间窗口或查询参数。
+export function timingMatch(digest: string, at: number, evidence: { times: number[]; qty: bigint; fee: bigint; gross: bigint }) {
+  const { times, qty, fee, gross } = evidence;
+  return createHash('sha256').update(JSON.stringify(['nvda-v1', digest, at, times, String(qty), String(fee), String(gross)])).digest('hex');
+}
+
+export async function readTimingFills(user: string, at: number, request: InfoRequest = requestInfo) {
+  const raw = await request({ type: 'userFillsByTime', user, startTime: at - 10_000, endTime: at, aggregateByTime: false });
+  if (!Array.isArray(raw) || raw.length >= 500) throw Error('测时历史缺失或可能截断');
+  const rows = raw.filter(item => {
+    const r = record(item);
+    if (typeof r?.coin !== 'string' || (r.user !== undefined &&
+      (typeof r.user !== 'string' || r.user.toLowerCase() !== user.toLowerCase()))) throw Error('成交归属不明');
+    return r.coin === 'xyz:NVDA' || r.coin === 'io:NVDA';
+  });
+  return timingFills(rows, at, true).rows;
 }
 
 export function book(raw: unknown, coin: string) {

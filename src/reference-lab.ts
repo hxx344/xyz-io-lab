@@ -7,7 +7,7 @@ import { readHistory, readRates } from './reference-history.ts';
 import { analyzeInventory } from './reference-inventory.ts';
 import { observe } from './reference-observe.ts';
 import { replayReference } from './reference-replay.ts';
-import { startCapture } from './reference-capture.ts';
+import { observeTiming, startCapture } from './reference-capture.ts';
 import { ReferenceDataError, type ReferenceSample } from './reference-types.ts';
 
 function address(value?: string) {
@@ -73,7 +73,11 @@ if (import.meta.main) {
       const reference = address(process.env.XYZ_REFERENCE);
       const xyz = process.env.XYZ_ACCOUNT ? address(process.env.XYZ_ACCOUNT) : undefined;
       const io = process.env.IO_ACCOUNT ? address(process.env.IO_ACCOUNT) : undefined;
-      if (mode === '--observe') data = await observe({ reference, xyz, io });
+      if (mode === '--observe') {
+        const settings = { reference, xyz, io };
+        const [market, timing] = await Promise.all([observe(settings), observeTiming(settings)]);
+        data = { ...market, timing };
+      }
       else if (mode === '--replay') data = await replayWindow(reference, dir, Number(from), Number(to), symbols.split(','));
       else throw Error('未知命令');
     }

@@ -28,7 +28,16 @@ export function startStream(ref, emit) {
 }`;
 sources['reference-history.ts'] += `
 globalThis.fetch = async (_url, options) => {
-  const {type, dex, user} = JSON.parse(options.body);
+  const {type, dex, user, startTime, endTime, aggregateByTime} = JSON.parse(options.body);
+  if (user === '0x' + '4'.repeat(40)) {
+    if (type === 'clearinghouseState') return Response.json({time: Date.now(), assetPositions: []});
+    if (type !== 'userFillsByTime' || endTime - startTime !== 10000 || aggregateByTime !== false) throw Error('查询范围');
+    return Response.json(['xyz','io'].flatMap((leg,i) => [0,1].map(j => ({
+      coin:leg+':NVDA', side:i===j?'B':'A', time:endTime-1000+j*500, sz:'1', px:'20',
+      feeToken:'USDC', fee:'0.01', closedPnl:'0', startPosition:j?(i?'-1':'1'):'0',
+      oid:100+j, tid:200+j, extra:'private'
+    }))));
+  }
   if (type !== 'clearinghouseState') return Response.json([]);
   if (user !== '0x' + (dex === 'io' ? '2' : '3').repeat(40)) throw Error('账户错配');
   return Response.json({time: Date.now(), assetPositions: []});
@@ -384,6 +393,33 @@ read_generation
 post_progress 1 5 --interface 100.101.10.201 -f
 [[ $(post_progress 2 4 --interface 100.101.10.201 -o /dev/null -w '%{http_code}') == 409 ]]
 "${local_view[@]}" -f | grep -q '"revision":2,.*"published":5,'
+# 仅在一次性 runner 以合成归零声明、公开地址、密文和替身行情验收同机读取。
+sudo install -d -m 755 /run/xyz-io-timing
+sudo install -m 644 "$work/box" "$box"
+at=$(node -e 'console.log(Math.floor(require("node:fs").statSync(process.argv[1]).mtimeMs))' "$box")
+match=$(node --input-type=module - "$box" "$at" <<'JS'
+import {readFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {timingMatch} from './src/reference-observe.ts';
+const at = Number(process.argv[3]);
+console.log(timingMatch(createHash('sha256').update(readFileSync(process.argv[2])).digest('hex'), at,
+  {times:[at-1000,at-500,at-1000,at-500],qty:100000000n,fee:4000000n,gross:0n}));
+JS
+)
+curl --noproxy '*' -fsS --max-time 3 --interface 100.101.10.201 -H 'X-XYZ-Lab: 1' -H 'Content-Type: application/json' \
+  --data-binary '{"generation":'"$generation"',"revision":2,"previous":0,"board":{"schema":1,"generation":1,"limit":12,"completed":0,"phase":"idle","focus":null,"rows":[],"trial":{"state":"flat","at":'"$at"'}}}' \
+  http://100.101.10.200:18743/v1/research
+synthetic=$(printf '4%.0s' {1..40})
+printf 'XYZ_REFERENCE=%s\nXYZ_ACCOUNT=0x%s\nIO_ACCOUNT=0x%s\n' "$ref" "$synthetic" "$synthetic" | sudo tee "$accounts" >/dev/null
+sudo systemctl start xyz-io-lab.service
+fills=(curl --noproxy '*' -sS --max-time 3 -H 'X-XYZ-Lab: 1' -H "X-XYZ-Match: $match" http://100.101.10.200:18743/v1/timing/fills)
+[[ $("${fills[@]}" -o /dev/null -w '%{http_code}') == 403 ]]
+"${fills[@]}" --interface 100.101.10.201 -f | node -e '
+  const body = require("fs").readFileSync(0,"utf8"), reply = JSON.parse(body);
+  if (reply.state !== "available" || reply.rows.length !== 4 || /private|oid|tid|0x|accounts/.test(body)) process.exit(1);'
+sudo cp "$work/accounts" "$accounts"
+sudo rm "$box"
+sudo rmdir /run/xyz-io-timing
 systemctl is-active --quiet xyz-io-lab.timer
 sudo systemctl stop xyz-io-lab-capture.service
 # 已迁移也必须先核对服务状态，不能误报成功或重启用户停掉的采集。

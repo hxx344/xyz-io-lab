@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { LAB_SYMBOLS, PORT, tailAddress, type ResearchUpdate, type Round, type Stage, type Update } from '../src/reference-capture.ts';
 import { MAX_RAW_BYTES, readSegment } from '../src/reference-spool.ts';
-import { sync } from './lab-sync.ts';
+import { syncConfigured, type sync } from './lab-sync.ts';
 import { windowReports } from './lab-window.ts';
 import { channelUrl, manifest, MAX_VERSION } from './lab-update.ts';
 import { labRounds } from './lab-rounds.ts';
@@ -73,10 +73,10 @@ export async function getProgress(host = labHost()) {
     lastTo: last ? Number(last.to) : null };
 }
 
-export function replayRound(storage: string, from: number, to: number, version: number): Round {
-  const { scan, reports } = windowReports(storage, [...LAB_SYMBOLS], from, to);
+function evaluate(storage: string, from: number, to: number, version: number, calibration?: Parameters<typeof windowReports>[4]) {
+  const { scan, reports } = windowReports(storage, [...LAB_SYMBOLS], from, to, calibration);
   if (!scan.rows || reports.some(r => r.versions.length !== 1 || r.versions[0] !== version)) throw Error('窗口为空或跨采集版本');
-  return { kind: 'replay', from, to, version, pairs: reports.map(report => {
+  const round: Round = { kind: 'replay', from, to, version, pairs: reports.map(report => {
     // 固定展示一组，不使用事后最优参数。0 次开仓不提供可比较的收益。
     const score = report.variants.find(v => v.mode === 'guarded' && v.slipBps === 3)!;
     const complete = score.entries > 0 && score.signals > 0 && report.samples > 0 && !report.gaps && !report.holes
@@ -84,6 +84,11 @@ export function replayRound(storage: string, from: number, to: number, version: 
     return { symbol: report.symbol, samples: report.samples, gaps: report.gaps, signals: score.signals, entries: score.entries,
       netUsd: complete ? score.netUsd : null, drawdownUsd: complete ? score.maxDrawdownUsd : null };
   }) };
+  return { round, calibrated: reports.find(r => r.symbol === 'NVDA')?.calibrated };
+}
+
+export function replayRound(storage: string, from: number, to: number, version: number): Round {
+  return evaluate(storage, from, to, version).round;
 }
 
 export function channelCovers(remote: { version: number; lastPublished: number }, published: number) {
@@ -140,19 +145,20 @@ async function run(host: string, bounds: string[]) {
   const { initial, published, send } = await publisher(host);
   await send('sync');
   try {
-    const synced = await sync(host, join(homedir(), '.cache/xyz-io-lab/sources'));
+    const synced = await syncConfigured(host);
     const range = reportWindow(initial, synced);
     const [from, to] = bounds.length === 0 ? [range.from, range.to] : bounds.map(Number);
     if (bounds.length && (bounds.length !== 2 || from < range.from || to > range.to)) throw Error('时段不在本轮封口区间');
     await send('replay');
-    const round = replayRound(synced.storage, from, to, synced.version);
+    const { round, calibrated } = evaluate(synced.storage, from, to, synced.version, synced.timing?.calibration);
     await send('review');
     const current = await getProgress(host);
     if (current.generation !== initial.generation || current.version !== initial.version || current.startedAt !== initial.startedAt || current.revision !== initial.revision + 3) {
       throw Error('运行期或迭代修订号变化');
     }
     await send('done', round);
-    return { published, localReady: current.localReady, received: synced.received, reused: synced.reused, round };
+    return { published, localReady: current.localReady, received: synced.received, reused: synced.reused, round,
+      timing: synced.timing?.state, calibrated };
   } catch (error) {
     // 修订号有冲突时服务器拒绝覆盖新轮次。保留最后一组完整结果。
     await send('blocked').catch(() => {});

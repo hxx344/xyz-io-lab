@@ -41,6 +41,9 @@ test('分片仅限指定接口、设备和请求方式，禁止路径穿越或�
   assert.equal(query('/v1/timing', peer, 'POST').status, 403);
   assert.equal(query('/v1/timing?name=other').status, 404);
   assert.equal(query('/v1/timing/../report.bin').status, 404);
+  assert.equal(query('/v1/timing/fills').status, 403);
+  assert.equal(query('/v1/timing/fills', peer, 'POST').status, 403);
+  assert.equal(query('/v1/timing/fills?at=1').status, 404);
   const { files: names } = JSON.parse(String(query('/v1/index').data));
   assert.equal(names.length, 1);
   assert.deepEqual(query('/v1/segments/' + names[0]).data, readSegment(dir, names[0]));

@@ -9,6 +9,7 @@ import { BATCH, BATCH_PATH, PORT, tailAddress, validTelemetry } from '../src/ref
 import { MAX_INDEX_FILES, MAX_RAW_BYTES, MAX_SEGMENT_BYTES, SEGMENT, readSegment } from '../src/reference-spool.ts';
 import { archiveSegments, HOT_LIMIT, hotBytes, syncLock, validateRow } from './lab-archive.ts';
 import { labHost } from './lab-host.ts';
+import { syncTiming } from './lab-timing.ts';
 
 const MAX_INDEX_BYTES = 1024 * 1024;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
@@ -173,9 +174,15 @@ async function transfer(host: string, storage: string, verifyDirectory: () => vo
     remaining: index.files.length - received - reused, latest: index.files.at(-1) ?? null };
 }
 
+export async function syncConfigured(host: string) {
+  const result = await sync(host, join(homedir(), '.cache/xyz-io-lab/sources'));
+  const timing = await syncTiming(host, result.version);
+  return { ...result, timing };
+}
+
 if (import.meta.main) {
   try {
-    const result = await sync(labHost(process.argv[2]), join(homedir(), '.cache/xyz-io-lab/sources'));
+    const result = await syncConfigured(labHost(process.argv[2]));
     console.log(JSON.stringify(result));
     if (result.remaining || result.truncated || !result.latest) process.exitCode = 2;
   } catch (err) {

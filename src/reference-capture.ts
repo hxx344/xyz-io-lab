@@ -1,6 +1,6 @@
-import { randomBytes, randomInt } from 'node:crypto';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { isIPv4 } from 'node:net';
 import { networkInterfaces } from 'node:os';
@@ -8,6 +8,8 @@ import { pipeline } from 'node:stream';
 import { setImmediate as yieldToStream } from 'node:timers/promises';
 import { SEGMENT, openSpool, segmentReader } from './reference-spool.ts';
 import { startStream } from './reference-stream.ts';
+import { readTimingFills, timingFills, timingMatch, type TimingRow } from './reference-observe.ts';
+import type { InfoRequest } from './reference-history.ts';
 
 export const PORT = 18743;
 export const BATCH = { version: 1, maxFiles: 24, maxBytes: 8 * 1024 * 1024 } as const;
@@ -178,10 +180,10 @@ function validateRound(r: Round, at: number, published: number) {
   }
 }
 
-function readDocument<T>(path: string, validate: (data: T) => void): T | null {
+export function readDocument<T>(path: string, validate: (data: T) => void, max = VIEW_LIMIT): T | null {
   const before = lstatSync(path, { throwIfNoEntry: false });
   if (!before) return null;
-  if (!before.isFile() || before.nlink !== 1 || before.size > VIEW_LIMIT) throw Error('摘要文件无效');
+  if (!before.isFile() || before.nlink !== 1 || before.size > max) throw Error('摘要文件无效');
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const stat = fstatSync(fd);
@@ -404,7 +406,7 @@ export function progressServer(progress: Progress) {
 }
 
 // 只透传 root 写出的限定长度密文。目录和文件均是固定路径，原型没有解密、签名或写入权限。
-export function timingBox(dir = '/run/xyz-io-timing', owner = 0) {
+function timingFile(dir: string, owner: number) {
   const d = lstatSync(dir);
   if (!d.isDirectory() || d.uid !== owner || (d.mode & 0o7777) !== 0o755) throw Error('报告目录异常');
   const file = join(dir, 'report.bin');
@@ -419,8 +421,69 @@ export function timingBox(dir = '/run/xyz-io-timing', owner = 0) {
     const bytes = Buffer.alloc(info.size);
     if (readSync(fd, bytes, 0, info.size, 0) !== info.size ||
       bytes.subarray(0, 11).toString('ascii') !== 'XYZ-TIME-1\n') throw Error('无效报告');
-    return bytes;
+    return { bytes, written: info.mtimeMs };
   } finally { closeSync(fd); }
+}
+
+export function timingBox(dir = '/run/xyz-io-timing', owner = 0) {
+  return timingFile(dir, owner).bytes;
+}
+
+// 只使用已经存在的归零声明及 root 密文。没有新增启动、解密或读取单次账本的路径。
+export function timingContext(state: string, boxDir = '/run/xyz-io-timing', owner = 0) {
+  const board = readDocument<Research>(join(state, 'segments', 'research-v1.json'),
+    data => validateResearch(data, Date.now(), 1e13 - 1));
+  const trial = board?.trial;
+  if (trial?.state !== 'flat') return null;
+  const { written, bytes } = timingFile(boxDir, owner);
+  if (Math.abs(written - trial.at) > 2000 || Date.now() - trial.at > 86_400_000) return null;
+  return { at: trial.at, digest: createHash('sha256').update(bytes).digest('hex') };
+}
+
+type Context = NonNullable<ReturnType<typeof timingContext>>;
+type Timing = { state: 'available'; match: string; rows: TimingRow[] } | { state: 'unavailable' | 'incomplete' };
+type Latest = { version: number; ok: boolean; checkedAt: number; observation?: { ok: boolean; data: { timing?: Timing } } };
+
+// latest 由现有更新器原子替换。只重建测时结果，不向专网转发观察报告。
+function priorTiming(dir: string, context: Context, version?: number): Timing | null {
+  const prior = readDocument<Latest>(join(dir, 'latest.json'), () => {}, 260 * 1024);
+  if (prior?.ok !== true || prior.observation?.ok !== true || !positive(prior.checkedAt)
+    || prior.checkedAt < context.at || prior.checkedAt > Date.now()
+    || (version !== undefined && (prior.version !== version || Date.now() - prior.checkedAt > 900_000))) return null;
+  const v = prior.observation.data.timing;
+  if (v?.state === 'incomplete' || v?.state === 'unavailable') return { state: v.state };
+  if (v?.state !== 'available') return null;
+  const fills = timingFills(v.rows, context.at);
+  const match = timingMatch(context.digest, context.at, fills);
+  return match === v.match ? { state: 'available', match, rows: fills.rows } : null;
+}
+
+// 地址只在已有的定时 --observe 进程中可用，附属查询失败不影响主观察或 WS。
+export async function observeTiming(settings: { reference: string; xyz?: string; io?: string },
+  dir = '/var/lib/xyz-io-lab', context = timingContext, request?: InfoRequest): Promise<Timing | null> {
+  const user = settings.xyz?.toLowerCase();
+  if (!user || !/^0x[0-9a-f]{40}$/.test(user) || /^0x0+$/.test(user) || user !== settings.io?.toLowerCase()
+    || user === settings.reference.toLowerCase()) return null;
+  try {
+    const anchor = context(dir);
+    if (!anchor) return null;
+    const prior = priorTiming(dir, anchor);
+    if (prior?.state === 'available') return prior;
+    let rows: TimingRow[];
+    try { rows = await readTimingFills(user, anchor.at, request); }
+    catch { return { state: 'incomplete' }; }
+    const match = timingMatch(anchor.digest, anchor.at, timingFills(rows, anchor.at));
+    return { state: 'available', match, rows };
+  } catch { return { state: 'unavailable' }; }
+}
+
+export function timingReply(dir: string, version: number, match: string, context = timingContext) {
+  const anchor = context(dir);
+  if (!anchor) return { state: 'unavailable' };
+  const prior = priorTiming(dir, anchor, version);
+  if (prior?.state !== 'available') return { state: prior?.state ?? 'pending' };
+  if (prior.match !== match) return { state: 'conflict' };
+  return { state: 'available', at: anchor.at, rows: prior.rows };
 }
 
 // 只接受指定设备直接发来的请求，不信任转发头。没有配置时不开端口。
@@ -445,6 +508,12 @@ export function exportServer(dir: string, version: number, host: string, peer: s
       } else if (req.url === '/v1/timing') {
         res.setHeader('Content-Type', 'application/octet-stream');
         res.end(timingBox());
+      } else if (req.url === '/v1/timing/fills') {
+        const match = req.headers['x-xyz-match'];
+        if (typeof match !== 'string' || !/^[a-f0-9]{64}$/.test(match)) { res.writeHead(403).end(); return; }
+        reader.checkDirectory();
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify(timingReply(dirname(dir), version, match)));
       } else if (req.url === '/v1/index') {
         const { spool, ...index } = reader.index();
         const telemetry = { spool, stream: metrics?.() ?? null };

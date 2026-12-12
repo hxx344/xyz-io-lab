@@ -4,6 +4,7 @@ interface ReplayInput {
   symbol: string; events: readonly ReferenceEvent[]; samples: readonly Sample[]; funding: readonly FundingPoint[];
   from: number; to: number; feeBps: number; slipBps: number; delayMs: number; maxAgeMs: number; clipUsd: number;
   mode: 'direction' | 'inventory' | 'guarded';
+  onTrade?: (xyzUsd: number, ioUsd: number) => void;
 }
 
 const HOUR = 3_600_000;
@@ -101,7 +102,10 @@ export function replayReference(input: ReplayInput) {
     const equity = gross + pnl + funding - cost(turnover + volume);
     peak = Math.max(peak, equity);
     drawdown = Math.max(drawdown, peak - equity);
-    if (close) { gross += pnl; turnover += volume; qty = 0; }
+    if (close) {
+      input.onTrade?.(Math.abs(qty) * a, Math.abs(qty) * b);
+      gross += pnl; turnover += volume; qty = 0;
+    }
     return true;
   }
 
@@ -159,6 +163,7 @@ export function replayReference(input: ReplayInput) {
     if (exited * Math.max(a, b) + clipUsd > 1_000) { insufficientDepth++; continue; }
     qty = open * amount;
     entrySpread = a - b;
+    input.onTrade?.(amount * a, amount * b);
     turnover += amount * (a + b);
     entries++;
     nextHour = (Math.floor(q.at / HOUR) + 1) * HOUR;

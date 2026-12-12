@@ -67,6 +67,7 @@ test('回环只输出七个标的摘要。拒绝原片、回传、非本机、Or
   const initial = updateFor(local.generation);
   const first = await call(platform, { local: true });
   assert.equal((await call(platform, { local: true, url: '/v1/timing' })).status, 403);
+  assert.equal((await call(platform, { local: true, url: '/v1/timing/fills' })).status, 403);
   assert.deepEqual(first.data, { schema: 1, version: 4, startedAt: from, segments: 0, bytes: 0,
     lastSealMs: null, stream: null, iteration: null });
   now += 15_000;
