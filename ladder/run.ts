@@ -55,7 +55,8 @@ async function run() {
   let approval: 'ready' | 'checking' | 'authorization' | 'blocked' | 'network' = 'checking';
   const app = engine(state, {
     user, guard, save: store.save, valid: bands.valid,
-    pause: () => !!lstatSync('/etc/xyz-io-ladder/paused', { throwIfNoEntry: false }),
+    pause: () => !!lstatSync(new URL('../.upgrading', import.meta.url), { throwIfNoEntry: false }) ||
+      !!lstatSync('/etc/xyz-io-ladder/paused', { throwIfNoEntry: false }),
     venue: { ...net, feed: { ready: () => false, book: () => undefined, pushes: [], polluted: () => false } },
     verify: async () => {
       try {

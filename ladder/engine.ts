@@ -222,7 +222,7 @@ export function engine(s: State, api: Driver) {
       lastFrame = row.observedAt;
       const signal = decide(row, s.cycle, Date.now(), !external && !paused && !s.stop && !!totals);
       if (!eligible(row, Date.now())) reason = 'stale';
-      else if (totals) reason = external ? 'external' : !s.cycle && !row.bands
+      else if (totals) reason = external ? 'external' : !row.bands && !signal
         ? row.samples >= 30 && row.since && row.observedAt - row.since >= 300000 ? 'noband' : 'warming' : 'ready';
       if (!signal || (!s.cycle && Date.now() - s.nonce < 6000)) return;
       if (signal.kind === 'open') {

@@ -24,7 +24,7 @@ export function eligible(row: BandRow, now: number) {
 export function decide(row: BandRow, current: Cycle | null, now: number, allow: boolean): Signal | null {
   if (!eligible(row, now)) return null;
   const bands = current?.bands ?? row.bands;
-  if (!bands || (!current && row.samples < 30)) return null;
+  if (!bands) return null;
   const { open, close } = bands;
   check(open.length === close.length && open.length >= 1 && open.length <= 3 &&
     [open,close].every(arr => arr.every((v,i) => Number.isFinite(v) && v > 0 && v <= 1000 && (!i || v > arr[i-1]))) &&
@@ -34,7 +34,7 @@ export function decide(row: BandRow, current: Cycle | null, now: number, allow: 
   if (current && layers > 0 && reached(row[opposite(side)]!, close[closed])) {
     return { kind: 'close', side: opposite(side), level: closed, threshold: close[closed], bands };
   }
-  if (!allow || closed || layers >= open.length || !reached(row[side]!,open[layers])) return null;
+  if (!allow || !row.bands || row.samples < 30 || closed || layers >= open.length || !reached(row[side]!,open[layers])) return null;
   return { kind: 'open', side, level: layers, threshold: open[layers], bands };
 }
 

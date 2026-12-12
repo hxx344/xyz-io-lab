@@ -54,19 +54,23 @@ export function rollingBands(symbols: readonly string[]) {
   const empty = (symbol: string): BandRow => ({ symbol, observedAt: null, sourceAt: null, samples: 0,
     sellXyz: null, buyXyz: null, bands: null });
   const pairs = symbols.map(symbol => ({ symbol, key: 'xyz:' + symbol + '|entropy:' + symbol,
-    samples: [] as Tick[], lastX: 0, lastI: 0, row: empty(symbol) }));
+    samples: [] as Tick[], lastX: 0, lastI: 0, row: empty(symbol), epoch: {} }));
   const validity = new WeakMap<BandRow, object>();
-  let epoch = {};
+  function invalidate(p: typeof pairs[number], reset: boolean) {
+    p.epoch = {};
+    if (reset) { p.samples.length = 0; p.row = empty(p.symbol); }
+    else p.row = { ...p.row, sourceAt: null, sellXyz: null, buyXyz: null, top: undefined, book: undefined };
+  }
   function record(event: Record<string, unknown>) {
     if (event.kind === 'connect' || event.kind === 'disconnect' || (event.kind === 'gap' && !event.symbol)) {
-      epoch = {};
-      for (const p of pairs) { p.samples.length = 0; p.row = empty(p.symbol); }
+      for (const p of pairs) invalidate(p, true);
       return;
     }
     const p = pairs.find(item => item.key === event.symbol);
-    if (p && event.kind === 'gap' && event.reason === 'l2_conflict') {
-      epoch = {};
-      p.samples.length = 0; p.row = empty(p.symbol);
+    if (p && event.kind === 'gap') {
+      // 切源或单腿不再可用立即作废在途信号，冲突还需废弃历史窗口。
+      invalidate(p, event.reason === 'l2_conflict');
+      return;
     }
     if (!p || event.kind !== 'sample') return;
     const s = event as unknown as Sample;
@@ -84,11 +88,11 @@ export function rollingBands(symbols: readonly string[]) {
       top: spreads(s.aBid0!, s.aAsk0!, s.bBid0!, s.bAsk0!), book: event.bookSource === 'l2' ? 'l2' : 'l2Book',
       ...(points.length ? { since: points[0].at, peakSell: Math.max(...points.map(t => t.sell)),
         peakBuy: Math.max(...points.map(t => t.buy)) } : {}) };
-    validity.set(p.row, epoch);
+    validity.set(p.row, p.epoch);
     points.push({ at: q.at, sell: sellXyz, buy: buyXyz });
     p.lastX = s.aAt; p.lastI = s.bAt;
   }
-  return { record, valid: (row: BandRow) => validity.get(row) === epoch,
+  return { record, valid: (row: BandRow) => pairs.some(p => p.symbol === row.symbol && validity.get(row) === p.epoch),
     view: (now: number) => ({ schema: 1, at: now, pairs: pairs.map(p =>
     p.row.observedAt !== null && (now < p.row.observedAt || now - p.row.observedAt > 60_000) ? empty(p.symbol) : p.row) }) };
 }

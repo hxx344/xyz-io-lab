@@ -172,12 +172,20 @@ wait_flat() {
 restore_ladder() {
   trap - EXIT HUP INT TERM
   printf '切换未完成，保留停新和原有账本。\n' >&2
+  # 已把安装器的临时标记移开时，回退仍须先确保 r11 能识别停新。
+  if [[ ! -e $paused && ! -L $paused ]]; then (set -C; : >"$paused") || exit 1; fi
+  [[ -f $paused && ! -L $paused && $(stat -c %u "$paused") == 0 ]] || exit 1
   if [[ -d $backup ]]; then
     systemctl stop "$unit" || exit 1
     if [[ -d $app ]]; then mv -T "$app" "$work" || exit 1; fi
     mv -T "$backup" "$app" || exit 1
   fi
+  # 新程序连续退出可能已耗尽本单元的启动次数。只对原执行器清理失败状态。
+  systemctl reset-failed "$unit" || [[ $(systemctl show -p ActiveState --value "$unit") == inactive ]] || exit 1
+  local restarted
+  restarted=$(date +%s%3N)
   systemctl start "$unit" || exit 1
+  wait_flat paused "$restarted" || fail '旧程序尚未完成暂停核账，请检查服务，保留暂停'
   printf '已恢复旧程序，保持停新，请核对执行器状态。\n' >&2
   rm -rf -- "$work"
   exit 1
@@ -205,11 +213,14 @@ if $upgrade; then
      ! -e $backup && ! -L $backup ]] || fail '仅支持从正式 r11 升级，原程序和备份保留'
   baseline=$(flat_report before 0) || fail '当前未核实双腿空仓无单或仍有在途，原执行器保持运行'
   [[ $baseline =~ ^[0-9a-f]{64}$ ]] || fail '原核账回报不完整'
-  own_pause=
+  token=
+  : >"$work/.upgrading"
   if [[ ! -e $paused && ! -L $paused ]]; then
-    # 以不覆盖的方式创建，已有或并发的手动停新永不撤销。
-    (set -C; : >"$paused") || fail '停新状态有变化，未升级'
-    own_pause=$(stat -c '%d:%i:%y:%z' "$paused")
+    # 先记录临时停新的身份和修改时间，再无覆盖地发布给旧程序。
+    token=$(mktemp "$conf/.pause.XXXXXXXX")
+    own_pause=$(stat -c '%d:%i:%s:%y' "$token")
+    if ! ln -T "$token" "$paused"; then rm -- "$token"; fail '停新状态有变化，未升级'; fi
+    rm -- "$token"
   fi
   [[ -f $paused && ! -L $paused && $(stat -c %u "$paused") == 0 ]] || fail '暂停标记不符，未升级'
   printf '正在停新并等待原执行器再次核实空仓无单，保留原账户、授权及账本。\n'
@@ -222,13 +233,24 @@ if $upgrade; then
      $(stat -c '%d:%i:%y:%z' "$state/state.json") == "$journal_stamp" ]] || fail '停止期间状态发生变化'
   mv -T "$app" "$backup"
   mv -T "$work" "$app"
+  if [[ -n $token ]]; then
+    # 进程已停。先移走再确认，管理员同时 touch 的标记留在原处或恢复原件。
+    mv -T "$paused" "$token"
+    if [[ $(stat -c '%d:%i:%s:%y' "$token") == "$own_pause" ]]; then
+      rm -- "$token"
+    elif ln -T "$token" "$paused"; then
+      rm -- "$token"
+    else
+      fail '暂停标记再次变化，保留两份标记'
+    fi
+  fi
   start=$(date +%s%3N)
   systemctl start "$unit"
   wait_flat after "$start" || fail '新程序未能在停新状态核实原账户与账本'
   [[ $(stat -c '%d:%i:%y:%z' "$state/state.json") == "$journal_stamp" ]] || fail '升级期间原账本发生变化'
   trap - EXIT HUP INT TERM
-  if [[ -n $own_pause && $(stat -c '%d:%i:%y:%z' "$paused") == "$own_pause" ]]; then
-    rm -- "$paused"
+  rm -- "$app/.upgrading"
+  if [[ ! -e $paused && ! -L $paused ]]; then
     printf '滚动分位已生效，恢复原有运行状态。先积累至少 30 组、跨 5 分钟的新行情。\n'
   else
     printf '滚动分位已生效，保留管理员停新状态。\n'

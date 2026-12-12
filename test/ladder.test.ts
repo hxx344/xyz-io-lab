@@ -3,7 +3,7 @@ import test, { type TestContext } from 'node:test';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { engine, type Driver } from '../ladder/engine.ts';
-import { coversFees } from '../ladder/strategy.ts';
+import { coversFees, decide } from '../ladder/strategy.ts';
 import { journal } from '../ladder/store.ts';
 import { amounts, settle } from '../ladder/accounting.ts';
 import { signedOrders } from '../live/sign.ts';
@@ -35,6 +35,17 @@ test('三档按同品种过去的样本估计，当前尖峰、重发、断线�
   assert.equal(bank.view(310000).pairs[1].samples,0);
   bank.record({ ...row(320000), aAt:310000 });
   assert.equal(bank.view(320000).pairs[0].observedAt,310000);
+  bank.record({ kind:'gap',symbol:'xyz:MU|entropy:MU',reason:'l2_transport' });
+  assert.ok(bank.valid(current));
+  bank.record({ kind:'gap',symbol:row(1).symbol,reason:'l2_transport' });
+  assert.equal(bank.valid(current),false);
+  assert.equal(bank.view(320000).pairs[0].sourceAt,null);
+  bank.record(row(321000,100.04));
+  const fresh = bank.view(321000).pairs[0];
+  assert.equal(fresh.samples,31);
+  assert.ok(bank.valid(fresh) && !bank.valid(current));
+  bank.record({ kind:'gap',symbol:row(1).symbol,reason:'depth' });
+  assert.equal(bank.valid(fresh),false);
   bank.record({ kind:'gap', symbol:row(1).symbol, reason:'l2_conflict' });
   assert.ok(!bank.valid(current));
   assert.equal(bank.view(320000).pairs[0].bands,null);
@@ -175,6 +186,18 @@ test('窄带到价仅是候选，费用过线才按实际顶档开仓，锁档�
   assert.equal((await tick(-0.62)).layers,1);
   assert.equal((await tick(-0.63)).cycles,1);
   assert.ok(sim.orders()[1].every(o => o.r));
+});
+test('重连或冲突重新预热期间，持仓按锁定平档只减，不能加仓', async t => {
+  const { tick,log } = setup(t);
+  const locked = {open:[2.52,3.12,3.15],close:[0.63,1.26,1.89]};
+  assert.equal((await tick(3.4,locked)).layers,1);
+  const now=Date.now(), c=log.read().cycle!;
+  const cold = {symbol:'NVDA', observedAt:now,sourceAt:now-10,samples:0,sellXyz:-5,buyXyz:3.5,bands:null};
+  assert.equal(decide(cold,c,now,true),null);
+  assert.equal(decide({...cold,bands:locked},c,now,true),null);
+  assert.equal(decide({...cold,samples:40},c,now,true),null);
+  assert.equal(decide({...cold,samples:40,bands:locked},c,now,true)?.level,1);
+  assert.equal(decide({...cold,buyXyz:-2,sellXyz:0.63},c,now,false)?.kind,'close');
 });
 test('复核期间行情连接失效，信号失去资格且不写开仓意图', async t => {
   const {api,sim,tick,log} = setup(t);

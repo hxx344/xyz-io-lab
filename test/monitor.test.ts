@@ -33,7 +33,7 @@ test('有效采集报价不代表执行器可以开仓，显示与切换依赖�
   draw({ at: 2001, pairs, live: { ...live, state: 'holding', side: 'sellXyz' } });
   assert.match(nodes.targets.textContent, /本轮锁定.*10\.0/s);
   assert.notEqual(nodes.status.className, 'ok');
-  const next = {...live,reason:'cost',layers:0,bands:{open:[2.52],close:[0.63]},
+  const next = {...live,reason:'cost',layers:0,xyzQty:0,ioQty:0,bands:{open:[2.52],close:[0.63]},
     rolling:{book:'l2',samples:60,sourceAt:1,sellXyz:3.31,buyXyz:-4.13,peakSell:3.21,peakBuy:-3.91,
       reached:5,cost:4,moved:1,submitted:0}};
   draw({ at:2000,pairs,live:next });
@@ -42,6 +42,8 @@ test('有效采集报价不代表执行器可以开仓，显示与切换依赖�
   assert.match(nodes.quotes.textContent,/3\.31.*达到首档.*增量.*60.*3\.21/);
   assert.match(nodes.counts.textContent,/触及开档 5.*费用不足 4.*开仓发单 0/);
   assert.equal(nodes.layers.textContent,'0 / 1');
+  draw({ at:2000,pairs,live:{...next,state:'checking',reason:'checking',layers:null,xyzQty:null,ioQty:null} });
+  assert.doesNotMatch(nodes.quotes.textContent,/首档/);
   draw({ at:2001,pairs,live:{...next,state:'watching',reason:'ready'} });
   assert.equal(nodes.status.textContent,'等待执行器有效报价');
   assert.notEqual(nodes.status.className,'ok');

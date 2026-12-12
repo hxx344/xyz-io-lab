@@ -634,7 +634,8 @@ function drawRows(data,since){
     const q=fresh?'卖 XYZ '+n(w.sellXyz,2)+' / 买 XYZ '+n(w.buyXyz,2)+' bp':age===null?'等待双腿报价':'报价过期';
     const peak=w.peakSell==null?'':'　此前最高 '+n(Math.max(w.peakSell,w.peakBuy),2)+' bp';
     const source=w.book==='l2'?'增量':w.book==='l2Book'?'快照':'待接入';
-    const gap=fresh&&!l.side&&l.bands?l.bands.open[0]-Math.max(w.sellXyz,w.buyXyz):null;
+    const flat=!l.side&&l.layers===0&&l.xyzQty===0&&l.ioQty===0;
+    const gap=fresh&&flat&&l.bands?l.bands.open[0]-Math.max(w.sellXyz,w.buyXyz):null;
     const delta=gap===null?'':gap<=1e-10?'　达到首档':'　距首档 '+(gap<0.01?'<0.01':gap.toFixed(2))+' bp';
     put('quotes',q+delta+'　'+source+' · '+n(w.samples)+' 组'+peak);
     if(!fresh&&l.state==='watching'&&l.reason==='ready'){

@@ -14,7 +14,8 @@ printf 'XYZ_REFERENCE=0x%040d\nXYZ_ACCOUNT=0x%040d\nIO_ACCOUNT=0x%040d\n' 2 1 1 
   sudo tee "$lab/accounts.env" >/dev/null
 sudo chmod 600 "$lab/accounts.env"
 # 托管 runner 的 /opt 可能属于 runner。在受保护的夹具目录验收，内核禁止服务对外收发。
-sed -e 's|/opt|/var/lib/lab-ci|g' -e '/^Type=simple$/a IPAddressDeny=any\nIPAddressAllow=localhost\nRestrictNetworkInterfaces=lo' \
+sed -e 's|/opt|/var/lib/lab-ci|g' -e 's/^RestartSec=10$/RestartSec=1/' \
+  -e '/^Type=simple$/a IPAddressDeny=any\nIPAddressAllow=localhost\nRestrictNetworkInterfaces=lo' \
   dist/nvda-ladder.sh >dist/isolated.sh
 install_ladder() { sudo bash dist/isolated.sh --activate-nvda-12x3 >/dev/null; }
 unit=xyz-io-ladder.service
@@ -75,6 +76,7 @@ sed -n '/^cat >"\$work\/ladder\/run.ts" /,/^LADDER_CODE$/p' dist/mock.sh | sed '
 prior=$(cd "$app" && LC_ALL=C sha256sum ladder/*.ts live/*.ts src/*.ts | sha256sum)
 sed -i "s/72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5/${prior%% *}/" dist/mock.sh
 sed "s/policy: 'percentile-v1'/policy: 'rejected-v1'/" dist/mock.sh >dist/fail-upgrade.sh
+sed 's/^  const close = () => {};$/  process.exit(1);/' dist/mock.sh >dist/crash-upgrade.sh
 read_status() { curl -fsS -H 'X-XYZ-Lab: 1' http://127.0.0.1:18745/v1/ladder 2>/dev/null; }
 wait_for() {
   for _ in {1..15}; do
@@ -98,6 +100,12 @@ wait_for '"reason":"paused"'
 sudo rm -- "$conf/paused"
 wait_for '"reason":"ready"'
 sudo systemctl reset-failed "$unit"
+if sudo bash dist/crash-upgrade.sh --upgrade-rolling; then exit 1; fi
+wait_for '"reason":"paused"'
+[[ $answer != *'"rolling"'* && -f $conf/paused && ! -e $app.r11 ]]
+sudo rm -- "$conf/paused"
+wait_for '"reason":"ready"'
+sudo systemctl reset-failed "$unit"
 sudo bash dist/mock.sh --upgrade-rolling
 wait_for '"reason":"ready"'
 [[ $answer == *'"policy":"percentile-v1"'* && ! -e $conf/paused && -d $app.r11 ]]
@@ -106,15 +114,26 @@ sudo touch "$conf/paused"
 sudo bash dist/mock.sh --upgrade-rolling
 wait_for '"reason":"paused"'
 [[ $(systemctl show -p MainPID --value "$unit") == "$pid" && -f $conf/paused ]]
-# 已经手动停新时真正切换，也必须保持停新。
-sudo systemctl reset-failed "$unit"
-sudo systemctl stop "$unit"
-sudo mv -T "$app" "$app.tested"
-sudo mv -T "$app.r11" "$app"
-sudo systemctl start "$unit"
-wait_for '"reason":"paused"'
-sudo bash dist/mock.sh --upgrade-rolling
-wait_for '"policy":"percentile-v1"'
-[[ $answer == *'"reason":"paused"'* && -f $conf/paused ]]
+# 切换前已经手动停新，或者切换期间管理员追加停新，两种情况均不得意外恢复。
+for mark in existing concurrent; do
+  sudo systemctl reset-failed "$unit"
+  sudo systemctl stop "$unit"
+  sudo mv -T "$app" "$app.tested-$mark"
+  sudo mv -T "$app.r11" "$app"
+  if [[ $mark == concurrent ]]; then sudo rm -- "$conf/paused"; fi
+  sudo systemctl start "$unit"
+  if [[ $mark == existing ]]; then
+    wait_for '"reason":"paused"'
+    sudo bash dist/mock.sh --upgrade-rolling
+  else
+    wait_for '"reason":"ready"'
+    sed '/^    mv -T "\$paused" "\$token"$/i\    touch "$paused"' dist/mock.sh >dist/concurrent.sh
+    sudo bash dist/concurrent.sh --upgrade-rolling
+  fi
+  wait_for '"policy":"percentile-v1"'
+  sleep 1
+  wait_for '"reason":"paused"'
+  [[ -f $conf/paused && ! -e $app/.upgrading ]]
+done
 [[ $(sudo sha256sum /etc/xyz-io-ladder/agent /var/lib/xyz-io-ladder/state.json) == "$before" ]]
 sudo systemctl disable --now "$unit"
