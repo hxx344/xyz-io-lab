@@ -15,6 +15,8 @@ printf 'XYZ_REFERENCE=0x%040d\nXYZ_ACCOUNT=0x%040d\nIO_ACCOUNT=0x%040d\n' 2 1 1 
 sudo chmod 600 "$lab/accounts.env"
 # 托管 runner 的 /opt 可能属于 runner。在受保护的夹具目录验收，内核禁止服务对外收发。
 sed -e 's|/opt|/var/lib/lab-ci|g' -e '/^Type=simple$/a IPAddressDeny=any\nIPAddressAllow=localhost\nRestrictNetworkInterfaces=lo' \
+  -e '/^  check(lines.length === fields.length/i\  console.error("guard matches", fields.map(f => lines.includes(f)), "total", lines.length, "other", other.status);' \
+  -e '/^        approval = code ===/i\        console.error("verification step", /^[A-Z_]+$/.test(code) ? code : "service check", err?.status);' \
   dist/nvda-ladder.sh >dist/isolated.sh
 install_ladder() { sudo bash dist/isolated.sh --activate-nvda-12x3 >/dev/null; }
 unit=xyz-io-ladder.service
@@ -44,6 +46,7 @@ for i in {1..10}; do
   if [[ $answer == *'"reason":"network"'* ]]; then break; fi
   sleep 1
 done
+printf 'isolated state: %s\n' "$(node -e 'const r=JSON.parse(process.argv[1]);console.log(r.state,r.reason)' "$answer")"
 [[ $answer == *'"reason":"network"'* && $answer == *'"xyzQty":null'* && $answer != *'0x'* ]]
 sudo -u nobody test ! -r /etc/xyz-io-ladder/agent
 sudo -u nobody test ! -r /var/lib/xyz-io-ladder/state.json
