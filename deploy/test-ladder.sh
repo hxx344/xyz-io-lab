@@ -15,9 +15,6 @@ printf 'XYZ_REFERENCE=0x%040d\nXYZ_ACCOUNT=0x%040d\nIO_ACCOUNT=0x%040d\n' 2 1 1 
 sudo chmod 600 "$lab/accounts.env"
 # 托管 runner 的 /opt 可能属于 runner。在受保护的夹具目录验收，内核禁止服务对外收发。
 sed -e 's|/opt|/var/lib/lab-ci|g' -e '/^Type=simple$/a IPAddressDeny=any\nIPAddressAllow=localhost\nRestrictNetworkInterfaces=lo' \
-  -e "/--property=LoadState,ActiveState,SubState/s/'pipe','ignore'/'pipe','inherit'/" \
-  -e '/^  check(lines.length === fields.length/i\  console.error("guard matches", fields.map(f => lines.includes(f)), "total", lines.length, "other", other.status);' \
-  -e '/^        approval = code ===/i\        console.error("verification step", /^[A-Z_]+$/.test(code) ? code : "service check", err?.status);' \
   dist/nvda-ladder.sh >dist/isolated.sh
 install_ladder() { sudo bash dist/isolated.sh --activate-nvda-12x3 >/dev/null; }
 unit=xyz-io-ladder.service
@@ -25,11 +22,6 @@ trap 'sudo journalctl -u xyz-io-ladder.service -u xyz-io-ladder-enroll --no-page
 sudo systemctl start trading-platform-dex.service
 if install_ladder; then exit 1; fi
 sudo systemctl stop trading-platform-dex.service
-for mode in DynamicUser=yes User=nobody; do
-  echo "systemctl read-only guard ($mode)"
-  sudo systemd-run --quiet --wait --pipe --collect -p "$mode" /usr/bin/systemctl show trading-platform-dex.service \
-    --all --property=LoadState,ActiveState,SubState,MainPID,ControlPID,User || echo "guard unavailable ($mode)"
-done
 sudo sed -i 's/^IO_ACCOUNT=.*1$/IO_ACCOUNT=0x0000000000000000000000000000000000000003/' "$lab/accounts.env"
 if install_ladder; then exit 1; fi
 [[ ! -e /etc/xyz-io-ladder ]]
@@ -42,6 +34,10 @@ install_ladder
 [[ $(sudo sha256sum /etc/xyz-io-ladder/agent) == "$keyhash" ]]
 pid=$(systemctl show -p MainPID --value "$unit")
 [[ $pid != 0 ]]
+[[ $(ps -o euid= -p "$pid" | tr -d ' ') == "$(id -u xyz-io-ladder)" ]]
+[[ $(id -Gn xyz-io-ladder) == xyz-io-ladder && $(id -u xyz-io-ladder) != 0 ]]
+sudo -u xyz-io-ladder test ! -r /etc/xyz-io-ladder/agent
+sudo -u xyz-io-ladder test ! -r "$lab/accounts.env"
 before=$(sudo sha256sum /etc/xyz-io-ladder/agent /var/lib/xyz-io-ladder/state.json)
 install_ladder
 [[ $(systemctl show -p MainPID --value "$unit") == "$pid" ]]

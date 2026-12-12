@@ -17,7 +17,7 @@ for dir in / /opt /etc /run /var /var/lib /etc/systemd /etc/systemd/system "$lab
 done
 exec 9>/run/xyz-io-ladder.install.lock
 flock -n 9 || fail '已有安装任务'
-for exe in systemd-run systemctl pgrep curl; do command -v "$exe" >/dev/null || fail "缺少 $exe"; done
+for exe in systemd-run systemctl pgrep curl useradd getent; do command -v "$exe" >/dev/null || fail "缺少 $exe"; done
 node=
 for file in "$lab/node" /usr/bin/node; do
   if [[ -f $file && ! -L $file && $(stat -c %u:%a "$file") == 0:755 ]] &&
@@ -59,7 +59,11 @@ StartLimitBurst=3
 [Service]
 Type=simple
 User=xyz-io-ladder
-DynamicUser=yes
+Group=xyz-io-ladder
+RemoveIPC=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
 StateDirectory=xyz-io-ladder
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/xyz-io-ladder
@@ -104,12 +108,22 @@ else
     [[ ! -e $path && ! -L $path ]] || fail '已有独立状态，拒绝覆盖'
   done
   if getent passwd xyz-io-ladder >/dev/null; then fail '服务身份已被占用'; else [[ $? == 2 ]] || exit 1; fi
+  if getent group xyz-io-ladder >/dev/null; then fail '服务组已被占用'; else [[ $? == 2 ]] || exit 1; fi
   [[ $(systemctl show -p LoadState --value "$unit") == not-found ]] || fail '已有其他服务，未替换'
   install -d -m 755 "$conf"
   install -m 600 /dev/null "$conf/installing"
   mv -T "$work" "$app"
   new=true
 fi
+# Ubuntu 上动态身份的系统总线连接可能被断开。单独建立不能登录、无补充组的低权限系统用户。
+if $new && [[ ! -e $conf/identity && ! -L $conf/identity ]]; then
+  useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin xyz-io-ladder
+  getent passwd xyz-io-ladder >"$conf/identity"
+fi
+[[ -f $conf/identity && ! -L $conf/identity && $(stat -c %u:%a "$conf/identity") == 0:600 &&
+   $(id -u xyz-io-ladder) != 0 && $(id -Gn xyz-io-ladder) == xyz-io-ladder &&
+   $(getent passwd xyz-io-ladder) == *:/nonexistent:/usr/sbin/nologin ]] &&
+  getent passwd xyz-io-ladder | cmp -s - "$conf/identity" || fail '独立服务身份不符，未启动'
 if $new; then
   if [[ -e $conf/agent || -L $conf/agent ]]; then
     [[ -f $conf/agent && ! -L $conf/agent && $(stat -c %u:%a "$conf/agent") == 0:600 ]] || fail '原授权异常'
@@ -119,7 +133,7 @@ if $new; then
       fail '账本已存在，不重置授权'
     env -i PATH="$PATH" "$node" "$app/ladder/signer.ts" --create >"$conf/public"
   fi
-  systemd-run --quiet --wait --collect --unit=xyz-io-ladder-enroll -p DynamicUser=yes -p User=xyz-io-ladder \
+  systemd-run --quiet --wait --collect --unit=xyz-io-ladder-enroll -p User=xyz-io-ladder -p Group=xyz-io-ladder \
     -p StateDirectory=xyz-io-ladder -p StateDirectoryMode=0700 -p ProtectSystem=strict -p PrivateNetwork=yes \
     -p NoNewPrivileges=yes -p LimitCORE=0 -p UMask=0077 -p "EnvironmentFile=$accounts" -p "LoadCredential=agent:$conf/agent" \
     "$node" "$app/ladder/run.ts" --enroll
