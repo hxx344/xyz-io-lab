@@ -84,6 +84,79 @@ function fields(obj: unknown, keys: string) {
     || !keys.split(' ').every(k => Object.hasOwn(obj, k))) throw Error('字段无效');
 }
 
+// 仅在显式请求时提供经过筛选的短句，旧 v1、真实交易和原始实验记录均保持分离。
+export type Study = {
+  generation: number; round: number; version: number; from: number; to: number; samples: number;
+  topic: string | null; finding: string | null; next: string | null;
+};
+export type Trial = { at: number; state: 'preparing' | 'released' | 'blocked' | 'unfilled' | 'flat' | 'partial' | 'review' };
+export type Research = {
+  schema: 1; at: number; generation: number; completed: number; limit: number;
+  phase: 'idle' | 'running' | 'handover'; focus: string | null; rows: Study[]; trial: Trial | null;
+};
+export type ResearchUpdate = {
+  generation: number; revision: number; previous: number; board: Omit<Research,'at'>;
+};
+const RESEARCH_LIMIT = 10 * 1024;
+const allowedWords = new Set(['NVDA','DRAM','SNDK','EWY','MU','SOXL','NBIS','XYZ','IO','WS','HTTP','REST','IOC','API','P','bp','ms','s','USDC','USD','CPU','RSS','MiB','GB','r','k']);
+export function displayText(value: unknown, max: number) {
+  if (value === null) return true;
+  if (typeof value !== 'string' || !value.length || value.length > max || value.trim() !== value
+    || !/\p{Script=Han}/u.test(value) || /[^\p{Script=Han}a-zA-Z0-9 ，。！？、（）%＋+−–×≥≤≈.·-]/u.test(value)
+    || /\d{8}|(?:\d+\.){2}|[.](?!\d)|\b0x|(?:私钥|密钥|密码|令牌|签名串)/iu.test(value)) return false;
+  return (value.match(/[a-zA-Z]+/g) ?? []).every(word => allowedWords.has(word));
+}
+
+export function validateResearch(r: Research, now: number, maxVersion: number) {
+  fields(r, 'at completed focus generation limit phase rows schema trial');
+  const { generation, limit, completed, phase, trial, rows } = r;
+  const total = (generation - 1) * limit + completed;
+  if (r.schema !== 1 || !positive(r.at) || r.at > now || !positive(generation) || generation > 999999
+    || !positive(limit) || limit > 1000 || !count(completed) || completed > limit
+    || !['idle','running','handover'].includes(phase) || (phase === 'handover') !== (completed === limit)
+    || !displayText(r.focus, 48) || (phase !== 'running' && r.focus !== null)
+    || !Array.isArray(rows) || rows.length !== Math.min(total, 6)) throw Error('研究进度无效');
+  for (const [i, row] of rows.entries()) {
+    fields(row, 'finding from generation next round samples to topic version');
+    const index = total - i - 1;
+    if (row.generation !== Math.floor(index / limit) + 1 || row.round !== index % limit + 1
+      || !positive(row.version) || row.version > maxVersion || !positive(row.samples)
+      || !positive(row.from) || !positive(row.to) || row.to <= row.from || row.to - row.from > 86_400_000
+      || row.to > (rows[i - 1]?.from ?? r.at) || !displayText(row.topic, 48)
+      || !displayText(row.finding, 180) || !displayText(row.next, 100)) throw Error('研究窗口无效');
+  }
+  if (trial !== null) {
+    fields(trial, 'at state');
+    if (!positive(trial.at) || trial.at > r.at ||
+      !['preparing','released','blocked','unfilled','flat','partial','review'].includes(trial.state)) throw Error('测时状态无效');
+  }
+  if (Buffer.byteLength(JSON.stringify(r)) > RESEARCH_LIMIT) throw Error('研究展示超限');
+}
+
+function unchangedStudy(row: Study, previous: Research) {
+  const known = previous.rows.find(v => v.generation === row.generation && v.round === row.round);
+  return known ? known.from === row.from && known.to === row.to && known.version === row.version && known.samples === row.samples
+    : row.from >= (previous.rows[0]?.to ?? 0);
+}
+
+function compatible(next: Research, previous: Research | null, iteration: Iteration | null) {
+  if (previous) {
+    if (next.at < previous.at || next.limit !== previous.limit || next.generation < previous.generation ||
+        (next.generation === previous.generation && next.completed < previous.completed) ||
+        !next.rows.every(row => unchangedStudy(row, previous))) return false;
+    const { trial } = previous;
+    if (trial && (!next.trial || next.trial.at < trial.at ||
+        (next.trial.at === trial.at && next.trial.state !== trial.state))) return false;
+  }
+  for (const [index, row] of next.rows.entries()) {
+    const match = iteration?.rounds.find(r => r.kind === 'replay' && r.from === row.from && r.to === row.to);
+    if (match?.kind === 'replay') {
+      if (row.version !== match.version || match.pairs.reduce((sum, p) => sum + p.samples, 0) !== row.samples) return false;
+    } else if (!index && row.to !== previous?.rows[0]?.to) return false;
+  }
+  return true;
+}
+
 function validateRound(r: Round, at: number, published: number) {
   if (!positive(r.version) || r.version > published || !positive(r.from) || !positive(r.to) || r.to > at
     || r.to <= r.from || r.to - r.from > 86_400_000) throw Error('窗口无效');
@@ -104,7 +177,7 @@ function validateRound(r: Round, at: number, published: number) {
   }
 }
 
-function readIteration(path: string): Iteration | null {
+function readDocument<T>(path: string, validate: (data: T) => void): T | null {
   const before = lstatSync(path, { throwIfNoEntry: false });
   if (!before) return null;
   if (!before.isFile() || before.nlink !== 1 || before.size > VIEW_LIMIT) throw Error('摘要文件无效');
@@ -114,7 +187,14 @@ function readIteration(path: string): Iteration | null {
     if (!stat.isFile() || stat.nlink !== 1 || stat.size !== before.size || stat.dev !== before.dev || stat.ino !== before.ino) throw Error('摘要文件已变更');
     const data = Buffer.alloc(stat.size);
     if (readSync(fd, data) !== data.length) throw Error('读取摘要失败');
-    const it: Iteration = JSON.parse(data.toString());
+    const parsed: T = JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(data));
+    validate(parsed);
+    return parsed;
+  } finally { closeSync(fd); }
+}
+
+function readIteration(path: string): Iteration | null {
+  return readDocument<Iteration>(path, it => {
     fields(it, 'at published revision rounds stage');
     if (!positive(it.revision) || !positive(it.at) || !positive(it.published) || !stages.includes(it.stage)
       || !Array.isArray(it.rounds) || it.rounds.length > 8) throw Error('摘要无效');
@@ -124,8 +204,7 @@ function readIteration(path: string): Iteration | null {
       if (it.rounds.slice(0, i).some(newer => newer.kind === r.kind &&
         (newer.to < r.to || (newer.to === r.to && newer.from === r.from) || (r.kind === 'replay' && newer.from < r.to)))) throw Error('历史窗口无效');
     }
-    return it;
-  } finally { closeSync(fd); }
+  });
 }
 
 function recent(rounds: Round[], round: Round) {
@@ -133,6 +212,21 @@ function recent(rounds: Round[], round: Round) {
   // 两类各留最新一条，不能因另一类的密集更新而丢掉回放窗口的截止时间。
   if (list.length > 8) list.splice(list[8].kind !== round.kind && list.slice(0, 8).every(r => r.kind === round.kind) ? 7 : 8, 1);
   return list;
+}
+
+function writeSummary(dir: string, path: string, reader: Reader, bytes: string) {
+  reader.checkDirectory();
+  const part = join(dir, '.progress-' + randomBytes(12).toString('hex'));
+  const fd = openSync(part, 'wx', 0o600);
+  try {
+    try { writeFileSync(fd, bytes); fsyncSync(fd); } finally { closeSync(fd); }
+    reader.checkDirectory();
+    renameSync(part, path);
+  } catch (err) {
+    reader.checkDirectory();
+    unlinkSync(part);
+    throw err;
+  }
 }
 
 function storeProgress(dir: string, reader: Reader, version: number) {
@@ -175,19 +269,43 @@ function storeProgress(dir: string, reader: Reader, version: number) {
       try {
         if (JSON.stringify(readIteration(path)) !== JSON.stringify(current)) throw Error('摘要已变化');
       } catch { unreadable = true; return 503; }
-      const part = join(dir, '.progress-' + randomBytes(12).toString('hex'));
-      const fd = openSync(part, 'wx', 0o600);
-      try {
-        try { writeFileSync(fd, bytes); fsyncSync(fd); } finally { closeSync(fd); }
-        reader.checkDirectory();
-        renameSync(part, path);
-      } catch (err) {
-        reader.checkDirectory();
-        unlinkSync(part);
-        throw err;
-      }
+      writeSummary(dir, path, reader, bytes);
       accepted = receipt;
       active = stage === 'done' || stage === 'blocked' ? null : { task, until: performance.now() + 600_000 };
+      current = next;
+      return 200;
+    },
+  };
+}
+
+function storeResearch(dir: string, reader: Reader, version: number, store: ReturnType<typeof storeProgress>) {
+  const path = join(dir, 'research-v1.json');
+  let current: Research | null = null, damaged = false;
+  const read = () => {
+    reader.checkDirectory();
+    return readDocument<Research>(path, data =>
+      validateResearch(data, Date.now(), Math.max(version, store.read()?.published ?? 0)));
+  };
+  try { current = read(); }
+  catch { damaged = true; console.error('研究进度不可读，保留原文件，继续行情采集与回放'); }
+  return {
+    view() { return damaged || (current && current.at > Date.now()) ? null : current; },
+    update(input: ResearchUpdate) {
+      if (damaged) return 503;
+      fields(input, 'board generation previous revision');
+      fields(input.board, 'completed focus generation limit phase rows schema trial');
+      const now = Date.now(), iteration = store.read();
+      if (input.generation !== store.generation || input.revision !== (iteration?.revision ?? 0)) return 409;
+      const next: Research = { ...input.board, at: now };
+      validateResearch(next, now, Math.max(version, iteration?.published ?? 0));
+      if (!compatible(next, current, iteration)) return 409;
+      try {
+        if (JSON.stringify(read()) !== JSON.stringify(current)) throw Error('研究进度有变');
+      } catch { damaged = true; return 503; }
+      // 同一事件重送不改时间，旧写入与迟到的交班请求不能覆盖新任。
+      if (current && JSON.stringify({ ...next, at: current.at }) === JSON.stringify(current)) return 200;
+      if (input.previous !== (current?.at ?? 0) || now <= (current?.at ?? 0)) return 409;
+      writeSummary(dir, path, reader, JSON.stringify(next));
       current = next;
       return 200;
     },
@@ -214,19 +332,21 @@ function publicStream(stats: Record<string, unknown> | undefined) {
 // 与采集进程同寿命。重绑专网端口时仍使用同一个修订号和同一份内存快照。
 export function progressState(dir: string, version: number, reader: Reader, metrics?: () => Record<string, unknown> | undefined) {
   const startedAt = Date.now(), store = storeProgress(dir, reader, version);
+  const research = storeResearch(dir, reader, version, store);
   return {
-    generation: store.generation, update: store.update,
-    view() {
+    generation: store.generation, update: store.update, updateResearch: research.update,
+    view(extended = false) {
       const { spool } = reader.index();
       return { schema: 1 as const, version, startedAt, segments: spool.segments, bytes: spool.compressedBytes,
-        lastSealMs: spool.lastSealMs, stream: publicStream(metrics?.()), iteration: store.read() };
+        lastSealMs: spool.lastSealMs, stream: publicStream(metrics?.()), iteration: store.read(),
+        ...(extended ? { research: research.view() } : {}) };
     },
   };
 }
 type Progress = ReturnType<typeof progressState>;
 
-function sendProgress(res: ServerResponse, progress: Progress) {
-  const body = JSON.stringify(progress.view());
+function sendProgress(req: IncomingMessage, res: ServerResponse, progress: Progress) {
+  const body = JSON.stringify(progress.view(req.headers['x-xyz-research'] === '1'));
   if (Buffer.byteLength(body) > VIEW_LIMIT) throw Error('摘要超长');
   res.setHeader('Content-Type', 'application/json');
   res.end(body);
@@ -234,9 +354,10 @@ function sendProgress(res: ServerResponse, progress: Progress) {
 
 async function receiveProgress(req: IncomingMessage, res: ServerResponse, progress: Progress) {
   try {
+    const research = req.url === '/v1/research';
     const length = Number(req.headers['content-length']);
     if (req.headers['content-type'] !== 'application/json' || req.headers['transfer-encoding'] !== undefined
-      || !positive(length) || length > POST_LIMIT) { res.writeHead(413).end(); return; }
+      || !positive(length) || length > (research ? RESEARCH_LIMIT + 256 : POST_LIMIT)) { res.writeHead(413).end(); return; }
     const blocks: Buffer[] = [];
     let received = 0;
     for await (const chunk of req) {
@@ -246,7 +367,7 @@ async function receiveProgress(req: IncomingMessage, res: ServerResponse, progre
     }
     if (received !== length || !req.complete || req.aborted) throw Error('未收齐');
     const input = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(blocks)));
-    res.writeHead(progress.update(input)).end();
+    res.writeHead(research ? progress.updateResearch(input) : progress.update(input)).end();
   } catch { if (!res.headersSent) res.writeHead(400).end(); }
 }
 
@@ -271,7 +392,7 @@ export function progressServer(progress: Progress) {
     }
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    try { sendProgress(res, progress); } catch { res.writeHead(503).end(); }
+    try { sendProgress(req, res, progress); } catch { res.writeHead(503).end(); }
   });
 }
 
@@ -304,14 +425,16 @@ export function exportServer(dir: string, version: number, host: string, peer: s
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     if (!authorized(req, host, peer, PORT)) { res.writeHead(403).end(); return; }
-    if (req.method === 'POST' && req.url === '/v1/result') { void receiveProgress(req, res, progress); return; }
+    if (req.method === 'POST' && (req.url === '/v1/result' || req.url === '/v1/research')) {
+      void receiveProgress(req, res, progress); return;
+    }
     if (req.method !== 'GET') { res.writeHead(403).end(); return; }
     try {
       if (!req.url || req.url.length > MAX_PATH) { res.writeHead(404).end(); return; }
       if (req.url === '/v1/progress') {
         res.setHeader('X-XYZ-Local', localReady() ? '1' : '0');
         res.setHeader('X-XYZ-Generation', progress.generation);
-        try { sendProgress(res, progress); } catch { res.writeHead(503).end(); }
+        try { sendProgress(req, res, progress); } catch { res.writeHead(503).end(); }
       } else if (req.url === '/v1/timing') {
         res.setHeader('Content-Type', 'application/octet-stream');
         res.end(timingBox());

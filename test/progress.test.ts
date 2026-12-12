@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import { PORT, PROGRESS_PORT, LAB_SYMBOLS, exportServer, progressServer, progressState,
-  type Round, type Update } from '../src/reference-capture.ts';
+  type Research, type ResearchUpdate, type Round, type Update } from '../src/reference-capture.ts';
 import { openSpool } from '../src/reference-spool.ts';
 import { channelCovers, replayRound, reportWindow } from '../tools/lab-report.ts';
 
@@ -36,14 +36,14 @@ function fixture(t: TestContext) {
 
 // 同一份真实处理器，模拟不同来源地址，避免打开正式端口。
 async function call(server: Server, args: {
-  local?: boolean; remote?: string; url?: string; post?: unknown; origin?: string; len?: number; hostHeader?: string; complete?: boolean;
+  local?: boolean; remote?: string; research?: boolean; url?: string; post?: unknown; origin?: string; len?: number; hostHeader?: string; complete?: boolean;
 } = {}) {
   const dest = args.local ? loopback : host, from = args.local ? loopback : peer;
   const body = args.post === undefined ? undefined : Buffer.from(JSON.stringify(args.post));
   const req = Object.assign(Readable.from(body ? [body] : []), {
     url: args.url ?? (body ? '/v1/result' : '/v1/progress'), method: body ? 'POST' : 'GET',
     complete: args.complete ?? true, aborted: false,
-    headers: { host: args.hostHeader ?? dest + ':' + (args.local ? PROGRESS_PORT : PORT), 'x-xyz-lab': '1', origin: args.origin,
+    headers: { host: args.hostHeader ?? dest + ':' + (args.local ? PROGRESS_PORT : PORT), 'x-xyz-lab': '1', 'x-xyz-research': args.research ? '1' : undefined, origin: args.origin,
       'content-type': 'application/json', 'content-length': String(args.len ?? body?.length ?? 0) },
     socket: { localAddress: dest, remoteAddress: args.remote ?? from },
   });
@@ -226,4 +226,92 @@ test('先前迭代的收件时间超前时不投影，服务器时钟追平后�
   t.mock.method(Date, 'now', () => at);
   assert.equal((await call(server, { local: true })).status, 200);
   assert.equal(state.view().iteration!.at, at);
+});
+
+test('研究课题与试验状态仅在指定设备回传，不能充当回放阶段或在旧页面出现', async t => {
+  const source = JSON.parse(readFileSync(new URL('./fixtures/xyz-lab-v1.json', import.meta.url), 'utf8'));
+  const fixtureData: Research = JSON.parse(readFileSync(new URL('./fixtures/xyz-lab-research.json', import.meta.url), 'utf8'));
+  const {at, ...board} = fixtureData;
+  let now = at;
+  t.mock.method(Date,'now',()=>now);
+  const { local, server, platform, restart, dir } = fixture(t);
+  const u = updateFor(local.generation);
+  assert.equal(local.update(u),200);
+  assert.equal(local.update({...u,revision:1,stage:'done',round:source.iteration.rounds[0]}),200);
+  const previous = local.view();
+  const url = '/v1/research';
+  const message: ResearchUpdate = {generation:local.generation,revision:2,previous:0,board};
+  const put = async (post:unknown) => (await call(server,{url,post})).status;
+  assert.equal((await call(server,{research:true})).data.research,null);
+  assert.equal((await call(platform,{local:true,url,post:message})).status,403);
+  assert.equal((await call(server,{remote:'100.77.1.2',url,post:message})).status,403);
+  assert.equal((await call(server,{url,post:message,origin:'https://invalid.test'})).status,403);
+  assert.equal((await call(server,{url,post:message,len:11000})).status,413);
+  assert.equal(await put({...message,generation:message.generation+1}),409);
+  assert.equal(await put({...message,revision:0}),409);
+  assert.equal(await put({...message,board:{...board,rows:board.rows.map(v=>({...v,samples:v.samples+1}))}}),409);
+  assert.equal(await put(message),200);
+  assert.deepEqual((await call(platform,{local:true})).data,previous);
+  assert.deepEqual((await call(platform,{local:true,research:true})).data,{...previous,research:fixtureData});
+  assert.deepEqual((await call(server,{research:true})).data.research,fixtureData);
+  const path = join(dir,'research-v1.json'), saved = readFileSync(path,'utf8');
+  assert.deepEqual(JSON.parse(saved),fixtureData);
+  now+=10;
+  assert.equal(await put(message),200);
+  assert.equal(local.view(true).research?.at,at);
+  assert.equal(readFileSync(path,'utf8'),saved);
+  const current={...message,previous:at};
+  const change=(diff:object)=>put({...current,board:{...board,...diff}});
+  const [last,older]=board.rows;
+  for (const bad of [
+    {address:'private'}, {focus:'新进度 https://example.org'}, {focus:'服务器 10.10.20.5'},
+    {focus:'检查 0x1234'}, {focus:'校验\n内容'}, {rows:[{...last,finding:'密钥'},older]},
+    {rows:[last,{...older,topic:'甲'.repeat(49)}]}, {rows:[{...last,private:'value'},older]},
+    {phase:'handover'}, {completed:0}, {rows:[older,last]}, {trial:{at:now,state:'trade'}},
+    {trial:{at:now+1,state:'flat'}}, {rows:[{...last,version:1000},older]},
+  ]) assert.equal(await change(bad),400);
+  assert.equal(await change({trial:null}),409);
+  assert.equal(await change({trial:{at:board.trial!.at,state:'flat'}}),409);
+  assert.equal(await change({rows:[last,{...older,to:older.to-1}]}),409);
+  assert.equal(await change({rows:[last,{...older,samples:1}]}),409);
+  assert.equal(await change({focus:'按两腿到达时间复核'}),200);
+  assert.equal(await change({focus:'迟到的进度'}),409);
+  assert.equal(local.view(true).research?.focus,'按两腿到达时间复核');
+  const stable=local.view(true).research;
+  assert.deepEqual(restart().view(true).research,stable);
+  assert.deepEqual(local.view(),previous);
+  writeFileSync(path,'{}');
+  assert.equal(await put({...message,previous:now}),503);
+  assert.equal(restart().view(true).research,null);
+  assert.equal(local.view(true).research,null);
+  assert.deepEqual(local.view(),previous);
+  assert.equal(readFileSync(path,'utf8'),'{}');
+});
+
+test('整任完成后接班保留已验证的窗口，不沿用原运行期的发送资格', async t => {
+  let now = Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const {local,restart}=fixture(t);
+  const empty: ResearchUpdate = {generation:local.generation,revision:0,previous:0,
+    board:{schema:1,generation:1,completed:0,limit:1,phase:'running',focus:'检查最新盘口',rows:[],trial:null}};
+  assert.equal(local.updateResearch(empty),200);
+  assert.equal(local.view().iteration,null);
+  const first=updateFor(local.generation);
+  const round: Round={kind:'replay',version:4,from:now-2000,to:now-1,pairs:LAB_SYMBOLS.map(symbol=>({
+    symbol,samples:1,gaps:0,entries:0,signals:0,netUsd:null,drawdownUsd:null}))};
+  assert.equal(local.update({...first,stage:'done',round}),200);
+  const done: ResearchUpdate={...empty,previous:now,revision:1,board:{...empty.board,completed:1,phase:'handover',
+    focus:null,rows:[{generation:1,round:1,version:4,from:round.from,to:round.to,samples:7,
+      topic:'检查最新盘口',finding:'没有实时成交',next:'观察更新频率'}]}};
+  now++;
+  assert.equal(local.updateResearch(done),200);
+  const old = local.view(true).research!;
+  const again=restart();
+  const after: ResearchUpdate={...done,previous:now,board:{...done.board,phase:'idle',generation:2,completed:0}};
+  now++;
+  assert.equal(again.updateResearch(after),409);
+  assert.equal(again.updateResearch({...after,generation:again.generation}),200);
+  assert.deepEqual(again.view(true).research?.rows,old.rows);
+  assert.equal(again.view(true).research?.completed,0);
+  assert.equal(again.view(true).iteration?.revision,1);
 });

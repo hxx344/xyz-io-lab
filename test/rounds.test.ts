@@ -1,12 +1,15 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { makeTempDir } from './helpers/temp-dir.ts';
-import { labRounds } from '../tools/lab-rounds.ts';
+import { labRounds, recentStudies } from '../tools/lab-rounds.ts';
 import { reportGuard } from '../tools/lab-report.ts';
-import { LAB_SYMBOLS } from '../src/reference-capture.ts';
+import { publishResearch } from '../tools/lab-research.ts';
+import { LAB_SYMBOLS, type Research, type ResearchUpdate } from '../src/reference-capture.ts';
 
 function setup(t: TestContext, limit = 12) {
   const dir = makeTempDir('lab-rounds-', t);
@@ -177,4 +180,229 @@ test('摘要回传绑定已领取的当前轮次，旧会话和迟到请求在�
   s.begin();
   assert.throws(verify);
   reportGuard(s.dir, s.owner)();
+});
+
+function endpoint() {
+  const posts: ResearchUpdate[] = [];
+  let research: Research | null = null;
+  const send = async (input?: ResearchUpdate) => {
+    if (input) {
+      assert.deepEqual({ ...input, board: null }, { generation: 91, revision: 44, previous: research?.at ?? 0, board: null });
+      posts.push(input);
+      research = { ...input.board, at: 10000 + posts.length };
+    }
+    const view = { schema: 1, version: 5, iteration: { revision: 44, published: 5 }, research };
+    return { data: Buffer.from(JSON.stringify(view)), generation: 91 };
+  };
+  return { send, posts };
+}
+
+test('展示按记账编号跨任取最近六轮，只投影专用短句，损坏与冲突均不发布', async t => {
+  const { act, dir, owner, next, newId, begin, evidence, state } = setup(t, 3);
+  const { send, posts } = endpoint();
+  const ids: string[] = [];
+  let actor = owner, task = act(owner, 'status').automationId;
+  for (let i = 0; i < 7; i++) {
+    const run = !i ? begin() : act(actor, 'begin', task).running!;
+    ids.push(evidence(run, 100 + i, { owner: actor, generation: Math.floor(i / 3) + 1 }));
+    const after = act(actor, 'finish', run);
+    if (after.pending) {
+      await publishResearch(dir, actor, { after }, send);
+      assert.equal(posts.at(-1)!.board.phase, 'handover');
+      const ticket = after.pending.ticket;
+      const successor = i === 2 ? next : randomUUID();
+      task = i === 2 ? newId : randomUUID();
+      act(actor, 'bind', ticket, successor);
+      act(successor, 'stage', ticket, task);
+      const accepted = act(successor, 'accept', ticket, task);
+      await publishResearch(dir, successor, { after: accepted }, send);
+      assert.equal(posts.at(-1)!.board.completed, 0);
+      assert.equal(posts.at(-1)!.board.rows[0].round, 3);
+      actor = successor;
+    }
+  }
+  const latest = join(dir, ids.at(-1) + '.json');
+  const detail = JSON.parse(readFileSync(latest, 'utf8'));
+  const display = { topic: '核对接收时间', finding: '采样不足', next: '等待新窗口' };
+  writeFileSync(latest, JSON.stringify({ ...detail, display: { ...display, raw: '原始明细' }, next: '内部指令' }));
+  writeFileSync(join(dir, 'display-notes.json'), JSON.stringify({
+    [ids[5]]: display, [ids[6]]: { topic: '不覆盖已有短句' },
+  }));
+  // 当任已写明细但尚未记账的行不入选。前任按窗口时间恢复，不能依赖追加顺序。
+  evidence(randomUUID(), 107, { owner: actor, generation: 3 });
+  const ledger = join(dir, 'experiments.jsonl');
+  const rows = readFileSync(ledger, 'utf8').trim().split('\n').reverse();
+  writeFileSync(ledger, rows.join('\n') + '\n');
+  const original = readFileSync(state, 'utf8');
+  const sync = () => publishResearch(dir, randomUUID(), {}, send);
+  await sync();
+  const board = posts.at(-1)!.board;
+  assert.deepEqual(board.rows.map(row => [row.generation, row.round, row.to]),
+    [[3, 1, 107], [2, 3, 106], [2, 2, 105], [2, 1, 104], [1, 3, 103], [1, 2, 102]]);
+  const { topic, finding, next: step } = board.rows[0];
+  assert.deepEqual({ topic, finding, next: step }, display);
+  assert.equal(board.rows[1].topic, display.topic);
+  assert.equal(board.rows[2].finding, null);
+  assert.doesNotMatch(JSON.stringify(posts), /无配对|原始明细|内部指令|replay-|owner|automationId|run"|file"/);
+  assert.equal(readFileSync(state, 'utf8'), original);
+  const before = posts.length;
+  writeFileSync(state, JSON.stringify({ ...JSON.parse(original), lastTo: 108 }));
+  await assert.rejects(sync);
+  writeFileSync(state, original);
+  writeFileSync(ledger, rows.slice(0, -1).join('\n') + '\n');
+  await assert.rejects(sync);
+  writeFileSync(ledger, [...rows, rows[3]].join('\n') + '\n');
+  await assert.rejects(sync);
+  writeFileSync(ledger, rows.join('\n') + '\n');
+  writeFileSync(latest, JSON.stringify({ ...detail, display: { topic: '不能公开的地址 100.70.0.1' } }));
+  await assert.rejects(sync);
+  writeFileSync(latest, JSON.stringify({ ...detail, scan: { latestSealedAt: 106 } }));
+  await assert.rejects(sync);
+  assert.equal(posts.length, before);
+});
+
+test('前任缺迁移前字段时按交接索引恢复，展示六轮仍须完整证据且不回写账本', t => {
+  const { dir, complete, owner, next, newId, act, state } = setup(t);
+  for (let i = 0; i < 11; i++) complete(100 + i);
+  const { pending, ids, generation, limit } = complete(111);
+  const ticket = pending!.ticket;
+  act(owner, 'bind', ticket, next);
+  act(next, 'stage', ticket, newId);
+  const current = act(next, 'accept', ticket, newId);
+  const ledger = join(dir, 'experiments.jsonl'), path = join(dir, 'display-baseline.json');
+  const original = readFileSync(ledger, 'utf8'), rotation = readFileSync(state, 'utf8');
+  const records = original.trim().split('\n').map(line => JSON.parse(line));
+  delete records[0].run;
+  delete records[0].status;
+  const legacy = records.map(row => JSON.stringify(row)).join('\n') + '\n';
+  writeFileSync(ledger, legacy);
+  const read = () => recentStudies(dir, current);
+  assert.throws(read);
+  const index = { generation, limit, ids };
+  for (const bad of [{ generation: 2 }, { limit: 11 }, { ids: ids.slice(1) },
+    { ids: [ids[1], ...ids.slice(1)] }, { ids: [ids[1], ids[0], ...ids.slice(2)] }]) {
+    writeFileSync(path, JSON.stringify({ ...index, ...bad }));
+    assert.throws(read);
+  }
+  writeFileSync(path, JSON.stringify(index));
+  assert.deepEqual(read().map(row => row.round), [12, 11, 10, 9, 8, 7]);
+  assert.equal(readFileSync(ledger, 'utf8'), legacy);
+  assert.equal(readFileSync(state, 'utf8'), rotation);
+  assert.throws(() => recentStudies(dir, { ...current, lastTo: 113 }));
+  for (const bad of [{ owner: next }, { generation: 2 }, { source: 'local' }, { status: 'failed' }, { to: 102 }]) {
+    writeFileSync(ledger, [JSON.stringify({ ...records[0], ...bad }), ...legacy.split('\n').slice(1)].join('\n'));
+    assert.throws(read);
+  }
+  writeFileSync(ledger, legacy + JSON.stringify(records[0]) + '\n');
+  assert.throws(read);
+  writeFileSync(ledger, records.map((row, i) => JSON.stringify(i === 6 ? { ...row, run: undefined } : row)).join('\n') + '\n');
+  assert.throws(read);
+  writeFileSync(ledger, original);
+  writeFileSync(path, '损坏的可选索引不影响完整账本');
+  assert.equal(read().length, 6);
+  writeFileSync(path, JSON.stringify(index));
+  writeFileSync(ledger, legacy);
+  writeFileSync(join(dir, ids[6] + '.json'), '{}');
+  assert.throws(read, /明细/);
+});
+
+test('离线焦点仅供当轮重试，迟到的更新和旧任不能覆盖新焦点，换轮后不继承', async t => {
+  const { dir, owner, next, act, begin } = setup(t);
+  const { send, posts } = endpoint();
+  const run = begin(), after = act(owner, 'status');
+  const focus = '核对采样时间';
+  await assert.rejects(publishResearch(dir, next, {}, send));
+  await assert.rejects(publishResearch(dir, next, { focus }, send));
+  await assert.rejects(publishResearch(dir, owner, { focus }, async () => { throw Error('offline'); }));
+  await publishResearch(dir, owner, {}, send);
+  assert.equal(posts[0].board.focus, focus);
+  assert.deepEqual(posts[0].board.rows, []);
+  await publishResearch(dir, owner, { after, focus: '晚到的开题' }, send);
+  assert.equal(posts.length, 1);
+  await assert.rejects(publishResearch(dir, owner, { focus: '旧焦点' }, async input => {
+    assert.equal(input, undefined);
+    await publishResearch(dir, owner, { focus: '核对新窗口' }, send);
+    return send();
+  }), /变化/);
+  assert.equal(posts.at(-1)!.board.focus, '核对新窗口');
+  await assert.rejects(publishResearch(dir, owner, {}, async () => {
+    act(owner, 'abort', run);
+    return send();
+  }), /变化/);
+  await assert.rejects(publishResearch(dir, owner, { after }, send));
+  await assert.rejects(publishResearch(dir, owner, { focus }, send));
+  await publishResearch(dir, next, {}, send);
+  assert.equal(posts.at(-1)!.board.phase, 'idle');
+  assert.equal(posts.at(-1)!.board.focus, null);
+  begin();
+  await publishResearch(dir, owner, {}, send);
+  assert.equal(posts.at(-1)!.board.phase, 'running');
+  assert.equal(posts.at(-1)!.board.focus, null);
+});
+
+test('测时声明仅取两字段，不能倒退、同刻冲突或混入额外内容', async t => {
+  const { dir, owner } = setup(t);
+  const { send, posts } = endpoint();
+  const path = join(dir, 'display-trial.json');
+  const trial = { at: 777, state: 'review' };
+  const sync = (value: unknown) => {
+    writeFileSync(path, JSON.stringify(value));
+    return publishResearch(dir, owner, {}, send);
+  };
+  await sync(trial);
+  assert.deepEqual(posts[0].board.trial, trial);
+  await sync({ at: 776, state: 'preparing' });
+  await assert.rejects(sync({ at: 777, state: 'flat' }));
+  await assert.rejects(sync({ at: 778, state: 'unknown' }));
+  await assert.rejects(sync({ ...trial, grant: '内部授权' }));
+  assert.equal(posts.length, 1);
+});
+
+test('不支持扩展、条件冲突和回读错位均停止，不重发或改账本', async t => {
+  const { dir, state, owner, begin } = setup(t);
+  const { send } = endpoint();
+  begin();
+  const original = readFileSync(state, 'utf8');
+  await assert.rejects(publishResearch(dir, owner, {}, async () => ({
+    generation: 91, data: Buffer.from(JSON.stringify({ schema: 1, version: 5, iteration: null })),
+  })));
+  let calls = 0;
+  await assert.rejects(publishResearch(dir, owner, {}, async input => {
+    calls++;
+    if (input) throw Error('409');
+    return send();
+  }), /409/);
+  assert.equal(calls, 2);
+  calls = 0;
+  await assert.rejects(publishResearch(dir, owner, {}, async () => {
+    calls++;
+    return send();
+  }), /回读/);
+  assert.equal(calls, 3);
+  assert.equal(readFileSync(state, 'utf8'), original);
+});
+
+test('CLI 在专网未配置时保留已落盘的轮次与原输出，status 不触发通知', t => {
+  const { owner, automationId, state } = setup(t);
+  const home = makeTempDir('lab-rounds-home-', t), dir = join(home, '.cache', 'xyz-io-lab');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'rotation.json'), readFileSync(state));
+  writeFileSync(join(dir, 'experiments.jsonl'), '');
+  const file = fileURLToPath(new URL('../tools/lab-rounds.ts', import.meta.url));
+  const cli = (...args: string[]) => {
+    const child = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', file, ...args], {
+      env: { HOME: home, USERPROFILE: home, CODEX_THREAD_ID: owner, SystemRoot: process.env.SystemRoot },
+      encoding: 'utf8', timeout: 10000,
+    });
+    assert.equal(child.status, 0);
+    assert.deepEqual(JSON.parse(child.stdout), JSON.parse(readFileSync(join(dir, 'rotation.json'), 'utf8')));
+    return { result: JSON.parse(child.stdout), message: child.stderr.trim() };
+  };
+  const start = cli('begin', automationId, '检查本轮采样');
+  assert.equal(start.message, '本地轮次已保存，研究进度未同步。');
+  assert.equal(JSON.parse(readFileSync(join(dir, 'display-focus.json'), 'utf8')).run, start.result.running);
+  const status = cli('status');
+  assert.deepEqual(status.result, start.result);
+  assert.equal(status.message, '');
+  assert.equal(cli('abort', start.result.running).result.running, null);
 });

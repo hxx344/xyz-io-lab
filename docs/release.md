@@ -1,9 +1,9 @@
-## 独立采集器 r6
+## 独立采集器 r7
 
-加入专网只读的单次测时密文取回。仅允许原先指定的专网设备访问固定路径。采集器不能解密报告，平台研究室与普通回放均不显示测时交易数据。保持九文件签名分发，行情采集与回放口径不变。
+平台研究室现在可以按任次展示当前课题、最近六轮的研究发现与下一步，并分开显示回放及单次测时声明。原有回放、历史归档和九文件更新通道保持兼容。
 
-- r5 原机从已签通道自动检查更新。旧仓 r4 仅需一次 [迁移](https://github.com/hxx344/xyz-io-lab/blob/main/docs/migration.md)。
-- 单次手动测时程序使用独立的 live-N 标签和制品。安装、升级或重启本采集器均不会启动该程序、导入签名钱包或交易。
-- 运行版以服务器回读为准。本机可运行 `npm run status`，升级前后分开统计时延和行情窗口。
+- r5、r6 由已签通道自动检查升级。旧仓 r4 先进行一次[迁移](https://github.com/hxx344/xyz-io-lab/blob/main/docs/migration.md)。
+- 仅在新版展示端主动请求时返回扩展。旧展示端继续获取原 v1 数据。原型不依赖平台交易进程，不新开端口。
+- 开始、阶段切换、结束和交接分别回传。断开连接不影响本机有效计数，重送相同事件不刷新时间。研究与更新程序都不加载下单程序。
 
-[安装与使用](https://github.com/hxx344/xyz-io-lab#readme) · [证据与回退](https://github.com/hxx344/xyz-io-lab/blob/main/docs/execution-latency.md)
+[进度回传](https://github.com/hxx344/xyz-io-lab/blob/main/docs/research-progress.md) · [安装与使用](https://github.com/hxx344/xyz-io-lab#readme)

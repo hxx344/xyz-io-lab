@@ -5,7 +5,7 @@ import { lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { LAB_SYMBOLS, PORT, tailAddress, type Round, type Stage, type Update } from '../src/reference-capture.ts';
+import { LAB_SYMBOLS, PORT, tailAddress, type ResearchUpdate, type Round, type Stage, type Update } from '../src/reference-capture.ts';
 import { MAX_RAW_BYTES, readSegment } from '../src/reference-spool.ts';
 import { sync } from './lab-sync.ts';
 import { windowReports } from './lab-window.ts';
@@ -26,13 +26,15 @@ export async function publishedVersion() {
 }
 
 // 与同步器一致，只直连指定设备。请求不携带本机代理、平台登录或更新凭据。
-async function exchange(host: string, input?: Update) {
+async function exchange(host: string, input?: Update | ResearchUpdate, research = false) {
   if (!tailAddress(host)) throw Error('专网主机无效');
   const body = input && Buffer.from(JSON.stringify(input));
-  const headers = { 'X-XYZ-Lab': '1', ...(body && { 'Content-Type': 'application/json', 'Content-Length': body.length }) };
+  const headers = { 'X-XYZ-Lab': '1', ...(research && { 'X-XYZ-Research': '1' }),
+    ...(body && { 'Content-Type': 'application/json', 'Content-Length': body.length }) };
+  const path = body ? (research ? '/v1/research' : '/v1/result') : '/v1/progress';
   return new Promise<{ data: Buffer; localReady: boolean; generation: number }>((resolve, reject) => {
-    const req = request({ host, port: PORT, agent: false, headers, signal: AbortSignal.timeout(15_000),
-      method: body ? 'POST' : 'GET', path: body ? '/v1/result' : '/v1/progress' }, res => {
+    const req = request({ host, port: PORT, agent: false, headers, signal: AbortSignal.timeout(research ? 2500 : 15_000),
+      method: body ? 'POST' : 'GET', path }, res => {
       if (res.statusCode !== 200) { res.destroy(); reject(Error('迭代摘要请求失败')); return; }
       const blocks: Buffer[] = [];
       let bytes = 0;
@@ -49,6 +51,10 @@ async function exchange(host: string, input?: Update) {
     req.on('error', reject);
     req.end(body);
   });
+}
+
+export function researchExchange(host: string, input?: ResearchUpdate) {
+  return exchange(host, input, true);
 }
 
 export async function getProgress(host = labHost()) {
