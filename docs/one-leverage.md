@@ -15,3 +15,9 @@
 改动限定在 `live/` 的 API 签名、公开信息、签名前后状态校验、单次账本、测时分类和临时进程，手动打包脚本、模拟夹具、相关用例及文档。Windows 原生独立签名向量、混合模式、请求额度、同批上限、超时、回读冲突、撤销、并发与崩溃覆盖。固定差异独立审查后，Ubuntu CI 实测隔离、导入次数、旧参数与新参数。单独核实 live-2 制品后才由管理员手动启用。
 
 [交易所账户设置](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#update-leverage) · [官方 SDK](https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/master/hyperliquid/exchange.py) · [签名约束](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/signing) · [请求预算](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits)
+
+## 发送与记录
+
+每条需设置的腿额外占用一个授权请求预算。每次先等双腿来源及到达均在 1050 毫秒内、错位不超过 1 秒，再读双侧账户。签名前和保存意图后均重新检查双腿新鲜度不超过 2 秒。程序启动至入场检查应少于 55 秒，代理有效期需留足 105 秒。第一腿已应答时，第二次账户查询同时核实第一腿。等待新报价或账户核实中断时仍尝试单独回读首盘。设置回读时长含客户端等待和核实时间，不能解释为撮合延迟。
+
+若需要重读盘口，`confirmed1x` 只表示最后一次入场检查实际核实的结果。原机因读数不匹配而停止时保存已观测的模式和杠杆。任何读数都不能证明未发送的委托或未来持仓状态。[独立复核记录](reviews/2026-12-13-one-leverage.md)
