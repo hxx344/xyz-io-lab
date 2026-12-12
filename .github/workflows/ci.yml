@@ -42,6 +42,21 @@ jobs:
           fi
           bash deploy/test-xyz-lab.sh
 
+  ladder:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+      - name: Check standalone installation in isolation
+        run: |
+          node tools/ladder-package.ts
+          bash -n dist/nvda-ladder.sh
+          bash deploy/test-ladder.sh
   one-shot:
     runs-on: ubuntu-24.04
     timeout-minutes: 5

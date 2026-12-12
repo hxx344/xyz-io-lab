@@ -27,6 +27,58 @@ function quote(s: Sample, maxAgeMs: number) {
 type Quote = NonNullable<ReturnType<typeof quote>>;
 type Signal = ReferenceEvent & { broken?: true };
 
+export type Bands = { open: number[]; close: number[] };
+type Tick = { at: number; edge: number };
+export type BandRow = { symbol: string; observedAt: number | null; sourceAt: number | null; samples: number;
+  sellXyz: number | null; buyXyz: number | null; bands: Bands | null };
+
+// 不平移零轴。开/平两方向都以实际卖腿价格除以买腿价格，正数表示可捕获的毛价差。
+export function spreads(xBid: number, xAsk: number, iBid: number, iAsk: number) {
+  if (![xBid,xAsk,iBid,iAsk].every(positive) || xAsk < xBid || iAsk < iBid) throw Error('无效盘口');
+  return { sellXyz: (xBid / iAsk - 1) * 10000, buyXyz: (iBid / xAsk - 1) * 10000 };
+}
+
+export function rollingBands(symbols: readonly string[]) {
+  const empty = (symbol: string): BandRow => ({ symbol, observedAt: null, sourceAt: null, samples: 0,
+    sellXyz: null, buyXyz: null, bands: null });
+  const pairs = symbols.map(symbol => ({ symbol, key: 'xyz:' + symbol + '|entropy:' + symbol,
+    samples: [] as Tick[], lastX: 0, lastI: 0, row: empty(symbol) }));
+  function record(event: Record<string, unknown>) {
+    if (event.kind === 'connect' || event.kind === 'disconnect' || (event.kind === 'gap' && !event.symbol)) {
+      for (const p of pairs) { p.samples.length = 0; p.row = empty(p.symbol); }
+      return;
+    }
+    const p = pairs.find(item => item.key === event.symbol);
+    if (p && event.kind === 'gap' && event.reason === 'l2_conflict') {
+      p.samples.length = 0; p.row = empty(p.symbol);
+    }
+    if (!p || event.kind !== 'sample') return;
+    const s = event as unknown as Sample;
+    const q = quote(s, 1999);
+    if (!q || q.at !== s.t || q.at !== event.observedAt || s.aAt !== s.aDepthAt || s.bAt !== s.bDepthAt ||
+      s.aAt <= p.lastX || s.bAt <= p.lastI || Math.abs(s.aAt - s.bAt) > 1000 ||
+      (p.row.observedAt !== null && q.at - p.row.observedAt < 1000)) return;
+    const { sellXyz, buyXyz } = spreads(q.aBid, q.aAsk, q.bBid, q.bAsk);
+    if (Math.max(Math.abs(sellXyz), Math.abs(buyXyz)) > 1000) return;
+    const points = p.samples;
+    if (points.length && q.at - points.at(-1)!.at > 60_000) points.length = 0;
+    while (points.length && points[0].at < q.at - HOUR) points.shift();
+    let bands: Bands | null = null;
+    if (points.length >= 30 && q.at - points[0].at >= 300_000 && q.at - points.at(-1)!.at <= 60_000) {
+      const sorted = points.map(t => t.edge).sort((a,b) => a - b);
+      const quantile = (pct: number) => sorted[Math.ceil(sorted.length * pct / 100) - 1];
+      const step = Math.max(5, Math.ceil(quantile(80) * 2.5));
+      bands = { open: [80,93,98].map((pct,i) => 8 + i + Math.ceil(quantile(pct) * 10) / 10),
+        close: [1,2,3].map(n => n * step / 10) };
+    }
+    p.row = { symbol: p.symbol, observedAt: q.at, sourceAt: q.oldest, samples: points.length, sellXyz, buyXyz, bands };
+    points.push({ at: q.at, edge: Math.max(0, sellXyz, buyXyz) });
+    p.lastX = s.aAt; p.lastI = s.bAt;
+  }
+  return { record, view: (now: number) => ({ schema: 1, at: now, pairs: pairs.map(p =>
+    p.row.observedAt !== null && (now < p.row.observedAt || now - p.row.observedAt > 60_000) ? empty(p.symbol) : p.row) }) };
+}
+
 function action(batch: ReferenceEvent[], qty: number, mode: ReplayInput['mode']) {
   const last = batch[batch.length - 1];
   const direction = Math.sign(last.after - last.before);

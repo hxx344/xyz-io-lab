@@ -467,9 +467,10 @@ function startComparison(clock: () => number, route: () => Router | undefined) {
 }
 
 /** 主连接只读采集。采样、断点、成交均保留本机收到消息的时刻，重连不能复用之前的半幅盘口。 */
-export function startStream(reference: string, emit: (row: Row) => void, onStuck?: () => void, onMetrics?: (metrics: Row) => void, compare = false): () => void {
-  if (!/^0x[0-9a-fA-F]{40}$/.test(reference)) throw new Error('公开地址无效');
-  const own = (v: unknown) => typeof v === 'string' && v.toLowerCase() === reference.toLowerCase();
+export function startStream(reference: string | null, emit: (row: Row) => void, onStuck?: () => void, onMetrics?: (metrics: Row) => void, compare = false): () => void {
+  if (reference !== null && !/^0x[0-9a-fA-F]{40}$/.test(reference)) throw new Error('公开地址无效');
+  const own = (v: unknown) => reference !== null && typeof v === 'string' && v.toLowerCase() === reference.toLowerCase();
+  const symbols = reference === null ? ['NVDA'] : SYMBOLS;
   const seen = new Set<string>();
   const lastSample = new Map<string, number>(), lastGap = new Map<string, Gap>(), newest = new Map<string, number>();
   const pending = new Map<string, Leg>();
@@ -580,7 +581,7 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
     const times = new Map<string, number>(), selected = new Set<string>(), lastL2 = new Map<string, number>();
     const switched = new Map<string, number>();
     let started = clock();
-    let opened = false, confirmed = false, firstFills = true, lastBook = started, lastPing = started;
+    let opened = false, confirmed = reference === null, firstFills = true, lastBook = started, lastPing = started;
 
     // 只清半边与巡检时间，已送入正式采样的源时间和采样限频跨切换、跨重连保留。
     function select(s: string, source: Source, now: number, reason: string) {
@@ -690,8 +691,9 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
       opened = true;
       trial?.reset();
       started = lastBook = lastPing = clock();
-      const subscriptions = [{ type: 'userFills', user: reference, aggregateByTime: false }, { type: 'orderUpdates', user: reference },
-        ...Array.from(COINS, coin => ({ type: 'l2Book', coin }))];
+      const subscriptions = [...(reference === null ? [] : [{ type: 'userFills', user: reference, aggregateByTime: false },
+        { type: 'orderUpdates', user: reference }]),
+        ...symbols.flatMap(s => ['xyz:', 'io:'].map(prefix => ({ type: 'l2Book', coin: prefix + s })))];
       try { for (const subscription of subscriptions) ws.send(JSON.stringify({ method: 'subscribe', subscription })); }
       catch { disconnect('subscribe'); return; }
       emit({ kind: 'connect', observedAt: lastBook });
@@ -710,6 +712,7 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
         update(data, now, mono);
       }
       if (msg.channel === 'error') gap('', 'subscription', now);
+      if (reference === null) return;
       if (msg.channel === 'subscriptionResponse') {
         const sub = record(data?.subscription);
         if (sub?.type === 'userFills' && own(sub.user)) confirmed = true;
@@ -761,7 +764,7 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
       }
       if (now - started < TTL_MS) return;
       trial?.pulse(now);
-      for (const s of SYMBOLS) {
+      for (const s of symbols) {
         const a = times.get('xyz:' + s) ?? null, b = times.get('io:' + s) ?? null;
         // 切换已记录缺口。首幅双腿可能跨越巡检时点，不能提前丢掉刚收到的一腿。
         if ((!a || !b) && now - (switched.get(s) ?? -Infinity) < TTL_MS) continue;

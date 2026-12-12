@@ -1,13 +1,14 @@
 import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createServer, get, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { isIPv4 } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { pipeline } from 'node:stream';
 import { setImmediate as yieldToStream } from 'node:timers/promises';
 import { SEGMENT, openSpool, segmentReader } from './reference-spool.ts';
 import { startStream } from './reference-stream.ts';
+import { rollingBands } from './reference-replay.ts';
 import { readTimingFills, timingFills, timingMatch, type TimingRow } from './reference-observe.ts';
 import type { InfoRequest } from './reference-history.ts';
 
@@ -342,7 +343,9 @@ function publicStream(stats: Record<string, unknown> | undefined) {
 export function progressState(dir: string, version: number, reader: Reader, metrics?: () => Record<string, unknown> | undefined) {
   const startedAt = Date.now(), store = storeProgress(dir, reader, version);
   const research = storeResearch(dir, reader, version, store);
+  const bands = rollingBands(LAB_SYMBOLS);
   return {
+    bands,
     generation: store.generation, update: store.update, updateResearch: research.update,
     view(extended = false) {
       const { spool } = reader.index();
@@ -355,7 +358,8 @@ export function progressState(dir: string, version: number, reader: Reader, metr
 type Progress = ReturnType<typeof progressState>;
 
 function sendProgress(req: IncomingMessage, res: ServerResponse, progress: Progress) {
-  const body = JSON.stringify(progress.view(req.headers['x-xyz-research'] === '1'));
+  const body = JSON.stringify(req.url === '/v1/bands' ? progress.bands.view(Date.now()) :
+    progress.view(req.headers['x-xyz-research'] === '1'));
   if (Buffer.byteLength(body) > VIEW_LIMIT) throw Error('摘要超长');
   res.setHeader('Content-Type', 'application/json');
   res.end(body);
@@ -396,7 +400,8 @@ function authorized(req: IncomingMessage, local: string, remote: string, port: n
 // 平台取摘要的独立回环监听。绝不复用可读取原始分片或回传结果的处理器。
 export function progressServer(progress: Progress) {
   return limitedServer((req, res) => {
-    if (!authorized(req, LOCAL, LOCAL, PROGRESS_PORT) || req.method !== 'GET' || req.url !== '/v1/progress') {
+    if (!authorized(req, LOCAL, LOCAL, PROGRESS_PORT) || req.method !== 'GET' ||
+      (req.url !== '/v1/progress' && req.url !== '/v1/bands')) {
       res.writeHead(403).end(); return;
     }
     res.setHeader('Cache-Control', 'no-store');
@@ -486,6 +491,125 @@ export function timingReply(dir: string, version: number, match: string, context
   return { state: 'available', at: anchor.at, rows: prior.rows };
 }
 
+// 严格投影。意外字段和不完整回报整份丢弃，不能转发未知字符串或凭据。
+export function publicExecution(value: unknown, now: number) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const r = value as Record<string, unknown>;
+  const at = r.at;
+  const amount = (v: unknown) => v === null || typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 1e7;
+  const time = (v: unknown) => v === null || typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v <= now;
+  const band = (v: unknown) => Array.isArray(v) && v.length === 3 && v.every(x => typeof x === 'number' && x > 0 && x <= 1100);
+  if (r.schema !== 1 || typeof at !== 'number' || !time(at) || now - at > 5000 || r.symbol !== 'NVDA' ||
+    !['waiting','watching','holding','checking','halted','attention'].some(s => s === r.state) ||
+    !['checking','stale','ready','authorization','settlement','limit','unknown','quota','paused','warming','blocked',
+      'loss','partial','uncertain'].some(s => s === r.reason) ||
+    ![null,'open','close','reduce'].some(s => s === r.lastAction) || ![null,'sellXyz','buyXyz'].some(s => s === r.side) ||
+    ![null,0,1,2,3].some(s => s === r.layers) || !time(r.lastAt) || !time(r.checkedAt) ||
+    typeof r.cycles !== 'number' || !Number.isSafeInteger(r.cycles) || r.cycles < 0 || r.cycles > 1e7 || r.receivedUsdc !== null ||
+    ![r.xyzQty,r.ioQty,r.cashUsdc,r.feeUsdc,r.fundingUsdc,r.expectedRebateUsdc,r.selfUsdc,r.referralUsdc].every(amount)) return null;
+  const b = r.bands as Record<string,unknown> | null;
+  if (b !== null && (!b || !band(b.open) || !band(b.close) || Object.keys(b).length !== 2)) return null;
+  const projected = { schema: 1, at, symbol: 'NVDA', state: r.state, reason: r.reason, checkedAt: r.checkedAt,
+    side: r.side, layers: r.layers, bands: b, cycles: r.cycles, xyzQty: r.xyzQty, ioQty: r.ioQty,
+    cashUsdc: r.cashUsdc, feeUsdc: r.feeUsdc, fundingUsdc: r.fundingUsdc, expectedRebateUsdc: r.expectedRebateUsdc,
+    selfUsdc: r.selfUsdc, referralUsdc: r.referralUsdc, receivedUsdc: null, lastAction: r.lastAction, lastAt: r.lastAt };
+  return Object.keys(r).length === Object.keys(projected).length ? projected : null;
+}
+async function readExecution() {
+  const res = await new Promise<IncomingMessage>((resolve, reject) => {
+    const req = get({ hostname: '127.0.0.1', port: 18745, path: '/v1/ladder', agent: false, maxHeaderSize: 4096,
+      signal: AbortSignal.timeout(600), headers: { 'X-XYZ-Lab': '1' } }, resolve);
+    req.on('error', reject);
+    req.on('upgrade', (_, socket) => { socket.destroy(); reject(Error('invalid')); });
+  });
+  if (res.statusCode !== 200 || res.headers['content-type'] !== 'application/json') { res.destroy(); return null; }
+  let body = '';
+  for await (const chunk of res) {
+    body += chunk;
+    if (body.length > 2048) { res.destroy(); return null; }
+  }
+  return res.complete ? publicExecution(JSON.parse(body), Date.now()) : null;
+}
+
+export function monitorPage(nonce: string) {
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>XYZ–IO · 三档价差</title>
+<style nonce="@nonce">
+*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#172836;font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1150px;margin:auto;padding:30px 26px}header,.line{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+header{margin-bottom:24px}h1,h2,p{margin:0}h1{font-size:23px;letter-spacing:-.6px}h2{font-size:17px}
+mark{background:#126156;color:#fff;border-radius:5px;padding:3px 8px;margin-right:10px;font:600 16px monospace}
+small,p,header span{color:#526573;font-size:13px}.panel{background:white;border:1px solid #d9e1e6;border-radius:12px;margin-bottom:18px;padding:20px 24px}
+#status{background:#f3f6f8;border-radius:20px;font-size:14px;padding:5px 12px;color:#486579;font-weight:600}
+#status.ok{color:#06705c;background:#daf6ec}#status.warn{color:#994800;background:#fff0d7}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:20px;margin:19px 0 14px}
+b{display:block;font-size:22px;font-weight:600;letter-spacing:-.4px;margin-top:4px;overflow-wrap:anywhere}
+.pos{color:#047363}.neg{color:#b53828}#event{border-top:1px solid #e6ebef;padding-top:12px}
+#targets{color:#1d3849;font-weight:600;margin-top:8px}
+table{border-spacing:0;width:100%;font-size:14px;white-space:nowrap;text-align:right}
+td,th{padding:11px 8px;border-bottom:1px solid #e8eef1}th{font-size:12px;font-weight:500;color:#4c6474;background:#f4f7f9}
+td:first-child,th:first-child{text-align:left;font-weight:650;padding-left:12px}
+td:first-child{position:sticky;left:0;background:white}tr:first-child td{background:#edf8f5}
+tr:last-child td{border:none}.wrap{overflow:auto;margin:15px 0 8px}.old{color:#8a5b22}.hint{font-size:12px}#income{margin:8px 0}
+@media(max-width:760px){main{padding:16px 10px}header{margin:0 4px 14px}h1{font-size:19px}.panel{padding:15px 13px}.grid{grid-template-columns:1fr 1fr;gap:14px 8px}b{font-size:18px}table{font-size:13px}th,td{padding:10px 6px}#status{font-size:12px}header span{font-size:12px}}
+</style></head><body><main>
+<header><h1><mark>XYZ / IO</mark>三档价差</h1><span id="clock">连接原型机…</span></header>
+<section class="panel"><div class="line"><h2>NVDA　实盘</h2><span id="status" role="status">正在核对</span></div>
+<p id="targets">等待执行器回报</p>
+<div class="grid">
+<div><small>当前持仓档数</small><b id="layers">—</b></div>
+<div><small>XYZ / IO 净数量</small><b id="qty">—</b></div>
+<div><small>已实现现金 · USDC</small><b id="cash">—</b></div>
+<div><small>已完成往返</small><b id="cycles">—</b></div>
+</div><p id="income"></p><p id="event">仓位和盈亏未知</p>
+<p class="hint">每档每腿上限 12 USDC · 三档单侧上限 36 · 累计现金亏损 1 停新 · 预计返还不计入现金</p>
+</section>
+<section class="panel"><div class="line"><h2>滚动价差带</h2><small>近 1 小时 · 单位 bp · 仅 NVDA 参与实盘</small></div>
+<div class="wrap"><table><thead><tr><th>品种</th><th>卖 XYZ</th><th>买 XYZ</th><th>开仓 1 / 2 / 3</th><th>过零平仓 1 / 2 / 3</th><th>样本</th><th>行情年龄</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p>按 1,000 美元深度，另一腿同步反向。开仓后锁定本轮档位，反向价差达到对应平仓值时逐档减少。</p>
+<p class="hint">独立采集估计，执行器按自己的行情复核。至少 30 组并跨 5 分钟才定档。行情满 2 秒隐藏报价，缺失值以 — 表示。</p>
+</section></main>
+<script nonce="@nonce">
+const el=id=>document.getElementById(id), put=(id,s)=>{el(id).textContent=s};
+const n=(v,d=8)=>v==null?'—':v.toLocaleString('en-US',{maximumFractionDigits:d});
+const time=t=>t?new Date(t+28800000).toISOString().slice(5,19).replace('T',' '):'—';
+const bands=v=>v?v.map(x=>x.toFixed(1)).join(' / '):'积累中';
+const states={waiting:'等待',watching:'等待开仓',holding:'持仓中',checking:'核账中',halted:'已停新',attention:'需核查'};
+const causes={checking:'核账中',authorization:'等待钱包授权',warming:'积累样本',stale:'等待新报价',settlement:'损益待核',limit:'额度或金额受限',unknown:'成交待核',quota:'请求额度不足',paused:'手动停新',blocked:'账户或服务检查未通过',loss:'达到现金停开线',partial:'部分成交或持仓异常',uncertain:'回报曾中断'};
+const actions={open:'开仓',close:'平仓',reduce:'异常减仓'};
+function draw(data){
+  const l=data?.live, msg=l&&causes[l.reason];
+  put('clock',data?'采集 r'+data.version+'　北京时间 '+time(data.at):'连接中断，已隐藏旧数据');
+  put('status',l?states[l.state]+(msg&&msg!==states[l.state]?' · '+msg:''):'执行器未连接');
+  el('status').className=!l||['attention','halted'].includes(l.state)?'warn':l.reason==='ready'?'ok':'';
+  put('targets',l?(l.side?(l.side==='sellXyz'?'空 XYZ / 多 IO':'多 XYZ / 空 IO')+' · 本轮锁定':'执行器估计')+'　开 '+bands(l.bands?.open)+'　平 '+bands(l.bands?.close)+' bp':'仓位和盈亏未知');
+  put('layers',l?.layers==null?'—':l.layers+' / 3');
+  put('qty',l?.xyzQty==null?'—':n(l.xyzQty)+' / '+n(l.ioQty));
+  put('cycles',n(l?.cycles));put('cash',n(l?.cashUsdc));el('cash').className=l?.cashUsdc>0?'pos':l?.cashUsdc<0?'neg':'';
+  put('income',l?'手续费 '+n(l.feeUsdc)+'　资金费 '+n(l.fundingUsdc)+'　预计返还 '+n(l.expectedRebateUsdc,9)+'（自返 '+n(l.selfUsdc,9)+'，推荐 '+n(l.referralUsdc,9)+'）　实收未知':'');
+  put('event',l?'核账 '+time(l.checkedAt)+'　最近委托 '+(l.lastAction?actions[l.lastAction]+' '+time(l.lastAt):'暂无'):'尚未取得独立执行器回报');
+  const list=el('rows');list.replaceChildren();
+  for(const p of data?.pairs??[]){
+    const age=p.sourceAt==null?null:data.at-p.sourceAt, fresh=age!==null&&age>=0&&age<2000;
+    const tr=list.insertRow();
+    const values=[p.symbol,fresh?n(p.sellXyz,2):'—',fresh?n(p.buyXyz,2):'—',bands(p.bands?.open),bands(p.bands?.close),n(p.samples),age==null?'缺失':(age/1000).toFixed(1)+' 秒'+(fresh?'':' · 过期')];
+    values.forEach((v,i)=>{const c=tr.insertCell();c.textContent=v;if(!fresh&&i===6)c.className='old';if(fresh&&(i===1||i===2)&&Number(v)>0)c.className='pos'});
+  }
+  if(!list.rows.length){const c=list.insertRow().insertCell();c.colSpan=7;c.textContent='等待采集连接'}
+}
+let timer,seq=0;
+async function refresh(){
+  const id=++seq; clearTimeout(timer); if(document.hidden){draw(null);return}
+  try{
+    const res=await fetch('/v1/monitor',{headers:{'X-XYZ-Lab':'1'},cache:'no-store',redirect:'error',signal:AbortSignal.timeout(2400)});
+    if(!res.ok)throw Error();const data=await res.json();if(id===seq)draw(data);
+  }catch{if(id===seq)draw(null)}
+  if(id===seq)timer=setTimeout(refresh,1500);
+}
+document.addEventListener('visibilitychange',refresh);refresh();
+</script></body></html>`.replaceAll('@nonce',nonce);
+}
+
 // 只接受指定设备直接发来的请求，不信任转发头。没有配置时不开端口。
 export function exportServer(dir: string, version: number, host: string, peer: string,
   reader = segmentReader(dir), metrics?: () => Record<string, unknown> | undefined,
@@ -494,6 +618,14 @@ export function exportServer(dir: string, version: number, host: string, peer: s
   return limitedServer((req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (req.method === 'GET' && req.url === '/monitor' && req.socket.localAddress === host &&
+      req.socket.remoteAddress === peer && req.headers.host === host + ':' + PORT && req.headers.origin === undefined) {
+      const nonce = randomBytes(20).toString('base64');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; script-src 'nonce-" + nonce + "'; style-src 'nonce-" + nonce + "'");
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.end(monitorPage(nonce)); return;
+    }
     if (!authorized(req, host, peer, PORT)) { res.writeHead(403).end(); return; }
     if (req.method === 'POST' && (req.url === '/v1/result' || req.url === '/v1/research')) {
       void receiveProgress(req, res, progress); return;
@@ -501,10 +633,15 @@ export function exportServer(dir: string, version: number, host: string, peer: s
     if (req.method !== 'GET') { res.writeHead(403).end(); return; }
     try {
       if (!req.url || req.url.length > MAX_PATH) { res.writeHead(404).end(); return; }
-      if (req.url === '/v1/progress') {
+      if (req.url === '/v1/progress' || req.url === '/v1/bands') {
         res.setHeader('X-XYZ-Local', localReady() ? '1' : '0');
         res.setHeader('X-XYZ-Generation', progress.generation);
         try { sendProgress(req, res, progress); } catch { res.writeHead(503).end(); }
+      } else if (req.url === '/v1/monitor') {
+        res.setHeader('Content-Type', 'application/json');
+        void readExecution().catch(() => null).then(live => {
+          if (!res.destroyed) res.end(JSON.stringify({ version, ...progress.bands.view(Date.now()), live }));
+        });
       } else if (req.url === '/v1/timing') {
         res.setHeader('Content-Type', 'application/octet-stream');
         res.end(timingBox());
@@ -586,7 +723,10 @@ export function startCapture(dir: string, version: number, onSampleSealed?: () =
   }
   let stop: () => void;
   try {
-    stop = startStream(reference, row => spool.write(row), () => process.kill(process.pid, 'SIGTERM'),
+    stop = startStream(reference, row => {
+      spool.write(row);
+      progress?.bands.record(row);
+    }, () => process.kill(process.pid, 'SIGTERM'),
       peer ? metrics => { latest = metrics; } : undefined, true);
   } catch (err) { spool.close(); throw err; }
   const timer = peer ? setInterval(serve, 30_000) : undefined;

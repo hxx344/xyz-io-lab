@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict';
+import test, { type TestContext } from 'node:test';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { engine, type Driver } from '../ladder/engine.ts';
+import { journal } from '../ladder/store.ts';
+import { amounts, settle } from '../ladder/accounting.ts';
+import { signedOrders } from '../live/sign.ts';
+import { formatUnits, parseUnits, type Dex } from '../live/sizing.ts';
+import type { Proof } from '../live/reconcile.ts';
+import { rollingBands, type BandRow } from '../src/reference-replay.ts';
+import { publicExecution } from '../src/reference-capture.ts';
+import { ladderPackage } from '../tools/ladder-package.ts';
+import { simulator } from './helpers/live-sim.ts';
+
+test('三档按同品种过去的样本估计，当前尖峰、重发、断线及已撤回的深度不参与', () => {
+  const bank = rollingBands(['NVDA','MU']);
+  const row = (t: number, x = 100) => ({
+    kind:'sample', symbol:'xyz:NVDA|entropy:NVDA', observedAt:t, t, receivedAt:t, ratio:1,
+    aAt:t-200, aDepthAt:t-200, bAt:t-100, bDepthAt:t-100,
+    aBid0:x,aBid1k:x,aAsk0:x+0.01,aAsk1k:x+0.01,bBid0:99.99,bBid1k:99.99,bAsk0:100,bAsk1k:100,
+  });
+  for (let i=1;i<=30;i++) { bank.record(row(10000*i)); bank.record(row(10000*i)); }
+  assert.equal(bank.view(300000).pairs[0].bands,null);
+  bank.record(row(310000,101));
+  const current = bank.view(310000).pairs[0];
+  assert.equal(current.samples,30);
+  assert.deepEqual(current.bands,{open:[8,9,10],close:[0.5,1,1.5]});
+  assert.ok(current.sellXyz! > 99);
+  assert.equal(bank.view(310000).pairs[1].samples,0);
+  bank.record({ ...row(320000), aAt:310000 });
+  assert.equal(bank.view(320000).pairs[0].observedAt,310000);
+  bank.record({ kind:'gap', symbol:row(1).symbol, reason:'l2_conflict' });
+  assert.equal(bank.view(320000).pairs[0].bands,null);
+  bank.record(row(330000));
+  bank.record({kind:'disconnect'});
+  assert.equal(bank.view(330000).pairs[0].observedAt,null);
+});
+function setup(t: TestContext) {
+  const sim = simulator(t), { key, transport } = sim.args();
+  const clock = Date.now;
+  let now = 1_800_000_900_000;
+  Date.now = () => now;
+  t.after(() => { Date.now = clock; });
+  const log = journal(sim.dir,'synthetic');
+  log.init();
+  const flags = { paused:false, flip:false, stopped:true, stale:false };
+  const api: Driver = {
+    user: sim.user, verify: async () => now + 1e7, pause: () => flags.paused,
+    guard() { if (!flags.stopped) throw Error('OLD_WRITER'); },
+    sign: g => signedOrders(g.orders,g.nonce,g.expiresAfter,key),
+    save: log.save,
+    venue: {
+      ...transport, feed:{pushes:[],ready:()=>false,polluted:()=>false,book:()=>undefined},
+      info: async q => {
+        const out = await transport.info(q);
+        if (q.type !== 'userFillsByTime') return out;
+        return (out as {time:number}[]).filter(f => f.time >= Number(q.startTime));
+      },
+      async exchange(payload, seq) {
+        if (log.read().cycle?.intent.groups.at(-1)?.nonce !== now) throw Error('missing intent');
+        return transport.exchange(payload,seq);
+      },
+      async snapshot(d: Dex) {
+        const p = (d === 'xyz') === flags.flip ? 121 : 120;
+        return { stamp:{at:now,us:1}, data:{ time:now-(flags.stale?2500:50),at:now,bid:String(p),ask:String(p+0.1),bidSize:'20',askSize:'20' } };
+      },
+    },
+  };
+  let instance = engine(log.read(),api);
+  const start = { open:[8,11,15], close:[1,2,3] };
+  function row(edge: number, bands = start): BandRow {
+    return { symbol:'NVDA',observedAt:now,sourceAt:now-50,samples:100,
+      sellXyz:-edge,buyXyz:edge,bands };
+  }
+  async function tick(edge: number, bands = start, dt = 1500) {
+    now += dt;
+    flags.flip = edge < 0;
+    const r = row(edge,bands);
+    await instance.step(r);
+    return instance.view(r);
+  }
+  return { sim, tick, log, api, flags, restart: () => { instance = engine(log.read(),api); } };
+}
+
+test('实签合成交易逐档加仓、穿零逐档减仓、重启恢复且下一轮可反向', async t => {
+  const { tick, sim, restart, log } = setup(t);
+  assert.equal((await tick(7.99)).layers,0);
+  assert.equal((await tick(18)).layers,1);
+  restart();
+  assert.equal((await tick(10)).layers,1);
+  assert.equal((await tick(11)).layers,2);
+  assert.equal((await tick(15)).layers,3);
+  assert.equal((await tick(50)).layers,3);
+  assert.equal((await tick(-0.99)).layers,3);
+  const moving = {open:[40,50,60],close:[5,6,7]};
+  assert.equal((await tick(-1,moving)).layers,2);
+  assert.equal((await tick(17)).layers,2);
+  assert.equal((await tick(-2)).layers,1);
+  const close = await tick(-3);
+  assert.equal(close.layers,0);
+  assert.equal(close.cycles,1);
+  assert.equal(close.feeUsdc,0.024);
+  assert.equal(close.expectedRebateUsdc,0.0156);
+  assert.equal(close.receivedUsdc,null);
+  assert.equal(close.cashUsdc,Number(formatUnits(sim.fills.reduce((v,f) => v+parseUnits(f.closedPnl)-parseUnits(f.fee),0n))));
+  assert.deepEqual(publicExecution(close,Date.now()),close);
+  assert.equal(publicExecution({...close,account:sim.user},Date.now()),null);
+  assert.equal(publicExecution(close,Date.now()+5001),null);
+  assert.equal(log.read().cycle,null);
+  assert.equal(sim.orders().length,6);
+  for (const [i,orders] of sim.orders().entries()) {
+    assert.equal(orders.length,2);
+    assert.equal(orders[0].s,orders[1].s);
+    assert.notEqual(orders[0].b,orders[1].b);
+    assert.ok(orders.every(o => o.r === (i>=3) && o.t.limit.tif === 'Ioc'));
+    if (i<3) assert.ok(orders.every(o => Number(o.s)*Number(o.p)<=12));
+  }
+  restart();
+  assert.equal((await tick(-10,undefined,7000)).side,'sellXyz');
+  assert.equal(sim.changes.length,0);
+});
+for (const mode of ['one','partial'] as const) test(mode+' 只减已证实敞口，归零仍锁定停新', async t => {
+  const { sim,tick,restart,log } = setup(t);
+  sim.state.mode = mode;
+  assert.equal((await tick(20)).state,'attention');
+  restart();
+  const final = await tick(0);
+  assert.equal(final.xyzQty,0);
+  assert.equal(final.ioQty,0);
+  assert.equal(log.read().stop,'partial');
+  assert.ok(sim.orders()[1].every(o => o.r));
+  assert.equal(sim.orders()[1].length,mode==='one'?1:2);
+  await tick(20,undefined,8000);
+  assert.equal(sim.calls.length,2);
+});
+test('未知响应重启不重发，缺证时不接管，后续只允许已确认的正常减仓', async t => {
+  const {sim,tick,restart} = setup(t);
+  sim.state.loseAck = sim.state.unknown = true;
+  assert.equal((await tick(12)).xyzQty,null);
+  restart();
+  await tick(-4);
+  assert.equal(sim.calls.length,1);
+  sim.state.loseAck = sim.state.unknown = false;
+  assert.equal((await tick(20)).layers,1);
+  assert.equal((await tick(-2)).layers,0);
+  assert.equal(sim.calls.length,2);
+});
+test('手动停新、过期、非独占、累计越线和损坏账本均不允许加仓', async t => {
+  const {sim,tick,flags,restart,log} = setup(t);
+  flags.paused = true; await tick(20); flags.paused = false;
+  flags.stopped = false; await tick(20); flags.stopped = true;
+  flags.stale = true; await tick(20); flags.stale = false;
+  sim.state.leverage=2; await tick(20); sim.state.leverage=1;
+  assert.equal(sim.calls.length,0);
+  sim.state.loss = true;
+  const r = await tick(20);
+  assert.equal(r.cashUsdc,-1.2);
+  assert.equal(r.reason,'loss');
+  restart(); await tick(20);
+  assert.equal(sim.calls.length,1);
+  await tick(-1);
+  assert.ok(sim.orders()[1].every(o => o.r));
+  assert.throws(() => journal(sim.dir,'new-account').read());
+  assert.throws(log.init);
+  writeFileSync(join(sim.dir,'state.json'),'{}');
+  assert.throws(restart);
+});
+test('跨整点核实两盘资金费，不猜测缺失的结算，返还仅为估计', async () => {
+  const a=3600000;
+  const p = {flat:false,evidence:{orders:[{rows:[{coin:'xyz:NVDA',time:a-100,side:'B',sz:'0.1'},
+    {coin:'io:NVDA',time:a-100,side:'A',sz:'0.1'}]}]}} as Proof;
+  const paid = ['xyz','io'].map((d,i) => ({time:a+1,delta:{type:'funding',coin:d+':NVDA',szi:i?'-0.1':'0.1',usdc:i?'-0.1':'0.02'}}));
+  assert.equal(await settle(async()=>paid,'test',p,a+10),-8000000n);
+  await assert.rejects(settle(async()=>paid.slice(1),'test',p,a+10));
+  await assert.rejects(settle(async()=>paid.concat(paid),'test',p,a+10));
+  assert.equal(amounts(null).cashUsdc,null);
+});
+test('单独发行，不包含旧导入、旧账本、自动更新和实测入口', () => {
+  const {script} = ladderPackage();
+  assert.doesNotMatch(script,/live-keys\.json|openImport\(|nvda-one\.sh|lab-update\.ts|--capture/);
+  assert.match(script,/--activate-nvda-12x3/);
+});

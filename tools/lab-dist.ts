@@ -4,6 +4,7 @@ import { writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { BRANCH, files, manifest } from './lab-update.ts';
 import { build, output, verifyArtifacts } from './lab-build.ts';
+import { ladderPackage } from './ladder-package.ts';
 
 const git = (...args: string[]) => execFileSync('git', args, { encoding: 'utf8', windowsHide: true, timeout: 30_000 }).trimEnd();
 
@@ -23,7 +24,7 @@ function packageRelease(tag: string) {
     const archive = execFileSync('git', ['archive', '--format=tar.gz', '--prefix=xyz-io-lab-' + tag + '/', commit, '--',
       ...files.map(file => 'src/' + file)], { windowsHide: true, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
     const assets: Record<string, Buffer | string> = { 'channel.json': raw, 'install.sh': pack.script,
-      ['xyz-io-lab-' + tag + '.tar.gz']: archive };
+      'nvda-ladder.sh': ladderPackage(path => read(commit, path)).script, ['xyz-io-lab-' + tag + '.tar.gz']: archive };
     const sums = Object.entries(assets).map(([name, data]) => {
       writeFileSync('dist/' + name, data);
       return createHash('sha256').update(data).digest('hex') + '  ' + name;

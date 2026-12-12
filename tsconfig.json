@@ -20,6 +20,7 @@
   "include": [
     "src",
     "live",
+    "ladder",
     "tools",
     "test"
   ]

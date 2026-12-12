@@ -1,7 +1,7 @@
-## 独立采集器 r10
+## XYZ–IO Lab r11
 
-七个标的逐对核验增量盘口。启动时用快照，两条腿各有至少三次相同源毫秒的增量盘口与快照完全吻合，且同期可用配对增加，才改用增量。旧连接继续独立核对，过期时可用新快照接管。
+新增七个品种的滚动价差带和原型专网看板。指定取数电脑在采集地址访问 `/monitor`。自动更新依然只更新九个只读文件。
 
-- 保留双腿同源、最老一腿不足两秒、相差不超过一秒和千美元深度要求。断线后重新核验，冲突停用该标的增量并标记受影响的样本区间。
-- 正式样本新增 `bookSource`，用 `npm run sync -- --comparison` 查看每个标的候选数量和实际采用来源。沿用已有签名更新通道。
-- [切换条件与回退](https://github.com/hxx344/xyz-io-lab/blob/r10/docs/l2.md) · [使用说明](https://github.com/hxx344/xyz-io-lab#readme)
+- 独立附件 `nvda-ladder.sh` 仅供原机管理员单独安装。交易需要独立钱包授权和空仓检查。首次授权后，符合条件即自动实盘交易。
+- 首版 NVDA 双向三档，每档每腿上限 12 USDC，单侧累计开仓上限 36 USDC，现金累计亏损达到 1 USDC 停新。异常或单腿时可能仍有敞口。
+- [运行、限制与回退](https://github.com/hxx344/xyz-io-lab/blob/r11/docs/ladder.md) · [完整说明](https://github.com/hxx344/xyz-io-lab#readme)

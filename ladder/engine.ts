@@ -1,0 +1,199 @@
+import { randomBytes } from 'node:crypto';
+import { both, check, dexes, parallel, Trace, type Group } from '../live/common.ts';
+import { books, freshPair, type Transport, type Sample } from '../live/network.ts';
+import { inspect, receipts, type Proof } from '../live/reconcile.ts';
+import { formatUnits, parseUnits, planExit, type Market, type Pair, type Planned } from '../live/sizing.ts';
+import { availability, markets, positions, quiet, sameMarkets } from '../live/venue.ts';
+import type { BandRow } from '../src/reference-replay.ts';
+import { accountTotals, amounts, cash, settle, type Totals } from './accounting.ts';
+import { decide, eligible, levels, prepare, type Signal } from './strategy.ts';
+import type { State } from './store.ts';
+
+export interface Driver {
+  user: string;
+  venue: Transport & { snapshot: (d: 'io' | 'xyz') => Promise<Sample> };
+  verify: () => Promise<number>;
+  guard: () => void;
+  sign: (g: Group) => object;
+  save: (s: State) => void;
+  pause: () => boolean;
+}
+const stopLine = -parseUnits('1');
+export function engine(s: State, api: Driver) {
+  const { venue: t, user } = api;
+  let totals: Totals | null = null, proof: Proof | undefined, checked = 0, inspected = 0;
+  let busy = false, lastFrame = 0, expiry = 0, pending = !!s.cycle, failures = 0;
+  let reason = 'checking', paused = false;
+  function save() {
+    // 写盘异常不可在内存状态上继续下单。
+    try { api.save(s); } catch { throw Error('JOURNAL_FAILED'); }
+  }
+  async function verify() {
+    if (expiry - Date.now() < 120000 || Date.now() - inspected >= 60000) {
+      expiry = await api.verify();
+      inspected = Date.now();
+    }
+    check(expiry > Date.now() + 120000, 'AGENT_EXPIRING');
+  }
+  async function reconcile() {
+    checked = 0;
+    proof = undefined;
+    totals = null;
+    const cycle = s.cycle;
+    if (!cycle) {
+      await positions(t.info, user, Date.now, true);
+      totals = s.total;
+    } else {
+      const intent = cycle.intent;
+      let p: Proof;
+      try { p = await inspect(intent, t, user, new Trace()); }
+      finally { save(); }
+      if (!p.proven) {
+        if (++failures >= 3 && !s.stop) { s.stop = 'uncertain'; save(); }
+        reason = 'unknown';
+        return;
+      }
+      failures = 0;
+      pending = false;
+      const partial = p.evidence.orders.some(o => {
+        const item = intent.groups.flatMap(g => g.orders).find(i => i.cloid === o.cloid)!;
+        return o.status?.qty !== parseUnits(item.size) ||
+          (!item.reduceOnly && o.rows.reduce((v,f) => v + parseUnits(f.sz)*parseUnits(f.px), 0n) > 12n * 10n**16n);
+      });
+      if (p.fills && (partial || p.overCap || p.net.xyz !== -p.net.io)) {
+        s.stop = 'partial';
+        intent.halt = true;
+        save();
+      }
+      proof = p;
+      const funding = await settle(t.info, user, p, Date.now()).catch(() => null);
+      if (funding !== null && (!p.flat || p.accounting)) {
+        totals = accountTotals(s.total, p, funding);
+        if (cash(totals) <= stopLine) s.stop ??= 'loss';
+        if (p.flat) {
+          if (p.fills) s.cycles++;
+          s.total = totals;
+          s.cycle = null;
+        }
+      }
+      save();
+    }
+    checked = Date.now();
+    reason = totals ? 'ready' : 'settlement';
+  }
+  async function send(orders: Planned[], pair: Pair<Sample>, m: Pair<Market>, signal: Signal | null, row: BandRow) {
+    const opening = signal?.kind === 'open';
+    const nonce = Date.now();
+    const g: Group = { seq: (s.cycle?.intent.groups.length ?? 0) + 1, kind: opening ? 'entry' : 'exit',
+      nonce, expiresAfter: nonce + 3000, orders: orders.map(o => ({ ...o, cloid: '0x' + randomBytes(16).toString('hex') })) };
+    check(nonce > s.nonce && (opening ? !s.stop && totals && cash(totals) > stopLine : !!s.cycle), 'BLOCKED');
+    const payload = api.sign(g);
+    function fresh() {
+      const now = Date.now();
+      return now >= nonce && now - nonce < 1000 && now - checked < 3000 && expiry > now + 60000 &&
+        freshPair(pair, now, 2000) && (!signal || eligible(row, now)) && (!opening || !api.pause());
+    }
+    api.guard();
+    if (!fresh()) { reason = 'stale'; return; }
+    const before = structuredClone(s);
+    if (!s.cycle) {
+      check(signal && opening, 'NO_CYCLE');
+      s.cycle = { bands: signal.bands, side: signal.side, rescues: 0, intent: {
+        version: 1, identity: s.identity, markets: m, at: nonce, cap: '36', estimatedLoss: '0',
+        groups: [], attempts: both(() => 0), halt: false, done: false,
+        observed: both(() => ({})), conflicts: both(() => false),
+      } };
+    }
+    s.cycle.intent.groups.push(g);
+    if (!signal) s.cycle.rescues++;
+    s.nonce = nonce;
+    s.action = signal?.kind ?? 'reduce';
+    save();
+    if (!fresh()) {
+      Object.assign(s, before);
+      save();
+      reason = 'stale';
+      return;
+    }
+    pending = true;
+    checked = 0;
+    proof = undefined;
+    totals = null;
+    reason = 'checking';
+    try { g.ack = receipts(await t.exchange(payload, g.seq), g); }
+    catch { s.stop ??= 'uncertain'; }
+    save();
+    await reconcile();
+  }
+  async function act(row: BandRow, signal: Signal | null) {
+    const c = s.cycle;
+    const opening = signal?.kind === 'open';
+    const [m, funds] = await Promise.all([markets(t.info), opening ? availability(t.info, user) : null,
+      !c ? quiet(t.info, user, Date.now() - 5000) : null]);
+    if (c) check(sameMarkets(c.intent.markets, m), 'MARKETS_CHANGED');
+    await reconcile();
+    if (!checked || c !== s.cycle || (opening && (!totals || paused || s.stop))) return;
+    if (c?.intent.halt && signal) return;
+    const pair = await parallel(d => t.snapshot(d));
+    const now = Date.now();
+    check(freshPair(pair, now, 1050) && (!signal || eligible(row, now)), 'STALE_BOOK');
+    const data = books(pair);
+    if (!signal) {
+      check(c?.intent.halt && proof?.proven && !proof.flat && c.rescues < 3, 'BLOCKED');
+      const orders = proof.toReduce.map(d => planExit(d, m[d], data[d], now, formatUnits(proof!.net[d]), c.rescues));
+      check(orders.length, 'NO_POSITION');
+      await send(orders, pair, m, null, row);
+    } else {
+      const orders = prepare(signal, c, data, m, now, funds, totals ? cash(totals) : 0n);
+      await send(orders, pair, m, signal, row);
+    }
+  }
+  async function step(row: BandRow) {
+    if (busy) return;
+    busy = true;
+    try {
+      paused = api.pause();
+      const now = Date.now();
+      check(now >= s.nonce && now >= checked && now >= inspected, 'CLOCK');
+      if (t.budget?.waitFor(s.cycle?.intent.halt ? 200 : 400)) { reason = 'quota'; return; }
+      await verify();
+      if (!checked || now - checked >= 20000) {
+        const before = s.cycle;
+        api.guard();
+        await reconcile();
+        if (!checked || before !== s.cycle) return;
+      }
+      if (s.cycle?.intent.halt) {
+        if (proof?.proven && !proof.flat && s.cycle.rescues < 3) await act(row, null);
+        return;
+      }
+      if (pending || proof?.flat && s.cycle || !row.observedAt || row.observedAt <= lastFrame || row.sourceAt! <= s.nonce) return;
+      lastFrame = row.observedAt;
+      const signal = decide(row, s.cycle, Date.now(), !paused && !s.stop && !!totals);
+      if (!eligible(row, Date.now())) reason = 'stale';
+      else if (totals) reason = !s.cycle && !row.bands ? 'warming' : 'ready';
+      if (!signal || (!s.cycle && Date.now() - s.nonce < 6000)) return;
+      await act(row, signal);
+    } catch (err) {
+      const code = err instanceof Error ? err.message : '';
+      if (code === 'JOURNAL_FAILED') throw err;
+      if (['STALE_BOOK','MOVED','INSUFFICIENT_DEPTH','BOOK_SKEW'].includes(code)) reason = 'stale';
+      else if (['INSUFFICIENT_CAPACITY','NOTIONAL_TOO_SMALL','LOSS_LIMIT','LOW_REQUEST_BUDGET'].includes(code)) reason = 'limit';
+      else { reason = 'blocked'; checked = 0; totals = null; }
+    } finally { busy = false; }
+  }
+  function view(row: BandRow) {
+    const at = Date.now(), c = s.cycle;
+    const known = !pending && checked > 0 && at >= checked && at - checked <= 45000;
+    const state = reason === 'blocked' || reason === 'unknown' || c?.intent.halt ? 'attention'
+      : !known ? 'checking' : s.stop || paused ? 'halted' : c ? 'holding'
+      : reason === 'ready' && eligible(row, at) && row.bands ? 'watching' : 'waiting';
+    return { schema: 1, at, symbol: 'NVDA', state, reason: s.stop ?? (paused ? 'paused' : reason),
+      checkedAt: checked || null, cycles: s.cycles, side: c?.side ?? null, bands: c?.bands ?? row.bands,
+      layers: known && !c?.intent.halt ? c ? levels(c).layers : 0 : null,
+      xyzQty: known ? c ? Number(proof!.net.xyz) / 1e8 : 0 : null,
+      ioQty: known ? c ? Number(proof!.net.io) / 1e8 : 0 : null,
+      lastAction: s.action, lastAt: s.nonce || null, ...amounts(known ? totals : null) };
+  }
+  return { step, view };
+}
