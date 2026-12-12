@@ -180,11 +180,23 @@ export async function syncConfigured(host: string) {
   return { ...result, timing };
 }
 
+// 单独看两路盘口，只读索引，不下载分片、领取轮次或读取测时文件。
+export async function readBookComparison(host = labHost(), read = request) {
+  if (!tailAddress(host)) throw Error('无效设备');
+  const index = parseIndex(await read(host, '/v1/index'));
+  const stream = index.telemetry?.stream as Record<string, unknown> | undefined;
+  return { version: index.version, serverAt: index.at, asOf: stream?.to ?? null, comparison: stream?.comparison ?? null };
+}
+
 if (import.meta.main) {
   try {
-    const result = await syncConfigured(labHost(process.argv[2]));
-    console.log(JSON.stringify(result));
-    if (result.remaining || result.truncated || !result.latest) process.exitCode = 2;
+    if (process.argv[2] === '--comparison') {
+      console.log(JSON.stringify(await readBookComparison()));
+    } else {
+      const result = await syncConfigured(labHost(process.argv[2]));
+      console.log(JSON.stringify(result));
+      if (result.remaining || result.truncated || !result.latest) process.exitCode = 2;
+    }
   } catch (err) {
     const limit = err instanceof Error && /^(列式归档已满|本机热缓存已满|本机列式归档已达容量上限)/.test(err.message);
     console.error(limit ? '本机缓存或归档已满，需扩容或转存。已保留现有数据。' : '未完成取回，请核实采集服务、指定设备和本地缓存');

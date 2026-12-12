@@ -517,6 +517,10 @@ export function exportServer(dir: string, version: number, host: string, peer: s
       } else if (req.url === '/v1/index') {
         const { spool, ...index } = reader.index();
         const telemetry = { spool, stream: metrics?.() ?? null };
+        if (telemetry.stream?.comparison && !validTelemetry({ ...telemetry })) {
+          const { comparison: _comparison, ...base } = telemetry.stream;
+          telemetry.stream = base;
+        }
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify({ version, at: Date.now(), ...index, batch: BATCH, telemetry: validTelemetry(telemetry) ? telemetry : { spool } }));
       } else if (req.url.startsWith(BATCH_PATH)) {
@@ -583,7 +587,7 @@ export function startCapture(dir: string, version: number, onSampleSealed?: () =
   let stop: () => void;
   try {
     stop = startStream(reference, row => spool.write(row), () => process.kill(process.pid, 'SIGTERM'),
-      peer ? metrics => { latest = metrics; } : undefined);
+      peer ? metrics => { latest = metrics; } : undefined, true);
   } catch (err) { spool.close(); throw err; }
   const timer = peer ? setInterval(serve, 30_000) : undefined;
   if (peer) serve();

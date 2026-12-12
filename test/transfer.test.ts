@@ -8,7 +8,7 @@ import { Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { makeTempDir } from './helpers/temp-dir.ts';
-import { sync } from '../tools/lab-sync.ts';
+import { readBookComparison, sync } from '../tools/lab-sync.ts';
 import { BATCH, BATCH_PATH, PORT, exportServer } from '../src/reference-capture.ts';
 import { MAX_RAW_BYTES, MAX_SEGMENT_BYTES, listSegments, openSpool, readSegment } from '../src/reference-spool.ts';
 
@@ -54,6 +54,20 @@ function fixture(t: TestContext, count = 3) {
   };
   return { root, src, storage, server, names, read, paths, metrics };
 }
+
+test('盘口对照只读一次匿名索引，旧版返回未知，超限时保留原诊断', async t => {
+  const { read, paths, metrics } = fixture(t);
+  assert.equal((await readBookComparison(host, read)).comparison, null);
+  Object.assign(metrics, { to: 100, comparison: { started: 1, pairs: { MU: { l2: 7, l2Book: 1 } } } });
+  const result = await readBookComparison(host, read);
+  assert.equal(result.asOf, 100);
+  assert.deepEqual(result.comparison, { started: 1, pairs: { MU: { l2: 7, l2Book: 1 } } });
+  Object.assign(metrics, { comparison: { bins: Array(20000).fill(1) } });
+  const fallback = JSON.parse((await read(host, '/v1/index')).toString()).telemetry.stream;
+  assert.equal(fallback.comparison, undefined);
+  assert.equal(fallback.rssBytes, 123);
+  assert.deepEqual(paths, ['/v1/index', '/v1/index', '/v1/index']);
+});
 
 test('r2 逐片兼容，按清单仅取缺片，单批至多 24 片，再次同步只读索引', async t => {
   const { root, src, names, paths, read, metrics } = fixture(t, 28);

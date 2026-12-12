@@ -3,7 +3,8 @@ import test, { type TestContext } from 'node:test';
 import { listSegments, openSpool, readSegment } from '../src/reference-spool.ts';
 import { windowReport } from '../tools/lab-window.ts';
 import { makeTempDir } from './helpers/temp-dir.ts';
-import { gunzipSync } from 'node:zlib';
+import { deflateRawSync, gunzipSync } from 'node:zlib';
+import { validTelemetry } from '../src/reference-capture.ts';
 import { startStream } from '../src/reference-stream.ts';
 
 const NOW = 1_800_000_000_000;
@@ -11,7 +12,7 @@ const user = '0x' + 'a'.repeat(40);
 const level = (px: string, sz = '20') => ({ px, sz, n: 1 });
 const levels = [[level('100', '2'), level('99')], [level('101')]];
 
-function capture(t: TestContext, stuck?: () => void, onMetrics?: Parameters<typeof startStream>[3]) {
+function capture(t: TestContext, stuck?: () => void, onMetrics?: Parameters<typeof startStream>[3], compare = false) {
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: NOW });
   const original = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket')!;
   const sockets: Socket[] = [], rows: Record<string, unknown>[] = [];
@@ -32,7 +33,7 @@ function capture(t: TestContext, stuck?: () => void, onMetrics?: Parameters<type
   }
   Object.defineProperty(globalThis, 'WebSocket', { value: Socket, configurable: true });
   t.after(() => { Object.defineProperty(globalThis, 'WebSocket', original); });
-  const stop = startStream(user, row => rows.push(row), stuck, onMetrics);
+  const stop = startStream(user, row => rows.push(row), stuck, onMetrics, compare);
   t.after(stop);
   const first = sockets[0];
   first.onopen!();
@@ -365,4 +366,159 @@ test('回拨前结清重复缺口，断开、重连和停止都不跨段合并',
   stop(); stop();
   assert.deepEqual(merged().map(g => g.aAt), [null, NOW + 2_500, null]);
   assert.equal(merged()[2].occurrences, 2);
+});
+
+function dual(t: TestContext) {
+  const metrics: Record<string, unknown>[] = [];
+  const fixture = capture(t, undefined, m => metrics.push(m), true);
+  const shadow = fixture.sockets[1];
+  shadow.onopen!();
+  const snapshot = (coin: string, time = Date.now(), depth = levels) =>
+    shadow.frame('l2', { s: { coin, time, levels: depth } });
+  const report = () => {
+    const latest = metrics.at(-1)!;
+    assert.ok(validTelemetry({ spool: { segments: 4096 }, stream: latest }));
+    return JSON.parse(JSON.stringify(latest)).comparison;
+  };
+  return { ...fixture, metrics, shadow, snapshot, report };
+}
+const noChanges = (c: string, t = Date.now()) => ({ c, t, r: [[], []], l: [[], []] });
+const zipped = (packet: unknown) => deflateRawSync(JSON.stringify(packet)).toString('base64');
+
+test('对照连接只读十四腿，删旧下标后按价更新，双向乱序到达仅按同源毫秒比对', t => {
+  const { shadow, first, snapshot, of, report, rows } = dual(t);
+  assert.equal(shadow.sent.length, 14);
+  assert.deepEqual(shadow.sent, first.sent.slice(2).map(({ subscription: s }) =>
+    ({ method: 'subscribe', subscription: { type: 'l2', c: s.coin } })));
+  const base = [[level('100'), level('99'), level('98'), level('97')], [level('101'), level('102')]];
+  first.frame('l2Book', { time: NOW, coin: 'xyz:MU', levels: base });
+  snapshot('xyz:MU', NOW, base);
+  snapshot('io:MU');
+  first.book('io:MU');
+  t.mock.timers.tick(1100);
+  const changed = [[level('100', '5'), level('99.5'), level('98')], [level('101'), level('102', '10')]];
+  const packet = { c: 'xyz:MU', t: Date.now(), r: [[1, 3], []],
+    l: [[{ p: '99.5', s: '20' }, { p: '100.0', s: '5' }], [{ p: '102', s: '10' }]] };
+  shadow.frame('l2', { c: zipped(packet) });
+  first.frame('l2Book', { time: Date.now(), coin: 'xyz:MU', levels: changed });
+  first.book('io:MU');
+  shadow.frame('l2', { u: noChanges('io:MU') });
+  assert.equal(of('sample').length, 2);
+  t.mock.timers.tick(1100);
+  shadow.frame('l2', { u: noChanges('io:MU') });
+  first.book('io:MU', Date.now() - 1);
+  t.mock.timers.tick(12_800);
+  const c = report(), a = c.legs['xyz:MU'], b = c.legs['io:MU'];
+  assert.deepEqual([a.initial.full, a.checked.exact, a.checked.best, a.checked.full, a.checked.sameDepth], [1, 1, 1, 1, 1]);
+  assert.deepEqual([b.checked.exact, b.checked.full, c.plain, c.compressed, c.errors.resets], [1, 1, 2, 1, 0]);
+  assert.deepEqual(c.pairs.MU, { l2: 2, l2Book: 2 });
+  assert.ok(!JSON.stringify(c).includes(user));
+  assert.ok(!JSON.stringify(rows).includes('comparison'));
+});
+
+test('缺少基线使对照失效，主连接不清空半边盘口', t => {
+  const { shadow, first, sockets, snapshot, of, stop } = dual(t);
+  first.book('xyz:MU');
+  shadow.frame('l2', { u: noChanges('xyz:MU') });
+  assert.ok(shadow.closed);
+  snapshot('io:MU'); // 已退役
+  first.book('io:MU');
+  assert.equal(of('sample').length, 1);
+  assert.deepEqual(of('gap'), []);
+  seconds(t, 3);
+  const second = sockets[2];
+  second.onopen!();
+  second.frame('l2', { u: noChanges('io:MU') });
+  assert.ok(second.closed);
+  stop();
+  seconds(t, 60);
+  assert.equal(sockets.length, 3);
+});
+
+for (const [why, change] of Object.entries({
+  '坏压缩': { c: 'broken@@' },
+  '解压超限': { c: zipped({ ...noChanges('xyz:MU', NOW + 1), padding: 'x'.repeat(70000) }) },
+  '重复删除': { u: { ...noChanges('xyz:MU', NOW + 1), r: [[1, 1], []] } },
+  '删除越界': { u: { ...noChanges('xyz:MU', NOW + 1), r: [[2], []] } },
+  '交叉': { u: { ...noChanges('xyz:MU', NOW + 1), l: [[{ p: '102', s: '1' }], []] } },
+  '数量为零': { u: { ...noChanges('xyz:MU', NOW + 1), l: [[{ p: '100', s: '0' }], []] } },
+  '旧时间': { u: noChanges('xyz:MU', NOW - 1) },
+  '重复时间': { u: noChanges('xyz:MU', NOW) },
+  '未来时间': { u: noChanges('xyz:MU', NOW + 2) },
+})) test('对照丢弃异常增量并重新订阅 ' + why, t => {
+  const { shadow, snapshot, first, of } = dual(t);
+  snapshot('xyz:MU');
+  t.mock.timers.tick(1);
+  shadow.frame('l2', change);
+  assert.ok(shadow.closed);
+  assert.ok(!first.closed);
+  assert.deepEqual(of('gap'), []);
+});
+
+test('同源盘口数量不一致即使穿档价相同也中断旁路，主流仍按原快照写入', t => {
+  const { first, shadow, snapshot, of, report } = dual(t);
+  snapshot('xyz:MU');
+  t.mock.timers.tick(1);
+  first.book('xyz:MU');
+  shadow.frame('l2', { u: { ...noChanges('xyz:MU'), l: [[], [{ p: '101', s: '21' }]] } });
+  first.book('io:MU');
+  assert.equal(of('sample').length, 1);
+  assert.ok(shadow.closed);
+  t.mock.timers.tick(14999);
+  const c = report(), counts = c.legs['xyz:MU'].checked;
+  assert.deepEqual([c.errors.mismatch, counts.exact, counts.best, counts.full, counts.sameDepth], [1, 1, 0, 0, 1]);
+});
+
+test('对照首个一秒巡检不能拆开两腿，开通未满两秒时与原流口径相同', t => {
+  const { first, snapshot, report } = dual(t);
+  t.mock.timers.tick(950);
+  first.book('xyz:MU'); snapshot('xyz:MU');
+  t.mock.timers.tick(100);
+  first.book('io:MU'); snapshot('io:MU');
+  t.mock.timers.tick(13_950);
+  assert.deepEqual(report().pairs.MU, { l2Book: 1, l2: 1 });
+});
+
+for (const mainFirst of [false, true]) test('同源冲突不贡献有效配对，旧流先到=' + mainFirst, t => {
+  const { first, snapshot, report, shadow } = dual(t);
+  first.book('xyz:MU'); snapshot('xyz:MU');
+  if (mainFirst) first.book('io:MU');
+  snapshot('io:MU', NOW, [[level('100', '20')], [level('101')]]);
+  if (!mainFirst) first.book('io:MU');
+  assert.ok(shadow.closed);
+  seconds(t, 15);
+  const c = report();
+  assert.equal(c.errors.mismatch, 1);
+  assert.equal(c.legs['io:MU'].l2.usable, 0);
+  assert.deepEqual(c.pairs.MU, { l2Book: 1, l2: 0 });
+});
+
+test('增量链不因过期中断，过期、深度不足、双腿错时、每秒限频均不产生假样本', t => {
+  const { first, shadow, snapshot, report, metrics, of } = dual(t);
+  first.frame('userFills', { user, fills: [] });
+  snapshot('xyz:MU', NOW - 2000);
+  snapshot('io:MU', NOW - 1000);
+  const diff = (coin: string, at: number) => shadow.frame('l2', { u: noChanges(coin, at) });
+  diff('xyz:MU', NOW - 1999);
+  diff('io:MU', NOW);
+  diff('xyz:MU', NOW);
+  t.mock.timers.tick(1);
+  diff('xyz:MU', NOW + 1);
+  diff('io:MU', NOW + 1);
+  snapshot('xyz:EWY', NOW, [[level('100', '9')], [level('101')]]);
+  snapshot('io:EWY');
+  snapshot('xyz:DRAM', NOW - 1100);
+  snapshot('io:DRAM');
+  t.mock.timers.tick(14_999);
+  const c = report();
+  assert.deepEqual([c.pairs.MU.l2, c.pairs.EWY.l2, c.pairs.DRAM.l2, c.pairs.MU.l2Book], [1, 0, 0, 0]);
+  assert.equal(c.legs['xyz:MU'].l2.fresh, 3);
+  assert.equal(c.legs['xyz:EWY'].l2.usable, 0);
+  assert.equal(of('sample').length, 0);
+  const firstBucket = JSON.stringify(metrics[0]);
+  first.book('xyz:MU');
+  diff('xyz:MU', Date.now()); diff('io:MU', Date.now());
+  seconds(t, 15);
+  assert.equal(report().pairs.MU.l2, 2);
+  assert.equal(JSON.stringify(metrics[0]), firstBucket);
 });

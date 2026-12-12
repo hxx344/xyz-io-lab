@@ -1,9 +1,7 @@
-## 独立采集器 r8
+## 独立采集器 r9
 
-已有完整 NVDA 归零回执的指定设备可在常规同步中自动取得四笔脱敏成交，分腿核对实扣和盈亏。IO 预计返佣分列自返与推荐转返，实际到账单独记录。没有凭证时实收保留未知。
+在启用研究诊断的服务器并行订阅七个标的的 `l2` 增量盘口，使用 `l2Book` 同源快照核对价格、数量和千美元深度。正式样本仍沿用原快照和 2 秒时效限制。
 
-- r5 至 r7 复用已有签名通道。无需改服务或手动录入。旧仓 r4 先进行一次[迁移](https://github.com/hxx344/xyz-io-lab/blob/main/docs/migration.md)。
-- 原机只做固定时段的公开查询。专网只向指定设备提供回执匹配结果，回环和行情分片不含明细。单次程序、交易权限和现金风控保持隔离。
-- 本机增加三种实测延迟下的费用和盈亏平衡测算。原展示基准、历史记录和有效轮数不变。
-
-[自动对账与回放](https://github.com/hxx344/xyz-io-lab/blob/r8/docs/timing-accounting.md) · [安装与使用](https://github.com/hxx344/xyz-io-lab#readme)
+- 本机执行 `npm run sync -- --comparison` 可读取当前进程的累计对比结果，原型每 15 秒刷新。初次统计或同源样本不足时，准确性保留未知。
+- 增量连接独立重建，接收异常不触发主连接重启。更新沿用已安装的签名通道，无需更改服务配置。
+- [并行验证与回退](https://github.com/hxx344/xyz-io-lab/blob/r9/docs/l2.md) · [使用说明](https://github.com/hxx344/xyz-io-lab#readme)
