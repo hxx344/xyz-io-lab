@@ -14,10 +14,11 @@ import { recentStudies, withRotation, type Rotation } from './lab-rounds.ts';
 type Transport = (input?: ResearchUpdate) => Promise<{ data: Buffer; generation: number }>;
 type Options = { after?: Rotation; focus?: string };
 
-// 仅串行展示请求。轮次变更和焦点落盘不等待网络，等待上限覆盖上一条通知的三次 2.5 秒请求。
+// 仅串行展示请求。轮次变更和焦点落盘不等待网络，覆盖三次 2.5 秒请求与两次有界时钟等待。
+const maxClockWait = 1000;
 const publication = createHash('sha256').update('xyz-io-lab/research-publication').digest('hex');
 async function publicationLock(dir: string) {
-  const deadline = performance.now() + 8500;
+  const deadline = performance.now() + 8500 + 2 * maxClockWait;
   let wait = 25;
   for (;;) {
     try { return syncLock(dir, publication); }
@@ -87,7 +88,14 @@ async function readRemote(send: Transport) {
   const revision = Number(view.iteration?.revision ?? 0);
   const maxVersion = Math.max(view.version, view.iteration?.published ?? 0);
   const research: Research | null = view.research;
-  if (research !== null) validateResearch(research, Date.now(), maxVersion);
+  if (research !== null) {
+    // 专网回读可能早于本机时钟追上收件时间。只等待已有响应，绝不重发或放宽时间校验。
+    if (positive(research.at)) {
+      const ahead = research.at - Date.now();
+      if (ahead > 0 && ahead <= maxClockWait) await delay(ahead + 1);
+    }
+    validateResearch(research, Date.now(), maxVersion);
+  }
   return { generation, revision, maxVersion, research };
 }
 

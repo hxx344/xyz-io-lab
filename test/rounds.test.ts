@@ -475,3 +475,28 @@ test('CLI 在专网未配置时保留已落盘的轮次与原输出，status 不
   assert.equal(status.message, '');
   assert.equal(cli('abort', start.result.running).result.running, null);
 });
+
+test('回读收件时间稍领先只等待本地追平，不重复写入，也不接受持续超前的时间', async t => {
+  const { owner, dir, state } = setup(t);
+  const before = readFileSync(state, 'utf8');
+  let at = 0, writes = 0, offset = 45;
+  let research: Research | null = null;
+  const send = async (input?: ResearchUpdate) => {
+    if (input) {
+      writes++;
+      at = Date.now() + offset;
+      research = { ...input.board, at };
+    }
+    return { generation: 91, data: Buffer.from(JSON.stringify({ schema: 1, version: 7, iteration: null, research })) };
+  };
+  await publishResearch(dir, owner, {}, send);
+  assert.ok(Date.now() >= at);
+  await publishResearch(dir, owner, {}, send);
+  assert.equal(writes, 1);
+  research = null;
+  offset = 60_000;
+  await assert.rejects(publishResearch(dir, owner, {}, send), /研究进度无效/);
+  await assert.rejects(publishResearch(dir, owner, {}, send), /研究进度无效/);
+  assert.equal(writes, 2);
+  assert.equal(readFileSync(state, 'utf8'), before);
+});
