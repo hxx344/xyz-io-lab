@@ -130,7 +130,7 @@ EOF
 # 单元文件匹配不足以证明 systemd 正在使用它，还需排除覆盖、未重载或已停用。
 check_unit() {
   local path=$1 template=$2 property info cmd loaded object header arg
-  local argv=()
+  local argv=() auxiliary=(ExecConditionEx ExecStartPreEx ExecStartPostEx ExecStopEx ExecStopPostEx ExecReloadEx) extra=
   local expected=(LoadState=loaded "FragmentPath=$path" DropInPaths= NeedDaemonReload=no)
   local fields=()
   cmp -s "$template" "$path" || fail '原服务单元内容不符，未修改'
@@ -144,13 +144,13 @@ check_unit() {
     object=${object//-/_2d}
     object=/org/freedesktop/systemd1/unit/${object//./_2e}
     loaded=$(busctl --system get-property org.freedesktop.systemd1 "$object" org.freedesktop.systemd1.Service \
-      ExecStartEx ExecConditionEx ExecStartPreEx ExecStartPostEx) || fail '无法核实原服务启动命令'
+      ExecStartEx "${auxiliary[@]}") || fail '无法核实原服务启动命令'
     header='a(sasasttttuii) 1 "/usr/bin/flock" '"${#argv[@]}"
     for arg in "${argv[@]}"; do header+=" \"$arg\""; done
     header+=' 0 '
     # 仅忽略启动/结束时间、进程号和退出状态，不接受额外命令或身份标志。
-    [[ ${loaded%%$'\n'*} == "$header"* &&
-      ${loaded#*$'\n'} == $'a(sasasttttuii) 0\na(sasasttttuii) 0\na(sasasttttuii) 0' ]] ||
+    for property in "${auxiliary[@]}"; do extra+=$'\na(sasasttttuii) 0'; done
+    [[ ${loaded%%$'\n'*} == "$header"* && $'\n'${loaded#*$'\n'} == "$extra" ]] ||
       fail '原服务加载状态不符，启动命令已变化，未修改'
   fi
   if [[ $path != "$unit.service" ]]; then expected+=(UnitFileState=enabled ActiveState=active); fi

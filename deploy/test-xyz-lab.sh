@@ -300,7 +300,7 @@ reject_migration '原服务加载状态不符'
 [[ $(systemctl is-enabled xyz-io-lab-capture.service) == disabled ]]
 sudo systemctl enable xyz-io-lab-capture.service
 sudo cp -p "$unit.service" "$work/service"
-for change in 's|^ExecStart=.*|ExecStart=/usr/bin/true|' 's|^ExecStart=|ExecStart=:|' 's|-n .lock|"-n .lock"|' ; do
+for change in 's|^ExecStart=.*|ExecStart=/usr/bin/true|' 's|^ExecStart=|ExecStart=:|' 's|-n .lock|"-n .lock"|' '/^ExecStart=/a ExecStopPost=/usr/bin/true'; do
   sudo sed -i "$change" "$unit.service"
   reject_migration '原服务单元内容不符'
   sudo systemctl daemon-reload
