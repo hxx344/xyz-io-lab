@@ -30,7 +30,18 @@ export function summary(r: LiveResult) {
     const seq = start.seq;
     const marks = r.trace.filter(m => m.seq === seq);
     const find = (n: MarkName) => marks.find(m => m.name === n);
-    const observed = marks.filter(m => m.name === 'book').at(-1);
+    const observedLegs = marks.filter(m => m.name === 'book' || m.name === 'httpBook');
+    const observed = observedLegs.at(-1);
+    const intended = marks.filter(m => ['book','httpBook','fillAnchor'].includes(m.name));
+    const confirmations = marks.filter(m => m.name === 'orderConfirmed');
+    const complete = intended.length && intended.every(m => confirmations.some(c => c.dex === m.dex));
+    const perLeg = (d: 'xyz' | 'io') => {
+      const input = intended.find(m => m.dex === d);
+      const confirmation = confirmations.find(m => m.dex === d);
+      return { input: input?.name ?? null, sourceMs: input?.source ?? null,
+        observedToSend: input?.name === 'fillAnchor' ? null : diff(input, start),
+        confirmed: diff(start, confirmation) };
+    };
     const push = (leg: string) => marks.filter(m => m.name === 'fillPush' && m.dex === leg);
     const duration = (n: MarkName) => diff(start, find(n));
     return { seq, type: find('cancelStart') ? 'cancel' : seq === 1 ? 'entry' : 'reduceOnly',
@@ -41,10 +52,13 @@ export function summary(r: LiveResult) {
       flush: duration('flushed'), headers: duration('headers'), ack: duration('ack'),
       xyzFirstFill: diff(start, push('xyz')[0]), ioFirstFill: diff(start, push('io')[0]),
       xyzLastFill: diff(start, push('xyz').at(-1)), ioLastFill: diff(start, push('io').at(-1)),
-      confirmed: diff(start, marks.findLast(m => m.name === 'orderConfirmed')),
+      xyz: perLeg('xyz'), io: perLeg('io'),
+      confirmed: complete ? diff(start, confirmations.at(-1)) : null,
       cancelTotal: diff(find('cancelStart'), find('cancelConfirmed')) };
   });
   const { trace: _, ...outcome } = r;
   return { ...outcome, ms: { startupToFlat: diff(first('start'), last('flat')),
-    firstDispatchToFlat: diff(first('dispatch'), last('flat')), batches } };
+    preflight: diff(first('preflightStart'), first('preflightEnd')),
+    signerHandoff: diff(first('preflightEnd'), first('keyReady')),
+    entryDispatchToFlat: diff(r.trace.find(m => m.name === 'dispatch' && m.seq === 1), last('flat')), batches } };
 }

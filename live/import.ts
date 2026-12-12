@@ -42,12 +42,15 @@ function source(path: string, uid: number, limit: number, rootUid: number, fixtu
     file.size === now.size && file.mtimeNs === now.mtimeNs && file.ctimeNs === now.ctimeNs;
   // 不比较目录时间戳。其他文件的更新不改变路径身份。
   const current = () => chain.every((dir, i) => same(dirs[i], stat(dir))) && matches(stat(path));
-  function read() {
+  function read(beforeRead?: () => void) {
     const bytes = Buffer.alloc(Number(file.size) + 1);
     const flags = windows ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_NOCTTY;
     const fd = openSync(path, constants.O_RDONLY | flags);
     try {
-      if (!matches(fstatSync(fd, { bigint: true }))) throw Error();
+      if (!matches(fstatSync(fd, { bigint: true })) || !current()) throw Error();
+      // 到这里仅打开并核对了描述符。必须等上层同步完成一次性占用才能读第一个字节。
+      beforeRead?.();
+      if (!matches(fstatSync(fd, { bigint: true })) || !current()) throw Error();
       let count = 0;
       while (count < bytes.length) {
         const n = readSync(fd, bytes, count, bytes.length - count, null);
@@ -95,8 +98,8 @@ function credential(text: string, user: string) {
   return wallet(keys.entropy, user);
 }
 
-/** 正式入口只传入已验证的 DEX 服务 UID。paths 限本地合成测试使用。 */
-export function openImport(dexUid: number, paths?: Paths): { user: string; key: string; current: () => boolean } {
+/** 第一阶段只读公开地址。正式入口只传入已验证的 DEX 服务 UID，paths 限合成测试。 */
+export function openImport(dexUid: number, paths?: Paths) {
   let issue = 'IMPORT_UID';
   try {
     if (!Number.isSafeInteger(dexUid) || dexUid <= 0 || dexUid >= 0xffffffff || (windows && !paths)) throw Error();
@@ -104,18 +107,37 @@ export function openImport(dexUid: number, paths?: Paths): { user: string; key: 
     issue = 'IMPORT_ACCOUNTS';
     const accounts = source(accountFile, rootUid, 512, rootUid, !!paths);
     const user = account(accounts.read());
-    issue = 'IMPORT_KEYS';
-    const keys = source(keysFile, dexUid, 8192, rootUid, !!paths);
-    const key = credential(keys.read(), user);
-    issue = 'IMPORT_CHANGED';
+    let keys: ReturnType<typeof source> | undefined;
     // 观察到吊销后即使原文件又移回原处，也不恢复这次导入。
     let valid = true;
     const current = () => {
-      try { valid = valid && accounts.current() && keys.current(); } catch { valid = false; }
+      try { valid = valid && accounts.current() && (!keys || keys.current()); } catch { valid = false; }
       return valid;
     };
-    if (!current()) throw Error();
-    return { user, key, current };
+    function readKey(claim: () => void) {
+      if (keys || !current()) throw Error('IMPORT_CHANGED');
+      let stage = 'IMPORT_KEYS';
+      try {
+        keys = source(keysFile, dexUid, 8192, rootUid, !!paths);
+        const text = keys.read(() => {
+          stage = 'IMPORT_CHANGED';
+          if (!current()) throw Error();
+          stage = 'IMPORT_GUARD';
+          claim();
+          stage = 'IMPORT_CHANGED';
+          if (!current()) throw Error();
+          stage = 'IMPORT_KEYS';
+        });
+        const key = credential(text, user);
+        stage = 'IMPORT_CHANGED';
+        if (!current()) throw Error();
+        return key;
+      } catch {
+        valid = false;
+        throw Error(stage);
+      }
+    }
+    return { user, readKey, current };
   } catch {
     // 文件系统及 JSON 的异常可能带路径或原文，不能透传或保留 cause。
     throw new Error(issue);

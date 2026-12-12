@@ -22,9 +22,10 @@ export async function markets(info: Info) {
 
 export async function agentExpiry(info: Info, user: string, agent: string, now: () => number) {
   check(account(user) === user && account(agent) === agent && agent !== user, 'API_WALLET_REQUIRED');
-  const [role, agents] = await Promise.all([
-    info({ type: 'userRole', user: agent }), info({ type: 'extraAgents', user }),
+  const [role, agents, owner] = await Promise.all([
+    info({ type: 'userRole', user: agent }), info({ type: 'extraAgents', user }), info({ type: 'userRole', user }),
   ]);
+  check(record(owner).role === 'user', 'PRIMARY_ACCOUNT_REQUIRED');
   const r = record(role);
   check(r.role === 'agent' && account(record(r.data).user) === user, 'AGENT_OWNER_MISMATCH');
   const named = list(agents).map(v => record(v)).filter(v => account(v.address) === agent);
@@ -102,6 +103,19 @@ export function position(state: unknown, orders: unknown, dex: Dex, now: number,
   return { time, qty, open: ids };
 }
 
+export async function quiet(info: Info, user: string, from: number) {
+  const raw = list(await info({ type: 'userFillsByTime', user, startTime: from, aggregateByTime: false }));
+  check(raw.length < 2000 && raw.every(row => {
+    const value = record(row);
+    return typeof value.coin === 'string' && !dexes.some(d => value.coin === coin(d));
+  }), 'RECENT_ACTIVITY');
+}
+
+export function avoidFunding(now: number) {
+  const ms = integer(now, 1) % 3_600_000;
+  check(ms >= 5_000 && ms < 3_480_000, 'FUNDING_WINDOW');
+}
+
 export async function positions(info: Info, user: string, now: () => number, entry = false) {
   const data = await parallel(dex => Promise.all([
     info({ type: 'clearinghouseState', dex, user }), info({ type: 'frontendOpenOrders', dex, user }),
@@ -134,6 +148,8 @@ export function fill(raw: unknown): Fill {
 }
 
 export async function funding(info: Info, user: string, from: number, end: number) {
+  // 断线恢复跨过整点时，无法由一页流水证明已经完整结算，损益留空。
+  check(Math.floor(from / 3_600_000) === Math.floor(end / 3_600_000), 'UNCERTAIN_SETTLEMENT');
   const rows = list(await info({ type: 'userFunding', user, startTime: from, endTime: end }));
   check(rows.length < 500, 'FUNDING_TRUNCATED');
   const seen = new Set<string>();
@@ -145,7 +161,8 @@ export async function funding(info: Info, user: string, from: number, end: numbe
     const key = String(delta.coin) + '/' + integer(value.time, 1);
     check(!seen.has(key) && Number(value.time) >= from && Number(value.time) <= end, 'AMBIGUOUS_FUNDING');
     seen.add(key);
-    total += parseUnits(decimal(delta.usdc));
+    // 同一非结算窗口出现此标的资金费时也不能断言属于本轮。
+    throw Error('UNEXPECTED_FUNDING');
   }
   return total;
 }

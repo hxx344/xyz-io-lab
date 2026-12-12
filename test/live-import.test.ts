@@ -28,12 +28,49 @@ function fixture(t: TestContext) {
     for (const path of [dirname(keysFile), keysFile]) chownSync(path, dexUid, dexUid);
   }
   const paths = { accountFile, keysFile, rootUid };
-  return { ...paths, dexUid, root, open: (uid = dexUid) => openImport(uid, paths) };
+  const prepare = (uid = dexUid) => openImport(uid, paths);
+  function open(uid = dexUid) {
+    const { user, current, readKey } = prepare(uid);
+    return { user, current, key: readKey(() => {}) };
+  }
+  return { ...paths, dexUid, root, prepare, open };
 }
 
 function fails(open: () => unknown, message: string) {
   assert.throws(open, error => error instanceof Error && error.message === message && !('cause' in error));
 }
+
+test('公开地址预检不打开凭据。占用只在文件身份核实后触发，失败禁止重读', t => {
+  const { prepare, keysFile, accountFile } = fixture(t);
+  let calls = 0;
+  const claim = () => { calls++; };
+  renameSync(keysFile, keysFile + '.off');
+  const missing = prepare();
+  assert.equal(missing.user, user);
+  assert.equal(missing.current(), true);
+  assert.equal('key' in missing, false);
+  fails(() => missing.readKey(claim), 'IMPORT_KEYS');
+  renameSync(keysFile + '.off', keysFile);
+  fails(() => missing.readKey(claim), 'IMPORT_CHANGED');
+  const before = prepare();
+  utimesSync(accountFile, 10, 10);
+  fails(() => before.readKey(claim), 'IMPORT_CHANGED');
+  assert.equal(calls, 0);
+  const rejected = prepare();
+  fails(() => rejected.readKey(() => { throw Error('dynamic message'); }), 'IMPORT_GUARD');
+  fails(() => rejected.readKey(claim), 'IMPORT_CHANGED');
+  assert.equal(calls, 0);
+  const changed = prepare();
+  fails(() => changed.readKey(() => utimesSync(keysFile, 20, 20)), 'IMPORT_CHANGED');
+  const access = prepare();
+  assert.equal(access.readKey(claim), entropy.privateKey);
+  fails(() => access.readKey(claim), 'IMPORT_CHANGED');
+  writeFileSync(keysFile, '{invalid');
+  const corrupt = prepare();
+  fails(() => corrupt.readKey(claim), 'IMPORT_KEYS');
+  fails(() => corrupt.readKey(claim), 'IMPORT_CHANGED');
+  assert.equal(calls, 2);
+});
 
 test('未单配 XYZ 时复用主账户，同址另配时也只取 Entropy API 钱包', t => {
   const { open, keysFile } = fixture(t);

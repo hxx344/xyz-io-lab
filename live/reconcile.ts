@@ -1,5 +1,5 @@
 import { both, check, coin, decimal, dexes, integer, list, record,
-  type Ack, type Fill, type Group, type Intent, type Item, type Trace } from './common.ts';
+  type Ack, type BookStamp, type Fill, type Group, type Intent, type Item, type Trace } from './common.ts';
 import type { Transport } from './network.ts';
 import { parseUnits, type Dex } from './sizing.ts';
 import { fill, positions } from './venue.ts';
@@ -33,15 +33,15 @@ export function full(g: Group) {
   });
 }
 
-type Status = { oid: number; terminal: boolean; qty: bigint; at: number };
-type Order = { g: Group; o: Item; a?: Ack; status?: Status; oid?: number; rows: Fill[] };
+type Status = { oid: number; terminal: boolean; canceled: boolean; qty: bigint; at: number };
+type Order = { g: Group; o: Item; a?: Ack; status?: Status; stamp?: BookStamp; oid?: number; rows: Fill[] };
 export function orderStatus(raw: unknown, o: Item, g: Group): Status | undefined {
   const r = record(raw);
   if (r.status === 'unknownOid') return;
   check(r.status === 'order', 'STATUS_KIND');
   const value = record(r.order), item = record(value.order);
   const status = value.status;
-  check(typeof status === 'string' && /^(?:open|triggered|filled|canceled|rejected|[a-zA-Z]+(?:Canceled|Rejected))$/.test(status),
+  check(typeof status === 'string' && /^(?:open|triggered|filled|canceled|scheduledCancel|rejected|[a-zA-Z]+(?:Canceled|Rejected))$/.test(status),
     'STATUS_UNKNOWN');
   check(item.cloid === o.cloid && item.coin === coin(o.dex) && item.side === (o.buy ? 'B' : 'A')
     && parseUnits(decimal(item.origSz)) === parseUnits(o.size)
@@ -51,114 +51,147 @@ export function orderStatus(raw: unknown, o: Item, g: Group): Status | undefined
   const at = integer(value.statusTimestamp, 1), placed = integer(item.timestamp, 1);
   check(placed >= g.nonce - 3000 && placed <= g.expiresAfter + 1000 && at >= placed, 'ORDER_TIME');
   check(qty >= 0n && qty <= parseUnits(o.size) && (status !== 'filled' || qty === parseUnits(o.size)), 'STATUS_SIZE');
-  return { oid: integer(item.oid, 1), qty, at, terminal: status !== 'open' && status !== 'triggered' };
+  return { oid: integer(item.oid, 1), qty, at, terminal: status !== 'open' && status !== 'triggered',
+    canceled: status === 'canceled' || status === 'scheduledCancel' || status.endsWith('Canceled') };
 }
 
 const rowId = (f: Fill) => f.coin + '/' + f.oid + '/' + f.tid;
 const same = (a: Fill, b: Fill) => a.side === b.side && a.time === b.time && rowId(a) === rowId(b)
   && (['sz', 'fee', 'px', 'closedPnl', 'startPosition'] as const).every(k => parseUnits(a[k]) === parseUnits(b[k]));
 
+function totalForLeg(dex: Dex, orders: Order[], trace: Trace) {
+  let net = 0n, fee = 0n, closed = 0n, value = 0n, entryValue = 0n;
+  let entryFills = 0, exitFills = 0, at = 0;
+  let allEntriesFull = true, ready = true, complete = true;
+  let anchor: Fill | undefined;
+  for (const {o, g, a, rows, status, stamp} of orders.filter(v => v.o.dex === dex)) {
+    let qty = 0n;
+    const rest = rows.slice();
+    while (rest.length) {
+      const earliest = Math.min(...rest.map(f => f.time));
+      const chosen = rest.filter(f => f.time === earliest && parseUnits(f.startPosition) === net);
+      check(chosen.length === 1, 'FILL_SEQUENCE');
+      const f = chosen[0];
+      rest.splice(rest.indexOf(f), 1);
+      const amount = parseUnits(f.sz), rawValue = amount * parseUnits(f.px);
+      if (o.reduceOnly) check(o.buy ? net <= -amount : net >= amount, 'EXCESS_EXIT');
+      else { entryValue += rawValue; anchor = f; }
+      qty += amount; net += o.buy ? amount : -amount;
+      value += o.buy ? -rawValue : rawValue;
+      at = Math.max(at, f.time);
+      fee += parseUnits(f.fee); closed += parseUnits(f.closedPnl);
+      if (o.reduceOnly) exitFills++; else entryFills++;
+    }
+    const requested = parseUnits(o.size);
+    check(qty <= requested, 'EXCESS_FILL');
+    if (!o.reduceOnly && qty !== requested) allEntriesFull = false;
+    if (status) at = Math.max(at, status.at);
+    // 同步满成与完整逐笔、最终持仓吻合时可减险。没有逐单终态时单独保留未核实。
+    const terminal = status ? status.terminal && status.qty === qty :
+      (a?.state === 'rejected' && qty === 0n) || (a?.state === 'fill' && qty === requested);
+    if (!status?.terminal) complete = false;
+    if (!terminal || (a?.state === 'fill' && parseUnits(a.size!) !== qty)
+      || (a?.state === 'rejected' && qty !== 0n)) ready = false;
+    if (status?.terminal && terminal) trace.once('orderConfirmed', g.seq, dex, status.at, stamp);
+  }
+  // 每笔买卖金额保留 16 位。只有已完全平仓才把全部价差作为已实现收益。
+  const cash = value / 100_000_000n;
+  const error = cash - closed;
+  const tolerance = BigInt(entryFills + exitFills) * 100n;
+  return { net, at, ready, complete, fee, entryFills, exitFills, entryValue, anchor, allEntriesFull,
+    pnl: net === 0n ? cash : closed, accounting: net === 0n && error <= tolerance && error >= -tolerance };
+}
+
 export async function inspect(s: Intent, t: Transport, user: string, trace: Trace) {
-  const groups = s.groups.filter(g => g.kind !== 'cancel');
+  const groups = s.groups.filter(g => g.kind !== 'cancel' && !g.notSent);
   const orders: Order[] = groups.flatMap(g => g.orders.map((o, i) => ({ g, o, a: g.ack?.[i], rows: [] })));
   const seen = new Map<number, Order>();
+  const unsafe = both(() => false);
+  const active = new Set<Group>();
   await Promise.all(orders.map(async order => {
     const { o, g, a } = order;
     const raw = await t.info({ type: 'orderStatus', user, oid: o.cloid }).catch(() => null);
-    const status = raw === null ? undefined : orderStatus(raw, o, g);
-    check(!status || !a?.oid || a.oid === status.oid, 'ACK_CONFLICT');
-    order.status = status;
-    order.oid = status?.oid ?? a?.oid;
-    if (order.oid) {
-      check(!seen.has(order.oid), 'DUPLICATE_OID');
-      seen.set(order.oid, order);
-    }
-    if (status?.terminal) trace.once('orderConfirmed', g.seq, o.dex, status.at);
+    order.stamp = trace.stamp();
+    try {
+      const status = raw === null ? undefined : orderStatus(raw, o, g);
+      if (status && !status.terminal) active.add(g);
+      check(!status || !a?.oid || a.oid === status.oid, 'ACK_CONFLICT');
+      order.status = status;
+      order.oid = status?.oid ?? a?.oid;
+      if (order.oid) {
+        const prev = seen.get(order.oid);
+        if (prev) unsafe[prev.o.dex] = unsafe[o.dex] = true;
+        else seen.set(order.oid, order);
+      }
+    } catch { unsafe[o.dex] = true; }
   }));
 
-  // 一组 IOC 的流水应很短。读取满页或不完整都不能推导零成交。
   const raw = list(await t.info({ type: 'userFillsByTime', user, startTime: s.at - 3000, aggregateByTime: false }));
   check(raw.length < 2000, 'FILLS_TRUNCATED');
   const fills = new Map<string, Fill>();
   for (const value of raw) {
     const item = record(value);
     check(typeof item.coin === 'string', 'MALFORMED_HISTORY');
-    if (!dexes.some(d => item.coin === coin(d))) continue;
-    const f = fill(item), order = seen.get(f.oid);
-    check(order && f.coin === coin(order.o.dex) && (f.side === 'B') === order.o.buy, 'EXTERNAL_FILL');
-    check(f.time >= order.g.nonce - 3000 && f.time <= order.g.expiresAfter + 1000, 'FILL_TIME');
-    check(order.o.buy ? parseUnits(f.px) <= parseUnits(order.o.price) : parseUnits(f.px) >= parseUnits(order.o.price), 'FILL_PRICE');
-    const id = rowId(f);
-    check(!fills.has(id), 'DUPLICATE_TRADE');
-    fills.set(id, f);
-    order.rows.push(f);
+    const d = dexes.find(k => coin(k) === item.coin);
+    if (!d) continue;
+    try {
+      const f = fill(item), order = seen.get(f.oid);
+      if (order && order.o.dex !== d) unsafe[order.o.dex] = true;
+      check(order && order.o.dex === d && (f.side === 'B') === order.o.buy, 'EXTERNAL_FILL');
+      check(f.time >= order.g.nonce - 3000 && f.time <= order.g.expiresAfter + 1000, 'FILL_TIME');
+      check(order.o.buy ? parseUnits(f.px) <= parseUnits(order.o.price) : parseUnits(f.px) >= parseUnits(order.o.price), 'FILL_PRICE');
+      const id = rowId(f);
+      check(!fills.has(id), 'DUPLICATE_TRADE');
+      fills.set(id, f);
+      order.rows.push(f);
+    } catch { unsafe[d] = true; }
   }
-  // 最终现场必须取自历史查询之后。每腿的来源时间要覆盖已经确认的订单和成交。
+
   const current = await positions(t.info, user, Date.now);
   const pushes = new Set<string>();
+  const received = t.feed.pushes.length;
   let inconsistentPush = t.feed.polluted();
   for (const p of t.feed.pushes) {
-    const ref = seen.get(p.data.oid), id = rowId(p.data);
-    const actual = fills.get(id);
-    if (!ref || !actual || !same(p.data, actual)) { inconsistentPush = true; continue; }
+    const ref = seen.get(p.data.oid), id = rowId(p.data), actual = fills.get(id);
+    const d: Dex = p.data.coin === coin('xyz') ? 'xyz' : 'io';
+    if (!ref || !actual || !same(p.data, actual)) { unsafe[d] = true; inconsistentPush = true; continue; }
     pushes.add(id);
-    // 同一运行段的接收计时；重启后补查的历史和订阅快照不生成推送事件。
-    if (!trace.marks.some(m => m.name === 'fillPush' && m.seq === ref.g.seq && m.dex === ref.o.dex &&
-      m.us === p.stamp.us && m.source === p.data.time)) {
+    if (!trace.trades.has(id)) {
+      trace.trades.add(id);
       trace.mark('fillPush', ref.g.seq, ref.o.dex, p.data.time, p.stamp);
     }
   }
-  const net = both(() => 0n);
-  const ready = both(() => true);
-  const requiredAt = both(() => 0);
-  let fee = 0n, pnl = 0n, entryFills = 0, exitFills = 0;
-  let allEntriesFull = true;
-  const active = new Set<Group>();
-  for (const { o, g, a, status, rows } of orders) {
-    const d = o.dex;
-    let qty = 0n;
-    const beingSold = !o.buy;
-    // 同毫秒多笔按 startPosition 从当前余额向前衔接，不能仅按 API 返回顺序。
-    const rest = rows.slice();
-    while (rest.length) {
-      const earliest = Math.min(...rest.map(f => f.time));
-      const candidates = rest.filter(f => f.time === earliest && parseUnits(f.startPosition) === net[d]);
-      check(candidates.length === 1, 'FILL_SEQUENCE');
-      const f = candidates[0];
-      rest.splice(rest.indexOf(f), 1);
-      const amount = parseUnits(f.sz);
-      if (o.reduceOnly) check(beingSold ? net[d] >= amount : net[d] <= -amount, 'EXCESS_EXIT');
-      qty += amount; net[d] += beingSold ? -amount : amount;
-      requiredAt[d] = Math.max(requiredAt[d], f.time);
-      fee += parseUnits(f.fee); pnl += parseUnits(f.closedPnl);
-      if (o.reduceOnly) exitFills++; else entryFills++;
-    }
-    const requested = parseUnits(o.size);
-    check(qty <= requested, 'EXCESS_FILL');
-    if (!o.reduceOnly && qty !== requested) allEntriesFull = false;
-    if (status && !status.terminal) active.add(g);
-    if (status) requiredAt[d] = Math.max(requiredAt[d], status.at);
-    // 同步拒单和全量成交只能配合完整历史和持仓采用。查无、撤销回执和空推送都不单独判零。
-    const terminal = status ? status.terminal && status.qty === qty :
-      (a?.state === 'rejected' && qty === 0n) || (a?.state === 'fill' && qty === requested);
-    if (!terminal || (a?.state === 'fill' && parseUnits(a.size!) !== qty)
-      || (a?.state === 'rejected' && qty !== 0n)) ready[d] = false;
-    if (current[d].open.includes(o.cloid)) active.add(g);
-  }
+  const leg = both(d => {
+    try { return totalForLeg(d, orders, trace); }
+    catch { unsafe[d] = true; return totalForLeg(d, [], trace); }
+  });
+  const net = both(d => leg[d].net);
   for (const d of dexes) {
     const pos = current[d];
-    if (pos.time < requiredAt[d] || pos.open.length || net[d] !== pos.qty) ready[d] = false;
-    if (pos.open.some(id => !orders.some(r => r.o.dex === d && r.o.cloid === id))) throw Error('FOREIGN_ORDER');
-  }
-  for (const c of s.groups.filter(g => g.kind === 'cancel')) {
-    if (orders.filter(r => r.g.seq === c.canceledSeq).every(r => r.status?.terminal && !current[r.o.dex].open.includes(r.o.cloid))) {
-      trace.once('cancelConfirmed', c.seq);
+    if (pos.time < leg[d].at || pos.open.length || net[d] !== pos.qty || t.feed.polluted()) unsafe[d] = true;
+    for (const id of pos.open) {
+      const order = orders.find(v => v.o.dex === d && v.o.cloid === id);
+      if (order) active.add(order.g);
     }
   }
-  const proven = dexes.every(d => ready[d]) && !inconsistentPush;
+  for (const c of s.groups.filter(g => g.kind === 'cancel')) {
+    const affected = orders.filter(r => r.g.seq === c.canceledSeq);
+    if (affected.length && affected.every((r, i) => c.ack?.[i]?.state === 'canceled' && r.status?.canceled &&
+      r.status.at >= c.nonce - 500 && !current[r.o.dex].open.includes(r.o.cloid))) trace.once('cancelConfirmed', c.seq);
+  }
+  const ok = (d: Dex) => !unsafe[d] && leg[d].ready;
+  const allTerminal = dexes.every(d => leg[d].complete);
+  const proven = groups.length > 0 && dexes.every(ok) && !inconsistentPush && allTerminal;
   const flat = proven && dexes.every(d => net[d] === 0n);
-  const toReduce = dexes.filter((d: Dex) => ready[d] && net[d] !== 0n);
-  return { net, current, fee, pnl, fills: fills.size, pushes: pushes.size, entryFills, exitFills,
-    proven, flat, active, toReduce, allEntriesFull, inconsistentPush };
+  const toReduce = dexes.filter(d => ok(d) && net[d] !== 0n);
+  const entryFills = leg.xyz.entryFills + leg.io.entryFills;
+  const exitFills = leg.xyz.exitFills + leg.io.exitFills;
+  return { net, current, fee: leg.xyz.fee + leg.io.fee, pnl: leg.xyz.pnl + leg.io.pnl,
+    accounting: dexes.every(d => leg[d].accounting),
+    overCap: dexes.some(d => leg[d].entryValue > parseUnits(s.cap) * 100_000_000n),
+    anchors: both(d => leg[d].anchor), received, allTerminal, unsafe,
+    fills: fills.size, pushes: pushes.size, entryFills, exitFills,
+    evidence: { current, unsafe, orders: orders.map(({o, status, rows}) => ({dex:o.dex,cloid:o.cloid,status,rows})) },
+    proven, flat, active, toReduce, allEntriesFull: dexes.every(d => leg[d].allEntriesFull), inconsistentPush };
 }
 export type Proof = Awaited<ReturnType<typeof inspect>>;

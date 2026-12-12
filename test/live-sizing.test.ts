@@ -30,7 +30,7 @@ test('十进制解析保留符号和最低位，签名字段去尾零，拒绝�
 test('按可成交价差选择方向，固定腿序，按四笔限价与费用计往返损失', () => {
   const input = fixture();
   assert.deepEqual(planEntry(input), {
-    cap: '15', estimatedLoss: '0.09102666',
+    cap: '15', estimatedLoss: '0.20943998',
     orders: [
       { dex: 'xyz', asset: 110002, buy: true, price: '200.1', size: '0.074', reduceOnly: false },
       { dex: 'io', asset: 120003, buy: false, price: '199.94', size: '0.074', reduceOnly: false },
@@ -120,13 +120,18 @@ test('双腿均核查交易所时间、接收时间和相互时差，边界可�
   assert.throws(() => check({ time: now - 1_001, at: now - 1_001 }, { time: now - 1_001 }), { message: 'BOOK_SKEW' });
 });
 
-test('限价往返加四次手续费恰达 1 USDC 拒绝，不因风险上限缩量重开', () => {
+test('两盘可用额只取较小值，预留每笔 30 bp 后达到 1 USDC 拒绝', () => {
   const input = fixture();
   input.capacity = { xyz: capacity('100'), io: capacity('100') };
   input.books = { xyz: book('99.899', '100.1'), io: book('99.899', '100.1') };
-  // Each leg buys at 100.15 and sells at 99.85, costing 0.30 plus 0.20 in fees per unit.
-  assert.equal(planEntry({ ...input, freeUsdc: '6683' }).estimatedLoss, '0.999');
-  for (const freeUsdc of ['6684', '9000']) {
+  input.capacity.xyz.availableToTrade[0] = '500.0000000001';
+  assert.throws(() => planEntry(input), { message: 'INSUFFICIENT_CAPACITY' });
+  input.capacity.xyz.availableToTrade[0] = '800.0000000001';
+  assert.equal(planEntry(input).cap, '12');
+  for (const d of [input.capacity.xyz, input.capacity.io]) d.availableToTrade = ['10000','10000'];
+  // 两盘各损失 0.30 加两次手续费 0.60。0.555 单位为 0.999，下一步长就超限。
+  assert.equal(planEntry({ ...input, freeUsdc: '3710' }).estimatedLoss, '0.999');
+  for (const freeUsdc of ['3720', '9000']) {
     assert.throws(() => planEntry({ ...input, freeUsdc }), { message: 'LOSS_LIMIT' });
   }
 });

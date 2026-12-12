@@ -8,6 +8,7 @@ export type Ledger = {
   read(): Intent | undefined;
   save(state: Intent, first: boolean): void;
   trace(t: Trace): void;
+  observe(t: Trace, data: object): void;
   finish(r: LiveResult): void;
 };
 
@@ -50,8 +51,8 @@ export function journal(dir: string): Ledger {
       check(typeof data.body === 'string' && digest(data.body) === data.hash, 'DAMAGED_JOURNAL');
       const s: Intent = JSON.parse(data.body);
       check(s?.version === 1 && s.identity === text('claimed') && /^[a-f0-9]{64}$/.test(s.identity) &&
-        typeof s.done === 'boolean' && typeof s.halt === 'boolean' && integer(s.at, 1) && integer(s.attempts) <= 3
-        && Array.isArray(s.groups) && s.groups.length >= 1 && s.groups.length <= 12, 'INVALID_JOURNAL');
+        typeof s.done === 'boolean' && typeof s.halt === 'boolean' && integer(s.at, 1) && integer(s.attempts.xyz) <= 3 && integer(s.attempts.io) <= 3
+        && Array.isArray(s.groups) && s.groups.length >= 1 && s.groups.length <= 21, 'INVALID_JOURNAL');
       let last = 0;
       const ids = new Set<string>();
       for (const [i, g] of s.groups.entries()) {
@@ -87,6 +88,9 @@ export function journal(dir: string): Ledger {
     },
     trace(t) {
       durable(dir, 'latency-' + t.id + '.json', JSON.stringify({ schema: 1, process: t.id, marks: t.marks }));
+    },
+    observe(t, data) {
+      durable(dir, 'evidence-' + t.id + '.json', JSON.stringify(data, (_, v) => typeof v === 'bigint' ? String(v) : v));
     },
     finish(r) {
       durable(dir, 'result.json', JSON.stringify(r));

@@ -36,7 +36,7 @@ export const codeOf = (e: unknown) => e instanceof Error && /^[A-Z][A-Z_]{1,50}$
 export type Item = Planned & { cloid: string };
 export type Group = {
   seq: number; kind: 'entry' | 'exit' | 'cancel'; orders: Item[];
-  nonce: number; expiresAfter: number; ack?: Ack[]; canceledSeq?: number;
+  nonce: number; expiresAfter: number; ack?: Ack[]; canceledSeq?: number; notSent?: true;
 };
 export type Ack = { state: 'fill' | 'resting' | 'rejected' | 'canceled' | 'unknown'; oid?: number; size?: string };
 export type Fill = {
@@ -46,22 +46,25 @@ export type Fill = {
 export type Position = { time: number; qty: bigint; open: string[] };
 export type BookStamp = { at: number; us: number };
 export const markNames = [
-  'start', 'streamOpen', 'snapshot', 'book', 'checkStart', 'checkEnd', 'decision', 'guard',
+  'start', 'preflightStart', 'preflightEnd', 'keyReady', 'streamOpen', 'snapshot', 'book', 'httpBook', 'fillAnchor', 'checkStart', 'checkEnd', 'decision', 'guard',
   'signStart', 'signed', 'persistStart', 'persisted', 'dispatch', 'socket', 'reused', 'lookup',
   'connected', 'tls', 'flushed', 'headers', 'ack', 'uncertain', 'fillPush', 'orderConfirmed',
-  'cancelStart', 'cancelConfirmed', 'matched', 'flat', 'review', 'stop', 'streamLost',
+  'cancelStart', 'cancelConfirmed', 'matched', 'flat', 'review', 'stop', 'streamLost', 'traceError', 'evidenceError',
 ] as const;
 export type MarkName = typeof markNames[number];
 export type Mark = BookStamp & { name: MarkName; seq: number; dex?: Dex; source?: number };
 export class Trace {
   readonly start = process.hrtime.bigint();
   readonly marks: Mark[] = [];
+  readonly trades = new Set<string>();
+  incomplete = false;
   readonly id = randomBytes(8).toString('hex');
   stamp(): BookStamp {
     return { at: Date.now(), us: Number((process.hrtime.bigint() - this.start) / 1000n) };
   }
   mark(name: MarkName, seq = 0, dex?: Dex, source?: number, stamp = this.stamp()) {
     if (this.marks.length < 600) this.marks.push({ ...stamp, name, seq, dex, source });
+    else this.incomplete = true;
   }
   once(name: MarkName, seq: number, dex?: Dex, source?: number, stamp?: BookStamp) {
     if (!this.marks.some(m => m.name === name && m.seq === seq && m.dex === dex)) this.mark(name, seq, dex, source, stamp);
@@ -69,7 +72,7 @@ export class Trace {
 }
 export type Intent = {
   version: 1; identity: string; markets: Pair<Market>; at: number; cap: string; estimatedLoss: string;
-  groups: Group[]; attempts: number; halt: boolean; done: boolean;
+  groups: Group[]; attempts: Pair<number>; halt: boolean; done: boolean;
 };
 export type Info = (body: Record<string, unknown>) => Promise<unknown>;
 export type Exchange = (payload: object, seq: number) => Promise<unknown>;

@@ -14,7 +14,8 @@ const SCALE = 100_000_000n;
 const BPS = 10_000n;
 const ENTRY_BPS = 5n;
 const EXIT_BPS = [ENTRY_BPS, 15n, 30n] as const;
-const FEE_BPS = 10n;
+// 测试在计费上预留每笔 30 bp，不套用增长模式优惠。最终损益始终按逐笔实际费用核算。
+const FEE_BPS = 30n;
 const HEADROOM_BPS = 10n;
 
 // Only positive capacity ceilings may discard sub-unit digits from activeAssetData.
@@ -77,8 +78,14 @@ export function planEntry(input: {
 }): { orders: [Planned, Planned]; cap: string; estimatedLoss: string } {
   if (!input?.markets || !input.books || !input.capacity) throw new Error('INVALID_INPUT');
   const { now, freeUsdc, markets, books, capacity } = input;
-  const cap = parseUnits(freeUsdc) * 150n / BPS;
-  if (cap < 10n * SCALE) throw new Error('NOTIONAL_TOO_SMALL');
+  const cash = parseUnits(freeUsdc);
+  const limits = [capacity.xyz, capacity.io].flatMap(v => {
+    if (!Array.isArray(v?.availableToTrade) || v.availableToTrade.length !== 2) throw new Error('INSUFFICIENT_CAPACITY');
+    return v.availableToTrade.map(n => decimal(n, true));
+  });
+  const available = limits.reduce((a, b) => a < b ? a : b, cash);
+  const cap = available * 150n / BPS;
+  if (cap < 10n * SCALE) throw new Error(available < cash ? 'INSUFFICIENT_CAPACITY' : 'NOTIONAL_TOO_SMALL');
   const entry = (dex: Dex) => {
     const market = markets[dex], step = lot(market);
     const { bid, ask } = quotes(books[dex], now);
@@ -134,4 +141,16 @@ export function planExit(dex: Dex, market: Market, book: Book, now: number, sign
   const { bid, ask } = quotes(book, now);
   const price = limit(buy ? ask : bid, market, buy, EXIT_BPS[attempt]);
   return { dex, asset: market.asset, buy, size: formatUnits(qty), price: formatUnits(price), reduceOnly: true };
+}
+
+// 确认仓位属于本轮、但两种盘口都失效时，按本轮实际成交价发只减仓 IOC。
+// 不把成交价冒充盘口，最大偏移与普通减险共用上限，禁止扩大净仓。
+export function fromEntryFill(dex: Dex, market: Market, price: string, signedQty: string, attempt: number): Planned {
+  if (!Number.isInteger(attempt) || attempt < 0 || attempt >= EXIT_BPS.length) throw new Error('INVALID_ATTEMPT');
+  const anchor = parseUnits(price), signed = parseUnits(signedQty);
+  const step = lot(market), buy = signed < 0n;
+  const qty = (buy ? -signed : signed) / step * step;
+  if (anchor <= 0n || !qty) throw new Error('INVALID_POSITION');
+  const px = limit(anchor, market, buy, EXIT_BPS[attempt]);
+  return { dex, asset: market.asset, buy, price: formatUnits(px), size: formatUnits(qty), reduceOnly: true };
 }

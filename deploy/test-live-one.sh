@@ -1,9 +1,18 @@
 #!/usr/bin/env bash
-# 仅限独立 GitHub 临时主机。运行被替换为合成交易所的临时制品，两个服务都禁止外网。
+# 仅限独立 GitHub 临时主机。不同测试使用各自的单元、账本、导入标志和回传目录，两个进程都禁止外网。
 set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
-[[ ! -e /opt/xyz-io-lab && ! -e /var/lib/trading-platform-dex && ! -e /var/lib/xyz-io-live-one ]]
-! getent passwd trading-platform-dex >/dev/null
+[[ ! -e /opt/xyz-io-lab && ! -e /var/lib/trading-platform-dex && ! -e /etc/systemd/system/trading-platform-dex.service ]]
+for suffix in '' -bad -pre -main -rev -corrupt; do
+  for base in /var/lib/xyz-io-live-one /var/lib/xyz-io-once-guard /run/xyz-io-timing; do
+    [[ ! -e $base$suffix && ! -L $base$suffix ]]
+  done
+done
+if getent passwd trading-platform-dex >/dev/null; then
+  echo 'unexpected old service identity'; exit 1
+else
+  [[ $? == 2 ]] || { echo 'getent failed'; exit 1; }
+fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 sudo useradd --system --no-create-home trading-platform-dex
@@ -16,102 +25,174 @@ User=trading-platform-dex
 ExecStart=/usr/bin/sleep 300
 EOF
 sudo systemctl daemon-reload
-node --input-type=module - "$work" <<'JS'
+node --input-type=module - "$work" "$(id -u trading-platform-dex)" <<'JS'
 import { readFileSync,writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { addressOf } from './live/sign.ts';
 import { livePackage } from './tools/live-package.ts';
 import { receiver } from './live/receipt.ts';
-const work=process.argv[2], source=path=>readFileSync(path,'utf8');
-const key='0x'+randomBytes(32).toString('hex'), user='0x'+'1'.repeat(40), agent=addressOf(key);
+const work=process.argv[2], dexUid=Number(process.argv[3]), source=path=>readFileSync(path,'utf8');
+if (!Number.isSafeInteger(dexUid) || dexUid<=0) throw Error('synthetic uid');
+const random=()=> '0x'+randomBytes(32).toString('hex');
+const key=random(), master=random(), user=addressOf(master).toLowerCase(), agent=addressOf(key).toLowerCase();
 const write=(p,s)=>writeFileSync(work+'/'+p,s,{mode:0o600});
 write('accounts.env','XYZ_REFERENCE=0x'+'2'.repeat(40)+'\nXYZ_ACCOUNT='+user+'\nIO_ACCOUNT='+user+'\n');
-write('test.json', JSON.stringify({version:1,entropy:{address:user,privateKey:key}}));
-write('seed',key+'\n');
+write('test.json',JSON.stringify({version:1,entropy:{address:user,privateKey:key}}));
+write('main.json',JSON.stringify({version:1,entropy:{address:user,privateKey:master}}));
+write('seed',key+'\n'+master+'\n');
 function replace(s,old,v) { if(s.split(old).length!==2)throw Error('missing fixture point');return s.replace(old,()=>v) }
-const mock=replace(source('test/helpers/live-sim.ts').replaceAll('../../live/','./'), 'const agent = addressOf(key).toLowerCase();', "const agent = '"+agent+"';");
-const build=livePackage(p=>{
-  let s=source(p);
-  if (p==='deploy/live-one.sh') {
-    s=replace(s,'# EMBED_LIVE_SOURCES', 'cat >"$work/sim.ts" <<\'CI_SIM\'\n'+mock+'CI_SIM\n# EMBED_LIVE_SOURCES');
+let mock=replace(source('test/helpers/live-sim.ts').replaceAll('../../live/','./'),
+  'const agent = addressOf(key).toLowerCase();', "const agent = '"+agent+"';");
+mock=replace(mock,"const user = '0x' + '1'.repeat(40);","const user = '"+user+"';");
+for (const name of ['success','bad','pre','main','rev','corrupt','tamper']) {
+  const suffix=name==='success'||name==='tamper'?'':'-'+name;
+  const build=livePackage(p=>{
+    let s=source(p);
+    if (p==='deploy/live-one.sh') {
+      s=replace(s,'# EMBED_LIVE_SOURCES', 'cat >"$work/sim.ts" <<\'NVDA_ONE_SOURCE\'\n'+mock+'NVDA_ONE_SOURCE\n# EMBED_LIVE_SOURCES');
+      if (name==='tamper') s=replace(s,'# EMBED_LIVE_SOURCES','# EMBED_LIVE_SOURCES\nprintf "x" >>"$work/worker.ts"');
+    }
+    if (p==='live/broker.ts') {
+      s=replace(s,"'Type=exec', 'DynamicUser=yes'", "'Type=exec', 'PrivateNetwork=yes', 'DynamicUser=yes'");
+    }
+    if (p==='live/worker.ts') {
+      s=replace(s,"import { client, connect } from './network.ts';", "import { simulator } from './sim.ts';\nimport {readFileSync,accessSync,constants,writeFileSync,appendFileSync,existsSync} from 'node:fs';");
+      s=replace(s,'  const trace = new Trace();', `
+        if(process.getuid()===0 || process.getuid()===${dexUid}) throw Error('uid');
+        appendFileSync('starts','1');
+        for (const file of ['/opt/xyz-io-lab/accounts.env','/var/lib/trading-platform-dex/live-keys.json','/var/lib/xyz-io-once-guard']) {
+          let readable = true;
+          try { accessSync(file,constants.R_OK); } catch { readable = false; }
+          if (readable) throw Error('file isolation');
+        }
+        const sim=simulator({after:()=>{}});
+        ${name==='pre'?'sim.state.leverage=2;':''}
+        const a=sim.args();
+        const trace=a.trace;
+      `);
+      s=replace(s,'// KEY_READY',`
+        for(const f of ['cmdline','environ']){
+          if(readFileSync('/proc/self/'+f,'utf8').includes(key.slice(2))) throw Error('key leaked');
+        }
+        writeFileSync('key-ready','1');
+      `+(name==='rev'?`
+        for(let i=0;i<600 && !existsSync('/run/xyz-resume-test');i++) await new Promise(r=>setTimeout(r,10));
+        if(!existsSync('/run/xyz-resume-test')) throw Error('sync failed');
+      `:''));
+      s=replace(s,'const http = client(trace);', 'const http={...a.transport,close:()=>{}};');
+      s=replace(s,'const socket = connect(user, trace);', 'const socket={feed:a.transport.feed,close:()=>{}};');
+    }
+    for (const id of ['xyz-io-live-one','xyz-io-once-guard','xyz-io-timing']) s=s.replaceAll(id,id+suffix);
+    return s;
+  });
+  if(!build.script.includes('PrivateNetwork=yes')||build.script.includes(key)||build.script.includes(master))throw Error('CI fixture');
+  write(name+'.sh',build.script);
+  if (name==='success') {
+    write('receiver',receiver(build.hash).address);
+    write('other',receiver(build.hash).address);
   }
-  if (p==='live/broker.ts') {
-    s=replace(s,"'Type=exec', 'DynamicUser=yes'", "'Type=exec', 'PrivateNetwork=yes', 'DynamicUser=yes'");
-  }
-  if (p==='live/worker.ts') {
-    s=replace(s,"import { client, connect } from './network.ts';", "import { simulator } from './sim.ts';\nimport {readFileSync,accessSync,constants} from 'node:fs';");
-    s=replace(s,'  const trace = new Trace();', `
-      for (const file of ['/opt/xyz-io-lab/accounts.env','/var/lib/trading-platform-dex/live-keys.json']) {
-        let readable = true;
-        try { accessSync(file,constants.R_OK); } catch { readable = false; }
-        if (readable) throw Error('file isolation');
-      }
-      for(const f of ['cmdline','environ']){
-        if(readFileSync('/proc/self/'+f,'utf8').includes(key.slice(2))) throw Error('key leaked');
-      }
-      const sim=simulator({after:()=>{}});
-      const a=sim.args();
-      const trace=a.trace;
-      if(process.getuid()===0 || process.getuid()===Number(process.env.DEX_UID)) throw Error('uid');
-      if((await import('node:fs')).existsSync('/run/xyz-revoke-test')) {
-        writeFileSync('ready','1');
-        await new Promise(r=>setTimeout(r,1400));
-      }
-    `.replace("  for (const file", "  const {writeFileSync}=await import('node:fs'); for (const file"));
-    s=replace(s,'const http = client(trace);', 'const http={...a.transport,close:()=>{}};');
-    s=replace(s,'const socket = connect(user, trace);', 'const socket={feed:a.transport.feed,close:()=>{}};');
-  }
-  return s;
-});
-if(!build.script.includes('PrivateNetwork=yes')||build.script.includes(key))throw Error('CI fixture');
-write('test.sh',build.script);
-write('receiver', receiver(build.hash).address);
-JS
-sudo install -m 600 "$work/accounts.env" /opt/xyz-io-lab/accounts.env
-cred=/var/lib/trading-platform-dex/live-keys.json
-sudo install -m 600 -o trading-platform-dex "$work/test.json" "$cred"
-state=/var/lib/xyz-io-live-one
-invoke() { sudo bash "$work/test.sh" --nvda-one "$(cat "$work/receiver")" >"$work/out" 2>&1; }
-blocked() {
-  if invoke; then echo 'expected refusal'; exit 1; fi
-  if ! grep -Fq "$1" "$work/out"; then
-    grep -Eo '"(status|reason)":"[A-Z_]+"' "$work/out" || true
-    echo "expected $1"; exit 1
-  fi
-  [[ ! -e $state/claimed ]] && sudo test ! -f "$state/claimed"
 }
+JS
+account=/opt/xyz-io-lab/accounts.env
+cred=/var/lib/trading-platform-dex/live-keys.json
+state=/var/lib/xyz-io-live-one
+guard=/var/lib/xyz-io-once-guard
+box=/run/xyz-io-timing/report.bin
+sudo install -m 600 "$work/accounts.env" "$account"
+install_key() { sudo install -m 600 -o trading-platform-dex "$work/$1.json" "$cred"; }
+install_key test
+invoke() { sudo bash "$work/$1.sh" --nvda-one "$(cat "$work/${2:-receiver}")" >"$work/out" 2>&1; }
+expect() {
+  if grep -F -- "$1" "$work/out" >/dev/null; then return; else
+    [[ $? == 1 ]] || { echo 'grep failed'; exit 1; }
+  fi
+  echo "expected $1"; exit 1
+}
+absent() {
+  if "$@" >/dev/null; then echo 'sensitive value in test output'; exit 1; else
+    [[ $? == 1 ]] || { echo 'grep failed'; exit 1; }
+  fi
+}
+blocked() {
+  if invoke "$1"; then echo 'expected refusal'; exit 1; fi
+  expect "$2"
+  absent grep -F -f "$work/seed" "$work/out"
+}
+blocked tamper '程序文件校验失败'
+sudo test ! -e "$guard/imported"
 sudo systemctl start trading-platform-dex.service
-blocked '旧 DEX 签名服务未停用'
+blocked bad OLD_SERVICE_ACTIVE
 sudo systemctl stop trading-platform-dex.service
 sudo chmod 644 "$cred"
-blocked IMPORT_KEYS
+blocked bad IMPORT_KEYS
 sudo chmod 600 "$cred"
-sudo touch /run/xyz-revoke-test
-invoke & pid=$!
-for _ in {1..140}; do sudo test -e "$state/ready" && break; sleep 0.05; done
-sudo test -e "$state/ready"
+sudo chown root "$cred"
+blocked bad IMPORT_KEYS
+sudo test ! -e "$guard-bad/imported"
+sudo test ! -e "$state-bad/claimed"
+
+# 公开账户预检失败不得打开私钥，连文件都不存在时也应显示原来的公开预检原因。
+sudo mv "$cred" "$cred.unavailable"
+blocked pre LEVERAGE_NOT_ONE
+sudo test ! -e "$guard-pre/imported"
+sudo test ! -e "$state-pre/key-ready"
+
+# 所有权和格式检查通过后，损坏的内容和主密钥也消耗本次导入。再换正确文件仍须锁止。
+printf 'invalid' | sudo tee "$cred" >/dev/null
+sudo chmod 600 "$cred"
+sudo chown trading-platform-dex "$cred"
+blocked corrupt IMPORT_KEYS
+sudo test -f "$guard-corrupt/imported"
+install_key test
+blocked corrupt IMPORT_STATE_UNVERIFIED
+sudo test ! -e "$state-corrupt/key-ready"
+install_key main
+blocked main API_WALLET_REQUIRED
+sudo test -f "$guard-main/imported"
+sudo test ! -e "$state-main/key-ready"
+sudo test ! -e "$state-main/claimed"
+install_key test
+blocked main IMPORT_STATE_UNVERIFIED
+[[ $(sudo stat -c %s "$state-main/starts") == 1 ]]
+
+# 在已经发放密钥、首次写入之前撤销原文件。放行后必须收到 DENY，不能触发交易。
+invoke rev & pid=$!
+for _ in {1..140}; do sudo test -e "$state-rev/key-ready" && break; sleep 0.05; done
+sudo test -f "$state-rev/key-ready"
+sudo test -f "$guard-rev/imported"
 sudo touch "$cred"
+sudo touch /run/xyz-resume-test
 if wait "$pid"; then echo 'revocation bypass'; exit 1; fi
-grep -q SOURCE_REVOKED "$work/out"
-sudo test ! -f "$state/claimed"
-sudo rm /run/xyz-revoke-test
-invoke || { grep -Eo '"(status|reason)":"[A-Z_]+"' "$work/out" || true; exit 1; }
+expect SOURCE_REVOKED
+sudo test ! -e "$state-rev/claimed"
+blocked rev IMPORT_STATE_UNVERIFIED
+[[ $(sudo stat -c %s "$state-rev/starts") == 1 ]]
+
+invoke success || { echo 'synthetic one-shot failed'; exit 1; }
 node --input-type=module - "$work/out" <<'JS'
 import {readFileSync} from 'node:fs';
 const r=JSON.parse(readFileSync(process.argv[2],'utf8'));
 if (!/^[0-9a-f]{64}$/.test(r.receipt)||r.status!=='FLAT'||r.fillCount!==4||r.ms.batches.length!==2||r.ms.batches[0].xyzFirstFill===null)throw Error('end-to-end');
 JS
-! grep -qE '0x[0-9a-f]{32}' "$work/out"
-sudo test -f "$state/claimed"
-sudo test -f "$state/intent.json"
+absent grep -E '0x[0-9a-f]{32}' "$work/out"
+sudo cmp -s "$work/out" "$guard/outcome"
+[[ $(sudo stat -c '%u:%a' "$guard") == 0:700 && $(sudo stat -c '%u:%a:%h' "$guard/imported") == 0:600:1 ]]
 [[ $(sudo stat -c '%a' "$state/claimed") == 600 ]]
-box=$(sha256sum /run/xyz-io-timing/report.bin)
-saved=$(sudo sha256sum "$state/intent.json" "$state/claimed" "$state/result.json")
-invoke
-grep -q '"status":"LOCKED"' "$work/out"
-[[ $(sha256sum /run/xyz-io-timing/report.bin) == "$box" ]]
-[[ $(sudo sha256sum "$state/intent.json" "$state/claimed" "$state/result.json") == "$saved" ]]
-sudo journalctl -u xyz-io-live-one.service -u xyz-io-once-guard.service --no-pager >"$work/log"
-if sudo grep -r -Fq -f "$work/seed" "$state/" "$work/out" "$work/log"; then echo 'test credential leaked'; exit 1; fi
+snapshot() { sudo sha256sum "$state/intent.json" "$state/claimed" "$state/result.json" "$state/starts" "$guard/outcome" "$guard/verified" "$box"; }
+saved=$(snapshot)
+sudo mv "$cred" "$cred.saved"
+sudo mv "$account" "$account.saved"
+invoke success other
+expect '"status":"LOCKED"'
+expect '"previousStatus":"FLAT"'
+[[ $(snapshot) == "$saved" ]]
+# 导入标记损坏后仍保持锁止。不能把受损的证据视为已成功归零。
+printf 'broken' | sudo tee "$guard/imported" >/dev/null
+blocked success IMPORT_STATE_UNVERIFIED
+[[ $(snapshot) == "$saved" ]]
+sudo journalctl -u 'xyz-io-live-one*.service' -u 'xyz-io-once-guard*.service' --no-pager >"$work/log"
+for suffix in '' -bad -pre -main -rev -corrupt; do
+  absent sudo grep -arF -f "$work/seed" "$state$suffix/" "$guard$suffix/" "$work/out" "$work/log"
+done
 [[ $(systemctl is-active trading-platform-dex.service) == inactive ]]
 echo 'Synthetic systemd one-shot, private IPC, revocation, receipt and restart checks passed'

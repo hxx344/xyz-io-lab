@@ -10,9 +10,9 @@ test('一次持久化双腿开仓后只减仓，推送早于 ACK，费用与资�
   const r = await sim.run();
   assert.equal(r.status, 'FLAT', r.reason);
   assert.equal(r.reason, 'VERIFIED');
-  assert.equal(r.netUsdc, '-0.027');
+  assert.equal(r.netUsdc, '-0.05904');
   assert.equal(r.feeUsdc, '0.008');
-  assert.equal(r.fundingUsdc, '0.001');
+  assert.equal(r.fundingUsdc, '0');
   assert.equal(r.capUsdc, '14.175');
   assert.equal(r.fillCount, 4);
   assert.equal(sim.state.beforeHistory, false);
@@ -142,7 +142,7 @@ test('止损、缺资金费或推送分别保留，不能用同步 ACK 替代成
   const loss = await high.run();
   assert.equal(loss.reason, 'LOSS_STOP');
   assert.equal(loss.halt, true);
-  assert.equal(loss.netUsdc, '-2.419');
+  assert.equal(loss.netUsdc, '-2.45104');
   assert.equal(high.orders().length, 2);
 });
 
@@ -165,8 +165,11 @@ test('重复推送去重，外部成交、冲突和已过期的现场均不能�
     const r = await execute(args);
     assert.equal(r.status, 'ATTENTION', kind);
     assert.equal(r.netUsdc, null);
-    if (kind === 'dangling') assert.equal(sim.orders().slice(1).flat().some(o => o.a === 130001), false);
-    else assert.equal(sim.orders().length, 1, kind);
+    if (kind === 'old') assert.equal(sim.orders().length, 1, kind);
+    else {
+      const confirmed = kind === 'identity' ? 130001 : 120001;
+      assert.deepEqual(sim.orders().slice(1).flat().map(o => [o.a, o.r]), [[confirmed, true]], kind);
+    }
   }
 });
 
@@ -180,4 +183,144 @@ test('先占用后断电、损坏、并发启动均不能新开', async t => {
   const twice = simulator(t);
   await Promise.all([twice.run(), twice.run()]);
   assert.equal(twice.orders().filter(s => s.some(o => !o.r)).length, 1);
+});
+
+test('本轮开始前刚有同品种成交，阻止开仓并保留单次额度', async t => {
+  const sim = simulator(t);
+  const args = sim.args(), info = args.transport.info;
+  args.transport.info = async body => body.type === 'userFillsByTime' ? [{ coin:'xyz:NVDA', time:Date.now()-1200 }] : info(body);
+  assert.equal((await execute(args)).reason, 'RECENT_ACTIVITY');
+  assert.equal(sim.calls.length, 0);
+  assert.equal(sim.ledger.taken(), false);
+});
+
+test('落盘后重核签名资格，在发送前被吊销时保持已占用，绝不调用传输', async t => {
+  const sim = simulator(t);
+  let checks = 0;
+  const r = await execute({ ...sim.args(), authorize: async () => { if (++checks === 2) throw Error('SOURCE_REVOKED'); } });
+  assert.equal(r.reason, 'SOURCE_REVOKED');
+  assert.equal(sim.ledger.taken(), true);
+  assert.ok(sim.ledger.read()?.groups[0].notSent);
+  assert.equal(sim.calls.length, 0);
+  assert.equal((await sim.run()).status, 'ATTENTION');
+  assert.equal(sim.calls.length, 0);
+});
+
+test('历史和推送按腿比对，核准期间的新外部成交只能阻断有冲突的腿', async t => {
+  for (const which of [3,4]) {
+    const sim = simulator(t);
+    const run = sim.args();
+    let count = 0;
+    run.authorize = async () => {
+      if (++count !== which) return;
+      const f = sim.fills[0];
+      run.transport.feed.pushes.push({ data:{...f, oid:999999, tid:9001}, stamp: run.trace.stamp() });
+    };
+    const result = await execute(run);
+    assert.equal(result.status, 'ATTENTION');
+    assert.deepEqual(sim.orders().slice(1).flat().map(o => [o.a, o.r]), [[120001,true]]);
+    assert.equal(sim.positions.io, 0n);
+    assert.notEqual(sim.positions.xyz, 0n);
+  }
+});
+
+test('某腿已有成交却查不到单号，另一腿安全减险，查无不能核销', async t => {
+  const sim = simulator(t), args = sim.args();
+  sim.state.loseAck = true;
+  const send = args.transport.exchange;
+  args.transport.exchange = async (payload, seq) => {
+    try { return await send(payload, seq); }
+    finally { if (seq === 1) sim.statuses.delete(sim.orders()[0][1].c); }
+  };
+  const r = await execute(args);
+  assert.equal(r.status, 'ATTENTION');
+  assert.equal(sim.positions.xyz, 0n);
+  assert.notEqual(sim.positions.io, 0n);
+  assert.deepEqual(sim.orders().slice(1).flat().map(o => [o.a,o.r]), [[130001,true]]);
+});
+
+test('非关键日志落盘失败、WS 与 HTTP 盘口都缺失仍撤本轮余单并只减险', async t => {
+  const sim = simulator(t);
+  const args = sim.args();
+  sim.state.mode = 'resting';
+  const send = args.transport.exchange;
+  args.transport.exchange = async (payload, seq) => {
+    const outcome = await send(payload, seq);
+    args.transport.feed.book = () => undefined;
+    args.transport.snapshot = async () => { throw Error('timeout'); };
+    return outcome;
+  };
+  const ledger = { ...args.ledger, trace: () => { throw Error('io'); }, observe: () => { throw Error('io'); } };
+  const r = await execute({...args, ledger});
+  assert.equal(r.status, 'PARTIAL_FLAT');
+  assert.equal(r.reason, 'PARTIAL_TRACE');
+  assert.ok(r.trace.some(m => m.name === 'fillAnchor'));
+  assert.ok(sim.state.canceled);
+  assert.deepEqual(sim.positions, {xyz:0n,io:0n});
+  assert.ok(sim.orders()[1].every(o => o.r));
+});
+
+test('同一接收微秒和成交毫秒的两个不同成交均保留，反复核账不重计', async t => {
+  const sim = simulator(t), args = sim.args(), send = args.transport.exchange;
+  args.transport.exchange = async (payload, seq) => {
+    const response = await send(payload,seq);
+    if (seq === 1) {
+      const first = sim.fills[0];
+      first.sz = '0.058';
+      const second = {...first,tid:9001,startPosition:'0.058'};
+      sim.fills.push(second);
+      const stamp = args.transport.feed.pushes[0].stamp;
+      args.transport.feed.pushes.splice(0,1,{data:first,stamp},{data:second,stamp});
+    }
+    return response;
+  };
+  const r = await execute(args);
+  assert.equal(r.reason, 'VERIFIED');
+  const captured = r.trace.filter(m => m.name === 'fillPush');
+  assert.equal(captured.length, 5);
+  assert.equal(captured[0].us, captured[1].us);
+  assert.equal(r.fillCount, 5);
+});
+
+test('回执和成交流水可确认减险，但缺逐单终态不能报告已核验；净额矛盾不展示盈利', async t => {
+  const absent = simulator(t);
+  absent.state.unknown = true;
+  const miss = await absent.run();
+  assert.equal(miss.status,'ATTENTION');
+  assert.equal(miss.reason,'MISSING_ORDER_STATUS');
+  assert.deepEqual(absent.positions,{xyz:0n,io:0n});
+  assert.equal(miss.netUsdc,null);
+  const sim = simulator(t), args = sim.args();
+  const send = args.transport.exchange;
+  args.transport.exchange = async (payload,seq) => {
+    const reply = await send(payload,seq);
+    if (seq !== 1) {
+      sim.fills.at(-1)!.closedPnl = '40';
+      args.transport.feed.pushes.at(-1)!.data.closedPnl = '40';
+    }
+    return reply;
+  };
+  const mismatch = await execute(args);
+  assert.equal(mismatch.reason,'PNL_MISMATCH');
+  assert.equal(mismatch.netUsdc,null);
+});
+
+test('撤单意图先于实际调用中断，恢复按原编号重撤且不重复开仓', async t => {
+  const sim = simulator(t);
+  sim.state.mode = 'resting';
+  const args = sim.args(), save = args.ledger.save;
+  let crashed = false;
+  args.ledger.save = (state, first) => {
+    save(state,first);
+    if (state.groups.at(-1)?.kind === 'cancel' && !crashed) { crashed = true; throw Error('interrupted'); }
+  };
+  const interrupted = await execute(args);
+  assert.equal(interrupted.status,'ATTENTION');
+  assert.equal(sim.state.canceled,false);
+  assert.equal(sim.ledger.read()?.groups.at(-1)?.kind,'cancel');
+  sim.connect();
+  const r = await sim.run();
+  assert.equal(r.status,'PARTIAL_FLAT',r.reason);
+  assert.equal(sim.state.canceled,true);
+  assert.equal(sim.orders().filter(rows => !rows[0].r).length,1);
 });

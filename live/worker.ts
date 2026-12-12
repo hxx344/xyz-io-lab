@@ -1,8 +1,12 @@
 // 只由本机单次临时服务通过匿名管道拉起。无套接字监听、配置文件或外部输入参数。
 import { createInterface } from 'node:readline';
 import { realpathSync } from 'node:fs';
-import { account, check, record, Trace } from './common.ts';
+import { account, check, codeOf, record, Trace, type LiveResult } from './common.ts';
+import { agentExpiry, availability, avoidFunding, markets, positions, quiet } from './venue.ts';
+import { addressOf } from './sign.ts';
 import { execute } from './engine.ts';
+import { planEntry } from './sizing.ts';
+import { books, waitPair, warmStream } from './network.ts';
 import { journal } from './ledger.ts';
 import { client, connect } from './network.ts';
 import { safeResult } from './report.ts';
@@ -23,10 +27,11 @@ async function worker() {
     } finally { clearTimeout(timer); }
   }
   const auth = record(JSON.parse(await read()));
-  const user = account(auth.user), key = auth.key;
-  check(typeof key === 'string' && /^0x[a-f0-9]{64}$/.test(key), 'WALLET_FORMAT');
+  const user = account(auth.user);
   const ledger = journal('.');
+  check(!ledger.taken(), 'EXISTING_INTENT');
   const trace = new Trace();
+  trace.mark('start');
   let id = 0;
   async function authorize() {
     const request = 'CHECK ' + (++id);
@@ -36,10 +41,35 @@ async function worker() {
   const http = client(trace);
   const socket = connect(user, trace);
   try {
-    const result = safeResult(await execute({ user, key, ledger, trace, authorize, transport: { ...http, feed: socket.feed } }));
+    let result: LiveResult;
+    try {
+      // 先做公开查询，旧账户或额度不符时没有任何读取 API 私钥的请求。
+      avoidFunding(Date.now());
+      trace.mark('preflightStart');
+      const [meta, funds] = await Promise.all([markets(http.info), availability(http.info, user),
+        quiet(http.info, user, Date.now() - 5000), positions(http.info, user, Date.now, true), warmStream(socket.feed)]);
+      const pair = await waitPair(socket.feed);
+      avoidFunding(Date.now());
+      planEntry({ now: Date.now(), markets: meta, books: books(pair), ...funds });
+      trace.mark('preflightEnd');
+      process.stdout.write('AGENT\n');
+      const agent = account(record(JSON.parse(await read())).agent);
+      await agentExpiry(http.info, user, agent, Date.now);
+      process.stdout.write('KEY\n');
+      const key = record(JSON.parse(await read())).key;
+      check(typeof key === 'string' && /^0x[a-f0-9]{64}$/.test(key) && addressOf(key).toLowerCase() === agent, 'WALLET_FORMAT');
+      trace.mark('keyReady');
+      // KEY_READY
+      await authorize();
+      result = await execute({ user, key, ledger, trace, authorize, transport: { ...http, feed: socket.feed } });
+    } catch (e) {
+      const taken = ledger.taken();
+      result = { status: taken ? 'ATTENTION' : 'BLOCKED', reason: codeOf(e), consumed: taken, halt: taken, trace: trace.marks,
+        capUsdc: null, qty: null, netUsdc: null, feeUsdc: null, fundingUsdc: null, fillCount: 0, entryFills: 0, exitFills: 0 };
+    }
+    result = safeResult(result);
     if (result.status !== 'LOCKED') {
-      ledger.trace(trace);
-      ledger.finish(result);
+      try { ledger.trace(trace); ledger.finish(result); } catch { result.reason = 'REPORT_WRITE_FAILED'; }
     }
     await new Promise<void>(resolve => process.stdout.write('DONE ' + JSON.stringify(result) + '\n', () => resolve()));
   } finally {

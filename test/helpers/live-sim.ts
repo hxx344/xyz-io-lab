@@ -18,6 +18,13 @@ type Send = {
 type Outcome = 'both' | 'miss' | 'one' | 'partial' | 'resting' | 'double' | 'rejectExit';
 
 export function simulator(t: TestContext) {
+  // 固定模拟窗口在同一非结算小时，避免 CI 在整点前后偶发受真实时间影响。
+  const now = Date.now;
+  if (now() % 3_600_000 < 10_000 || now() % 3_600_000 >= 3_420_000) {
+    const origin = now();
+    Date.now = () => 1_800_000_900_000 + now() - origin;
+    t.after(() => { Date.now = now; });
+  }
   const dir = mkdtempSync(join(tmpdir(), 'xyz-one-sim-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const ledger = journal(dir);
@@ -51,7 +58,7 @@ export function simulator(t: TestContext) {
       case 'perpDexs': return [null, { name: 'other' }, { name: 'io' }, { name: 'xyz' }];
       case 'meta': return { collateralToken: 0, universe: [{ name: d + ':OTHER', isDelisted: true },
         { name: state.wrongCoin ? 'NVDA' : coin(d), szDecimals: 3 }] };
-      case 'userRole': return { role: 'agent', data: { user: state.auth ? user : '0x' + '3'.repeat(40) } };
+      case 'userRole': return req.user === user ? { role:'user' } : { role: 'agent', data: { user: state.auth ? user : '0x' + '3'.repeat(40) } };
       case 'extraAgents': return [{ address: agent, validUntil: Date.now() + 600000 }];
       case 'userAbstraction': return 'unifiedAccount';
       case 'activeAssetData': return { user, coin: req.coin, markPx: '120.5', leverage: { type: 'cross', value: state.leverage },
@@ -67,12 +74,12 @@ export function simulator(t: TestContext) {
       case 'orderStatus': return !state.unknown && statuses.has(String(req.oid)) ?
         { status: 'order', order: statuses.get(String(req.oid)) } : { status: 'unknownOid' };
       case 'userFillsByTime': {
-        if (state.late-- > 0) return [];
+        if (fills.length && state.late-- > 0) return [];
         return fills.map(f => ({...f, feeToken: 'USDC'}));
       }
       case 'userFunding': {
         if (state.fundingFail) throw Error('offline');
-        return fills.length ? [{ time: fills[0].time, delta: { coin: fills[0].coin, type: 'funding', usdc: '0.001' } }] : [];
+        return [];
       }
       case 'l2Book': return book(String(req.coin).startsWith('xyz:') ? 'xyz' : 'io');
       default: throw Error('unhandled');
@@ -101,7 +108,7 @@ export function simulator(t: TestContext) {
       const reject = o.r ? state.mode === 'rejectExit' :
         (state.mode === 'miss' || (i && ['one', 'resting'].includes(state.mode)));
       const rest = !o.r && i === 1 && state.mode === 'resting';
-      const qty = reject ? 0n : !o.r && i === 1 && state.mode === 'partial' ? 20_00000n : parseUnits(o.s);
+      const qty = reject ? 0n : !o.r && i === 1 && state.mode === 'partial' ? 2_000_000n : parseUnits(o.s);
       const remaining = parseUnits(o.s) - qty;
       statuses.set(o.c, {
         order: { cloid: o.c, oid, coin: coin(d), timestamp: at, side: o.b ? 'B' : 'A', origSz: o.s,
@@ -110,9 +117,11 @@ export function simulator(t: TestContext) {
       });
       if (rest) return { resting: { oid } };
       if (reject) return { error: 'no liquidity' };
+      const entryPx = parseUnits(fills.find(f => f.coin === coin(d))?.px ?? o.p);
+      const pnl = (parseUnits(o.p) - entryPx) * (o.b ? -qty : qty) / 100_000_000n;
       const f: Fill = { oid, tid: 1000 + oid, time: at, coin: coin(d), side: o.b ? 'B' : 'A',
         sz: formatUnits(qty), px: o.p, fee: state.loss ? '0.6' : '0.002',
-        startPosition: formatUnits(positions[d]), closedPnl: o.r ? '-0.01' : '0' };
+        startPosition: formatUnits(positions[d]), closedPnl: o.r ? formatUnits(pnl) : '0' };
       positions[d] += o.b ? qty : -qty;
       fills.push(f);
       if (!state.noPush) {
