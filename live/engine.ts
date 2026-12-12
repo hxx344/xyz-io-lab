@@ -11,6 +11,7 @@ import { agentExpiry, availability, avoidFunding, funding, markets, positions, q
 export type Run = {
   user: string; key: string; ledger: Ledger; transport: Transport; trace: Trace;
   authorize: () => Promise<void>; delay?: (ms: number) => Promise<void>;
+  prepared?: { user: string; agent: string; meta: Awaited<ReturnType<typeof markets>>; validUntil: number; checkedAt: number };
 };
 
 const tag = (o: Planned): Item => ({ ...o, cloid: '0x' + randomBytes(16).toString('hex') });
@@ -68,6 +69,10 @@ export async function execute(run: Run): Promise<LiveResult> {
     trace.mark('signed', seq);
     protect();
     requireClock();
+    if (kind === 'exit') {
+      check(orders.every(o => s.attempts[o.dex] < 3) && new Set(orders.map(o => o.dex)).size === orders.length, 'EXIT_LIMIT');
+      for (const o of orders) s.attempts[o.dex]++;
+    }
     s.groups.push(g);
     trace.mark('persistStart', seq);
     ledger.save(s, first);
@@ -81,6 +86,7 @@ export async function execute(run: Run): Promise<LiveResult> {
       check(safeAge(nonce, 500), 'SLOW_COMMIT');
     } catch (error) {
       g.notSent = true;
+      if (kind === 'exit') for (const o of orders) s.attempts[o.dex]--;
       ledger.save(s, false);
       throw error;
     }
@@ -91,6 +97,7 @@ export async function execute(run: Run): Promise<LiveResult> {
     }
     // 发送资格、编号已先持久化。回执和观测的写入故障不得跳过撤余单和减险。
     try { ledger.save(s, false); } catch { trace.incomplete = true; trace.once('evidenceError', seq); }
+    recordEvidence();
     return g;
   }
   async function cancel(s: Intent, batch: Group) {
@@ -127,18 +134,19 @@ export async function execute(run: Run): Promise<LiveResult> {
         if (!temporary.has(codeOf(e)) || i === 1 || performance.now() - started >= 32_000) throw e;
         continue;
       }
+      check(!t.budget?.waitFor(320), 'LOW_IP_BUDGET');
       for (const d of dexes) trace.mark('book', 1, d, data[d].data.time, data[d].stamp);
       trace.mark('decision', 1);
       const s: Intent = state = { version: 1, identity, markets: meta, at: Date.now(), cap: plan.cap,
-        estimatedLoss: plan.estimatedLoss, groups: [], attempts: both(() => 0), halt: false, done: false };
+        estimatedLoss: plan.estimatedLoss, groups: [], attempts: both(() => 0), conflicts: both(() => false),
+        observed: both(() => ({})), halt: false, done: false };
       evidence.entry = { checkedAt: fresh, books: data, baselineAt: both(d => baseline[d].time), plan };
-      const g = await submit(s, 'entry', plan.orders.map(tag), () => {
+      await submit(s, 'entry', plan.orders.map(tag), () => {
         avoidFunding(Date.now());
         check(safeAge(fresh, 3000) && dexes.every(d => Date.now() - baseline[d].time <= 3000), 'OLD_ACCOUNT');
         const revised = planEntry({ ...input, books: books(sample(t.feed)), now: Date.now() });
         check(JSON.stringify(revised.orders) === JSON.stringify(plan.orders), 'BOOK_CHANGED');
       });
-      if (!full(g)) await cancel(s, g);
       return s;
     }
     throw Error('NO_OPPORTUNITY');
@@ -152,15 +160,16 @@ export async function execute(run: Run): Promise<LiveResult> {
       try { read.set(d, await exitBook(t, d, trace)); } catch { /* 此腿改用本轮已核实的成交价格保护。 */ }
     }));
     await guard(seq);
-    function unchanged() {
-      check(t.feed.pushes.length === p.received && !t.feed.polluted(), 'PUSH_CHANGED');
+    function unchanged(legs: Dex[]) {
+      check(t.feed.pushes.length === p.received && legs.every(d => !t.feed.polluted(d)), 'PUSH_CHANGED');
     }
-    unchanged();
+    unchanged(todo);
     const exits: Item[] = [];
+    const anchored = new Set<Dex>();
     for (const d of todo) {
       const pos = p.current[d], b = read.get(d);
       if (Date.now() - pos.time > 3000 || pos.qty !== p.net[d] || pos.open.length) continue;
-      const attempt = s.attempts[d]++;
+      const attempt = s.attempts[d];
       let order: Planned | undefined;
       if (b) {
         try {
@@ -173,39 +182,57 @@ export async function execute(run: Run): Promise<LiveResult> {
         if (!anchor || !safeAge(anchor.time, 90_000)) continue;
         try {
           order = fromEntryFill(d, s.markets[d], anchor.px, formatUnits(p.net[d]), attempt);
+          anchored.add(d);
           trace.mark('fillAnchor', seq, d, anchor.time);
         } catch { continue; }
       }
       exits.push(tag(order));
     }
-    // 每条腿分别记录尝试，只有成功构成的只减指令可进入发送阶段。
-    ledger.save(s, false);
+    // 无报价、持仓过期或调用传输前被否决均不扣减实际委托次数。
     check(exits.length > 0, 'NO_EXIT_QUOTE');
     evidence['exit' + seq] = { current: p.current, books: Object.fromEntries(read), orders: exits };
     trace.mark('decision', seq);
     const g = await submit(s, 'exit', exits, () => {
-      unchanged();
+      unchanged(exits.map(o => o.dex));
       for (const o of exits) {
-        const d = o.dex;
-        check(Date.now() - p.current[d].time <= 3000 && !p.unsafe[d], 'EXIT_POSITION_CHANGED');
+        const d = o.dex, now = Date.now();
+        check(now - p.current[d].time <= 3000 && !p.unsafe[d], 'EXIT_POSITION_CHANGED');
+        if (anchored.has(d)) check(safeAge(p.anchors[d]!.time, 90_000), 'STALE_ANCHOR');
+        else {
+          const quote = read.get(d)!.data;
+          check(safeAge(quote.at, 2000) && now - quote.time <= 2000 && quote.time <= now + 250, 'STALE_BOOK');
+        }
       }
     });
     if (!full(g)) await cancel(s, g);
   }
   async function recover(s: Intent): Promise<LiveResult> {
     let reason = 'RECONCILE_LIMIT';
-    // 意图可早于发送，绝不重发。未知单只按原 cloid 撤余单和核对。
-    for (const g of s.groups.slice()) {
-      const sent = s.groups.filter(c => c.canceledSeq === g.seq);
-      if (g.kind !== 'cancel' && !g.notSent && !full(g) && (!sent.length || !sent.at(-1)?.ack)) await cancel(s, g);
-    }
-    for (let turn = 0; turn < 12 && performance.now() - started < 78_000; turn++) {
+    // 意图可早于发送，绝不重发。先撤本轮余单，再为下一组查证和终态复查留足额度。
+    const deadline = Math.min(started + 105_000, performance.now() + 92_000);
+    for (let turn = 0; turn < 12 && performance.now() < deadline; turn++) {
       try {
+        for (const g of s.groups.slice()) {
+          if (g.kind === 'cancel' || g.notSent || full(g)) continue;
+          const sent = s.groups.filter(c => c.canceledSeq === g.seq);
+          if (!sent.length || !sent.at(-1)?.ack) await cancel(s, g);
+        }
+        const wait = t.budget?.waitFor(165) ?? 0;
+        if (wait) {
+          check(performance.now() + wait + 5000 < deadline, 'LOW_IP_BUDGET');
+          await delay(wait);
+          check(!t.budget?.waitFor(165), 'LOW_IP_BUDGET');
+        }
+        const previous = JSON.stringify([s.conflicts, s.observed, s.halt]);
         const p = await inspect(s, t, user, trace);
         proof = p;
         trace.mark('matched', s.groups.length);
         evidence.reconciliation = p.evidence;
         if (p.pnl - p.fee <= lossLimit || p.overCap) s.halt = true;
+        if (previous !== JSON.stringify([s.conflicts, s.observed, s.halt])) {
+          try { ledger.save(s, false); } catch { trace.incomplete = true; trace.once('evidenceError', s.groups.length); }
+        }
+        recordEvidence();
         if (p.active.size) {
           for (const g of p.active) await cancel(s, g);
         }
@@ -229,15 +256,17 @@ export async function execute(run: Run): Promise<LiveResult> {
             s.groups.some(g => !g.notSent && !g.ack) ? 'ACK_MISSING' : 'VERIFIED';
           return result(status, note);
         }
-        if (p.toReduce.length) {
-          if (p.toReduce.every(d => s.attempts[d] >= 3)) { reason = 'EXIT_LIMIT'; break; }
+        if (p.toReduce.some(d => s.attempts[d] < 3)) {
           await reduce(s, p);
           continue;
         }
-        reason = p.inconsistentPush ? 'PUSH_CONFLICT' : !p.allTerminal ? 'MISSING_ORDER_STATUS' : 'UNRESOLVED_ORDER';
+        if (p.toReduce.length) {
+          reason = 'EXIT_LIMIT';
+          if (!dexes.some(d => s.attempts[d] < 3 && (p.unsafe[d] || p.net[d] !== 0n || !p.allTerminal))) break;
+        } else reason = p.inconsistentPush ? 'PUSH_CONFLICT' : !p.allTerminal ? 'MISSING_ORDER_STATUS' : 'UNRESOLVED_ORDER';
       } catch (e) {
         reason = codeOf(e);
-        if (['AGENT_EXPIRING','SOURCE_REVOKED','CLOCK_CHANGED','STATE_CONFLICT','NO_MORE_WRITES'].includes(reason)) break;
+        if (['AGENT_EXPIRING','SOURCE_REVOKED','CLOCK_CHANGED','STATE_CONFLICT','NO_MORE_WRITES','LOW_IP_BUDGET'].includes(reason)) break;
       }
       await delay(Math.min(1500, 200 * (turn + 1)));
     }
@@ -252,7 +281,11 @@ export async function execute(run: Run): Promise<LiveResult> {
     const agent = addressOf(key).toLowerCase();
     const identity = digest(user + '/' + agent);
     check(!state || state.identity === identity, 'ACCOUNT_CHANGED');
-    const [meta, expiry] = await Promise.all([markets(t.info), agentExpiry(t.info, user, agent, Date.now)]);
+    const prior = run.prepared;
+    if (prior) check(prior.user === user && prior.agent === agent && safeAge(prior.checkedAt, 65_000)
+      && prior.validUntil > Date.now() + 105_000, 'INVALID_PREFLIGHT');
+    const [meta, expiry] = prior ? [prior.meta, prior.validUntil] :
+      await Promise.all([markets(t.info), agentExpiry(t.info, user, agent, Date.now)]);
     validUntil = expiry;
     if (!state) state = await enter(identity, meta);
     else check(sameMarkets(meta, state.markets), 'MARKETS_CHANGED');
@@ -260,6 +293,7 @@ export async function execute(run: Run): Promise<LiveResult> {
   } catch (e) {
     try { consumed = consumed || ledger.taken(); } catch { consumed = true; }
     trace.mark('review');
+    recordEvidence();
     return result(consumed ? 'ATTENTION' : 'BLOCKED', codeOf(e));
   }
 }

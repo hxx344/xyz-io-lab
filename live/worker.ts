@@ -46,6 +46,7 @@ async function worker() {
       // 先做公开查询，旧账户或额度不符时没有任何读取 API 私钥的请求。
       avoidFunding(Date.now());
       trace.mark('preflightStart');
+      const checkedAt = Date.now();
       const [meta, funds] = await Promise.all([markets(http.info), availability(http.info, user),
         quiet(http.info, user, Date.now() - 5000), positions(http.info, user, Date.now, true), warmStream(socket.feed)]);
       const pair = await waitPair(socket.feed);
@@ -54,14 +55,15 @@ async function worker() {
       trace.mark('preflightEnd');
       process.stdout.write('AGENT\n');
       const agent = account(record(JSON.parse(await read())).agent);
-      await agentExpiry(http.info, user, agent, Date.now);
+      const validUntil = await agentExpiry(http.info, user, agent, Date.now);
       process.stdout.write('KEY\n');
       const key = record(JSON.parse(await read())).key;
       check(typeof key === 'string' && /^0x[a-f0-9]{64}$/.test(key) && addressOf(key).toLowerCase() === agent, 'WALLET_FORMAT');
       trace.mark('keyReady');
       // KEY_READY
       await authorize();
-      result = await execute({ user, key, ledger, trace, authorize, transport: { ...http, feed: socket.feed } });
+      result = await execute({ user, key, ledger, trace, authorize, prepared: { user, agent, meta, validUntil, checkedAt },
+        transport: { ...http, feed: socket.feed } });
     } catch (e) {
       const taken = ledger.taken();
       result = { status: taken ? 'ATTENTION' : 'BLOCKED', reason: codeOf(e), consumed: taken, halt: taken, trace: trace.marks,

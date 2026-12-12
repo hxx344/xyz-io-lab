@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { check, integer, type Intent, type LiveResult, type Trace } from './common.ts';
+import { check, dexes, integer, record, type Intent, type LiveResult, type Trace } from './common.ts';
 
 export type Ledger = {
   taken(): boolean;
@@ -53,6 +53,14 @@ export function journal(dir: string): Ledger {
       check(s?.version === 1 && s.identity === text('claimed') && /^[a-f0-9]{64}$/.test(s.identity) &&
         typeof s.done === 'boolean' && typeof s.halt === 'boolean' && integer(s.at, 1) && integer(s.attempts.xyz) <= 3 && integer(s.attempts.io) <= 3
         && Array.isArray(s.groups) && s.groups.length >= 1 && s.groups.length <= 21, 'INVALID_JOURNAL');
+      for (const d of dexes) {
+        const seen = Object.entries(record(s.observed?.[d], 'INVALID_JOURNAL'));
+        check(typeof s.conflicts?.[d] === 'boolean' && seen.length < 2000 && seen.every(([name, hash]) =>
+          name.startsWith(d + ':NVDA/') && /^(xyz|io):NVDA\/\d+\/\d+$/.test(name)
+          && typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash)), 'INVALID_JOURNAL');
+        check(s.attempts[d] === s.groups.filter(g => g.kind === 'exit' && !g.notSent && g.orders.some(o => o.dex === d)).length,
+          'INVALID_JOURNAL');
+      }
       let last = 0;
       const ids = new Set<string>();
       for (const [i, g] of s.groups.entries()) {

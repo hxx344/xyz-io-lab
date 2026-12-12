@@ -116,12 +116,21 @@ export function avoidFunding(now: number) {
   check(ms >= 5_000 && ms < 3_480_000, 'FUNDING_WINDOW');
 }
 
-export async function positions(info: Info, user: string, now: () => number, entry = false) {
+export async function positions(info: Info, user: string, now: () => number, entry = false, independent = false) {
   const data = await parallel(dex => Promise.all([
     info({ type: 'clearinghouseState', dex, user }), info({ type: 'frontendOpenOrders', dex, user }),
-  ]));
+  ]).catch(() => undefined));
   const time = now();
-  return both(d => position(data[d][0], data[d][1], d, time, entry));
+  return both((d): Position => {
+    try {
+      const pair = data[d];
+      check(pair, 'POSITION_UNAVAILABLE');
+      return position(pair[0], pair[1], d, time, entry);
+    } catch (e) {
+      if (!independent || entry) throw e;
+      return { time: 0, qty: 0n, open: [], unavailable: true };
+    }
+  });
 }
 
 export function top(value: unknown, dex: Dex, at: number): Book {
@@ -152,19 +161,14 @@ export async function funding(info: Info, user: string, from: number, end: numbe
   check(Math.floor(from / 3_600_000) === Math.floor(end / 3_600_000), 'UNCERTAIN_SETTLEMENT');
   const rows = list(await info({ type: 'userFunding', user, startTime: from, endTime: end }));
   check(rows.length < 500, 'FUNDING_TRUNCATED');
-  const seen = new Set<string>();
-  let total = 0n;
   for (const row of rows) {
     const value = record(row), delta = record(value.delta);
     check(typeof delta.coin === 'string' && delta.type === 'funding', 'BAD_FUNDING');
     if (!dexes.some(d => coin(d) === delta.coin)) continue;
-    const key = String(delta.coin) + '/' + integer(value.time, 1);
-    check(!seen.has(key) && Number(value.time) >= from && Number(value.time) <= end, 'AMBIGUOUS_FUNDING');
-    seen.add(key);
     // 同一非结算窗口出现此标的资金费时也不能断言属于本轮。
     throw Error('UNEXPECTED_FUNDING');
   }
-  return total;
+  return 0n;
 }
 
 export function sameMarkets(a: Pair<Market>, b: Pair<Market>) {

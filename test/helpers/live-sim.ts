@@ -49,7 +49,7 @@ export function simulator(t: TestContext) {
   function connect() {
     trace = new Trace();
     stream = streamState(user, trace);
-    stream.accept({ channel: 'userFills', data: { isSnapshot: true, user, fills: [...fills] } }, trace.stamp());
+    stream.accept({ channel: 'userFills', data: { isSnapshot: true, user, fills: fills.map(f => ({...f, feeToken:'USDC'})) } }, trace.stamp());
     for (const d of ['xyz', 'io'] as const) stream.accept({ channel: 'l2Book', data: book(d) }, trace.stamp());
   }
   const info = async (req: Record<string,unknown>): Promise<any> => {
@@ -97,7 +97,7 @@ export function simulator(t: TestContext) {
       state.canceled = true;
       for (const c of action.cancels) {
         const ref = statuses.get(c.cloid);
-        if (ref?.status === 'open') ref.status = 'canceled';
+        if (ref?.status === 'open') { ref.status = 'canceled'; ref.statusTimestamp = Date.now(); }
       }
       trace.mark('ack', seq);
       return { status: 'ok', response: { type: 'cancel', data: { statuses: action.cancels.map(() => 'success') } } };

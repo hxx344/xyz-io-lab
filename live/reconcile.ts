@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { both, check, coin, decimal, dexes, integer, list, record,
   type Ack, type BookStamp, type Fill, type Group, type Intent, type Item, type Trace } from './common.ts';
 import type { Transport } from './network.ts';
@@ -33,7 +34,16 @@ export function full(g: Group) {
   });
 }
 
-type Status = { oid: number; terminal: boolean; canceled: boolean; qty: bigint; at: number };
+const states = new Set([
+  'open', 'filled', 'canceled', 'triggered', 'rejected',
+  'marginCanceled', 'vaultWithdrawalCanceled', 'openInterestCapCanceled', 'selfTradeCanceled',
+  'reduceOnlyCanceled', 'siblingFilledCanceled', 'delistedCanceled', 'liquidatedCanceled',
+  'scheduledCancel', 'tickRejected', 'minTradeNtlRejected', 'perpMarginRejected',
+  'reduceOnlyRejected', 'badAloPxRejected', 'iocCancelRejected', 'badTriggerPxRejected',
+  'marketOrderNoLiquidityRejected', 'positionIncreaseAtOpenInterestCapRejected', 'positionFlipAtOpenInterestCapRejected', 'tooAggressiveAtOpenInterestCapRejected',
+  'openInterestIncreaseRejected', 'insufficientSpotBalanceRejected', 'oracleRejected', 'perpMaxPositionRejected',
+]);
+type Status = { oid: number; terminal: boolean; canceled: boolean; qty: bigint; at: number; placed: number };
 type Order = { g: Group; o: Item; a?: Ack; status?: Status; stamp?: BookStamp; oid?: number; rows: Fill[] };
 export function orderStatus(raw: unknown, o: Item, g: Group): Status | undefined {
   const r = record(raw);
@@ -41,7 +51,7 @@ export function orderStatus(raw: unknown, o: Item, g: Group): Status | undefined
   check(r.status === 'order', 'STATUS_KIND');
   const value = record(r.order), item = record(value.order);
   const status = value.status;
-  check(typeof status === 'string' && /^(?:open|triggered|filled|canceled|scheduledCancel|rejected|[a-zA-Z]+(?:Canceled|Rejected))$/.test(status),
+  check(typeof status === 'string' && states.has(status),
     'STATUS_UNKNOWN');
   check(item.cloid === o.cloid && item.coin === coin(o.dex) && item.side === (o.buy ? 'B' : 'A')
     && parseUnits(decimal(item.origSz)) === parseUnits(o.size)
@@ -51,7 +61,8 @@ export function orderStatus(raw: unknown, o: Item, g: Group): Status | undefined
   const at = integer(value.statusTimestamp, 1), placed = integer(item.timestamp, 1);
   check(placed >= g.nonce - 3000 && placed <= g.expiresAfter + 1000 && at >= placed, 'ORDER_TIME');
   check(qty >= 0n && qty <= parseUnits(o.size) && (status !== 'filled' || qty === parseUnits(o.size)), 'STATUS_SIZE');
-  return { oid: integer(item.oid, 1), qty, at, terminal: status !== 'open' && status !== 'triggered',
+  check(!(status === 'rejected' || status.endsWith('Rejected')) || qty === 0n, 'REJECTED_FILL');
+  return { oid: integer(item.oid, 1), qty, at, placed, terminal: status !== 'open' && status !== 'triggered',
     canceled: status === 'canceled' || status === 'scheduledCancel' || status.endsWith('Canceled') };
 }
 
@@ -106,7 +117,7 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
   const groups = s.groups.filter(g => g.kind !== 'cancel' && !g.notSent);
   const orders: Order[] = groups.flatMap(g => g.orders.map((o, i) => ({ g, o, a: g.ack?.[i], rows: [] })));
   const seen = new Map<number, Order>();
-  const unsafe = both(() => false);
+  const unsafe = both(d => s.conflicts[d]);
   const active = new Set<Group>();
   await Promise.all(orders.map(async order => {
     const { o, g, a } = order;
@@ -123,7 +134,7 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
         if (prev) unsafe[prev.o.dex] = unsafe[o.dex] = true;
         else seen.set(order.oid, order);
       }
-    } catch { unsafe[o.dex] = true; }
+    } catch { s.conflicts[o.dex] = unsafe[o.dex] = true; }
   }));
 
   const raw = list(await t.info({ type: 'userFillsByTime', user, startTime: s.at - 3000, aggregateByTime: false }));
@@ -136,25 +147,42 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
     if (!d) continue;
     try {
       const f = fill(item), order = seen.get(f.oid);
-      if (order && order.o.dex !== d) unsafe[order.o.dex] = true;
-      check(order && order.o.dex === d && (f.side === 'B') === order.o.buy, 'EXTERNAL_FILL');
+      const id = rowId(f);
+      const fingerprint = createHash('sha256').update(JSON.stringify(f)).digest('hex');
+      if (s.observed[d][id] && s.observed[d][id] !== fingerprint) s.conflicts[d] = unsafe[d] = true;
+      else s.observed[d][id] = fingerprint;
+      if (order && order.o.dex !== d) s.conflicts[order.o.dex] = unsafe[order.o.dex] = true;
+      // 未归属的成交可能源自索引延迟。保留见证，后续历史少了这笔也不能清除冲突。
+      if (!order) { unsafe[d] = true; continue; }
+      check(order.o.dex === d && (f.side === 'B') === order.o.buy, 'EXTERNAL_FILL');
+      check(!order.status || (f.time >= order.status.placed && (!order.status.terminal || f.time <= order.status.at)), 'TRADE_CLOCK');
       check(f.time >= order.g.nonce - 3000 && f.time <= order.g.expiresAfter + 1000, 'FILL_TIME');
       check(order.o.buy ? parseUnits(f.px) <= parseUnits(order.o.price) : parseUnits(f.px) >= parseUnits(order.o.price), 'FILL_PRICE');
-      const id = rowId(f);
       check(!fills.has(id), 'DUPLICATE_TRADE');
       fills.set(id, f);
       order.rows.push(f);
-    } catch { unsafe[d] = true; }
+    } catch { s.conflicts[d] = unsafe[d] = true; }
+  }
+  for (const d of dexes) {
+    if (Object.keys(s.observed[d]).some(id => !fills.has(id))) unsafe[d] = true;
+  }
+  for (const f of t.feed.snapshots ?? []) {
+    if (f.time < s.at - 3000) continue;
+    const d = f.coin === coin('xyz') ? 'xyz' : 'io';
+    const actual = fills.get(rowId(f));
+    try { if (!actual || !same(f, actual)) unsafe[d] = true; } catch { unsafe[d] = true; }
   }
 
-  const current = await positions(t.info, user, Date.now);
+  const current = await positions(t.info, user, Date.now, false, true);
   const pushes = new Set<string>();
   const received = t.feed.pushes.length;
   let inconsistentPush = t.feed.polluted();
   for (const p of t.feed.pushes) {
     const ref = seen.get(p.data.oid), id = rowId(p.data), actual = fills.get(id);
     const d: Dex = p.data.coin === coin('xyz') ? 'xyz' : 'io';
-    if (!ref || !actual || !same(p.data, actual)) { unsafe[d] = true; inconsistentPush = true; continue; }
+    try {
+      if (!ref || !actual || !same(p.data, actual)) { unsafe[d] = true; inconsistentPush = true; continue; }
+    } catch { unsafe[d] = true; inconsistentPush = true; continue; }
     pushes.add(id);
     if (!trace.trades.has(id)) {
       trace.trades.add(id);
@@ -168,7 +196,7 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
   const net = both(d => leg[d].net);
   for (const d of dexes) {
     const pos = current[d];
-    if (pos.time < leg[d].at || pos.open.length || net[d] !== pos.qty || t.feed.polluted()) unsafe[d] = true;
+    if (pos.unavailable || pos.time < leg[d].at || pos.open.length || net[d] !== pos.qty || t.feed.polluted(d)) unsafe[d] = true;
     for (const id of pos.open) {
       const order = orders.find(v => v.o.dex === d && v.o.cloid === id);
       if (order) active.add(order.g);
@@ -176,8 +204,12 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
   }
   for (const c of s.groups.filter(g => g.kind === 'cancel')) {
     const affected = orders.filter(r => r.g.seq === c.canceledSeq);
-    if (affected.length && affected.every((r, i) => c.ack?.[i]?.state === 'canceled' && r.status?.canceled &&
-      r.status.at >= c.nonce - 500 && !current[r.o.dex].open.includes(r.o.cloid))) trace.once('cancelConfirmed', c.seq);
+    const acknowledged = (r: Order, i: number) => !!(c.ack?.[i]?.state === 'canceled' && r.status?.canceled
+      && r.status.at >= c.nonce - 500);
+    if (affected.some(acknowledged) && affected.every((r, i) => r.status?.terminal
+      && (acknowledged(r, i) || r.status.qty === parseUnits(r.o.size))
+      && !current[r.o.dex].unavailable && current[r.o.dex].time >= r.status.at
+      && !current[r.o.dex].open.includes(r.o.cloid))) trace.once('cancelConfirmed', c.seq);
   }
   const ok = (d: Dex) => !unsafe[d] && leg[d].ready;
   const allTerminal = dexes.every(d => leg[d].complete);

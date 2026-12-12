@@ -9,17 +9,42 @@ export type Push = { data: Fill; stamp: BookStamp };
 export type Sample = { data: Book; stamp: BookStamp; http?: boolean };
 export type Feed = {
   ready: () => boolean; book: (d: Dex) => Sample | undefined;
-  pushes: Push[]; polluted: () => boolean; next?: (ms: number) => Promise<void>;
+  pushes: Push[]; snapshots?: Fill[]; polluted: (dex?: Dex) => boolean; next?: (ms: number) => Promise<void>;
 };
 export type Transport = { info: Info; exchange: Exchange; feed: Feed;
-  snapshot?: (dex: Dex) => Promise<Sample> };
+  snapshot?: (dex: Dex) => Promise<Sample>; budget?: ReturnType<typeof requestBudget> };
+
+// 预留 140 权重给紧急撤单、只减仓与同机原型。按滚动窗口而非自然分钟计数。
+export function requestBudget(clock: () => number = () => performance.now()) {
+  const calls: { at: number; cost: number }[] = [];
+  function add(type: string, more = 0) {
+    const unit = type === 'exchange' ? 1 : type === 'userRole' ? 60 :
+      ['l2Book','clearinghouseState','spotClearinghouseState','orderStatus'].includes(type) ? 2 : 20;
+    calls.push({ at: clock(), cost: more || unit });
+  }
+  function waitFor(units: number) {
+    const now = clock();
+    while (calls[0] && calls[0].at + 60_100 < now) calls.shift();
+    let total = calls.reduce((n, r) => n + r.cost, units);
+    for (const call of calls) {
+      if (total <= 1060) return 0;
+      total -= call.cost;
+      if (total <= 1060) return Math.ceil(call.at + 60_100 - now) + 1;
+    }
+    return 0;
+  }
+  return { add, waitFor };
+}
 
 // 所有 HTTP 请求固定直达主网，同一连接池预热。提交动作不重定向、不重试。
 export function client(trace: Trace) {
+  const budget = requestBudget();
   const agent = new Agent({ keepAlive: true, maxSockets: 12, maxFreeSockets: 10, scheduling: 'lifo' });
   function post(body: object, seq?: number, received?: (s: BookStamp) => void) {
     const wire = Buffer.from(JSON.stringify(body));
     const writing = seq !== undefined;
+    const type = writing ? 'exchange' : String(record(body).type);
+    budget.add(type);
     const note = (name: Parameters<Trace['mark']>[0]) => { if (writing) trace.mark(name, seq); };
     return new Promise<unknown>((resolve, reject) => {
       const fail = () => reject(Error(writing ? 'NO_ACK' : 'INFO_UNAVAILABLE'));
@@ -45,6 +70,8 @@ export function client(trace: Trace) {
             const stamp = trace.stamp();
             received?.(stamp);
             const data: unknown = JSON.parse(Buffer.concat(chunks, total).toString('utf8'));
+            if ((type === 'userFillsByTime' || type === 'userFunding') && Array.isArray(data) && data.length)
+              budget.add(type, Math.ceil(data.length / 20));
             if (writing) trace.mark('ack', seq, undefined, undefined, stamp);
             resolve(data);
           } catch { fail(); }
@@ -67,7 +94,7 @@ export function client(trace: Trace) {
       req.end(wire);
     });
   }
-  return { info: (body: Record<string, unknown>) => post(body), exchange: (payload: object, seq: number) => post(payload, seq),
+  return { budget, info: (body: Record<string, unknown>) => post(body), exchange: (payload: object, seq: number) => post(payload, seq),
     async snapshot(dex: Dex): Promise<Sample> {
       let stamp: BookStamp | undefined;
       const body = await post({ type: 'l2Book', coin: coin(dex) }, undefined, s => { stamp = s; });
@@ -79,7 +106,8 @@ export function client(trace: Trace) {
 
 export function streamState(user: string, trace: Trace) {
   const latest: Partial<Pair<Sample>> = {};
-  const pushes: Push[] = [];
+  const pushes: Push[] = [], snapshots: Fill[] = [];
+  const badDex = new Set<Dex>();
   let snapshot = false, failed = false, badFill = false;
   const seen = new Map<string, string>();
   const waits = new Set<() => void>();
@@ -113,17 +141,26 @@ export function streamState(user: string, trace: Trace) {
         // 初始快照没有实时到达时间，绝不能计入本次时延。
         if (body.isSnapshot === true) {
           check(!snapshot, 'FEED_RESET');
+          for (const row of body.fills) {
+            if (!row || typeof row !== 'object') continue;
+            const d = dexes.find(d => row.coin === coin(d));
+            if (!d) continue;
+            if (!Number.isSafeInteger(row.time) || row.time < stamp.at - 5000) continue;
+            try { snapshots.push(fill(row)); } catch { badDex.add(d); }
+          }
           snapshot = true; trace.mark('snapshot', 0, undefined, undefined, stamp); wake(); return;
         }
         check(snapshot && (body.isSnapshot === false || body.isSnapshot === undefined), 'MISSING_SNAPSHOT');
         for (const row of list(body.fills)) {
           const value = record(row);
-          if (!dexes.some(d => value.coin === coin(d))) continue;
-          const data = fill(value);
+          const d = dexes.find(d => value.coin === coin(d));
+          if (!d) { check(typeof value.coin === 'string', 'FEED_COIN'); continue; }
+          let data: Fill;
+          try { data = fill(value); } catch { badDex.add(d); wake(); continue; }
           const k = data.coin + '/' + data.oid + '/' + data.tid;
           const json = JSON.stringify(data);
           if (seen.has(k)) {
-            check(seen.get(k) === json, 'CONFLICTING_PUSH');
+            if (seen.get(k) !== json) badDex.add(d);
             continue;
           }
           check(pushes.length < 256, 'TOO_MANY_PUSHES');
@@ -139,7 +176,8 @@ export function streamState(user: string, trace: Trace) {
   }
   const feed: Feed = {
     ready: () => snapshot && !failed && dexes.every(d => latest[d]),
-    book: d => failed ? undefined : latest[d], pushes, polluted: () => badFill, next,
+    book: d => failed ? undefined : latest[d], pushes, snapshots,
+    polluted: d => badFill || (d ? badDex.has(d) : badDex.size > 0), next,
   };
   return { feed, accept, lost };
 }

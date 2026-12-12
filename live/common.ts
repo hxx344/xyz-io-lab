@@ -43,7 +43,7 @@ export type Fill = {
   oid: number; tid: number; coin: string; time: number; side: 'A' | 'B'; sz: string;
   px: string; fee: string; startPosition: string; closedPnl: string;
 };
-export type Position = { time: number; qty: bigint; open: string[] };
+export type Position = { time: number; qty: bigint; open: string[]; unavailable?: true };
 export type BookStamp = { at: number; us: number };
 export const markNames = [
   'start', 'preflightStart', 'preflightEnd', 'keyReady', 'streamOpen', 'snapshot', 'book', 'httpBook', 'fillAnchor', 'checkStart', 'checkEnd', 'decision', 'guard',
@@ -73,6 +73,7 @@ export class Trace {
 export type Intent = {
   version: 1; identity: string; markets: Pair<Market>; at: number; cap: string; estimatedLoss: string;
   groups: Group[]; attempts: Pair<number>; halt: boolean; done: boolean;
+  observed: Pair<Record<string, string>>; conflicts: Pair<boolean>;
 };
 export type Info = (body: Record<string, unknown>) => Promise<unknown>;
 export type Exchange = (payload: object, seq: number) => Promise<unknown>;

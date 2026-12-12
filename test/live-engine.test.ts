@@ -312,7 +312,7 @@ test('撤单意图先于实际调用中断，恢复按原编号重撤且不重�
   let crashed = false;
   args.ledger.save = (state, first) => {
     save(state,first);
-    if (state.groups.at(-1)?.kind === 'cancel' && !crashed) { crashed = true; throw Error('interrupted'); }
+    if (state.groups.at(-1)?.kind === 'cancel' && !crashed) { crashed = true; throw Error('SOURCE_REVOKED'); }
   };
   const interrupted = await execute(args);
   assert.equal(interrupted.status,'ATTENTION');
@@ -323,4 +323,132 @@ test('撤单意图先于实际调用中断，恢复按原编号重撤且不重�
   assert.equal(r.status,'PARTIAL_FLAT',r.reason);
   assert.equal(sim.state.canceled,true);
   assert.equal(sim.orders().filter(rows => !rows[0].r).length,1);
+});
+
+test('某条腿仓位过期、查询中断、挂单无编号或推送受损不影响另一条已核实腿', async t => {
+  for (const fault of ['stale','failed','missing','push','witness','shadow']) {
+    const sim = simulator(t), args = sim.args(), origin = args.transport.info;
+    let seen = false;
+    args.transport.info = async req => {
+      const raw = await origin(req) as any;
+      if (!sim.fills.length) return raw;
+      if (req.dex === 'io') {
+        if (fault === 'stale' && req.type === 'clearinghouseState') raw.time -= 4000;
+        if (fault === 'failed' && req.type === 'clearinghouseState') throw Error('unavailable');
+        if (fault === 'missing' && req.type === 'frontendOpenOrders') return [{coin:'io:NVDA'}];
+      }
+      if (fault === 'witness' && !seen && req.type === 'userFillsByTime') {
+        seen = true;
+        return [...raw, {...raw[1],oid:7777,tid:77}];
+      }
+      if (fault === 'shadow' && !seen && req.type === 'userFillsByTime') {
+        seen = true;
+        args.transport.feed.snapshots?.push({...sim.fills[1],oid:7777,tid:77});
+      }
+      return raw;
+    };
+    if (fault === 'push') args.transport.feed.polluted = d => !!sim.fills.length && d !== 'xyz';
+    const result = await execute(args);
+    assert.equal(result.status,'ATTENTION', fault);
+    assert.equal(result.netUsdc,null);
+    assert.deepEqual(sim.orders().slice(1).flat().map(o => [o.a,o.r]), [[130001,true]],fault);
+    assert.deepEqual(sim.ledger.read()!.attempts,{xyz:1,io:0});
+    assert.equal(sim.positions.xyz,0n);
+    assert.notEqual(sim.positions.io,0n);
+    if (fault === 'witness') assert.equal(Object.keys(sim.ledger.read()!.observed.io).length,2);
+  }
+});
+
+test('一侧用完三次委托后另一侧恢复查证，仍可只减另一腿', async t => {
+  const sim = simulator(t), args = sim.args(), origin = args.transport.info;
+  sim.state.mode = 'rejectExit';
+  let reads = 0;
+  args.transport.info = async req => {
+    if (sim.fills.length && req.dex === 'io' && req.type === 'clearinghouseState') {
+      if (++reads < 5) throw Error('unavailable');
+      sim.state.mode = 'both';
+    }
+    return origin(req);
+  };
+  const result = await execute(args);
+  assert.equal(result.status,'ATTENTION');
+  assert.equal(result.reason,'EXIT_LIMIT');
+  assert.deepEqual(sim.ledger.read()!.attempts,{ xyz:3, io:1 });
+  assert.deepEqual(sim.orders().slice(1).map(rows=>rows[0].a),[130001,130001,130001,120001]);
+  assert.equal(sim.positions.io,0n);
+});
+
+test('第一次撤余单在持久化后被同步否决，仍重撤、确认并按本轮减险', async t => {
+  const sim = simulator(t), args = sim.args();
+  sim.state.mode = 'resting';
+  let rejected = false;
+  args.authorize = async () => {
+    if (!rejected && sim.ledger.read()?.groups.at(-1)?.kind === 'cancel') {
+      rejected = true; throw Error('SLOW_COMMIT');
+    }
+  };
+  const result = await execute(args);
+  assert.equal(result.status,'PARTIAL_FLAT',result.reason);
+  assert.equal(sim.calls.filter(c=>c.action.type === 'cancelByCloid').length,1);
+  assert.equal(sim.ledger.read()!.groups[1].notSent,true);
+  assert.ok(result.trace.some(m=>m.name==='cancelConfirmed' && m.seq===3));
+  const { summary } = await import('../live/report.ts');
+  assert.notEqual(summary(result).ms.batches.find(v=>v.type==='cancel')!.cancelTotal,null);
+});
+
+test('减险委托在发送前拒绝三次不消耗任何实际委托额度，恢复后按一次记录', async t => {
+  const sim = simulator(t), args = sim.args();
+  let refusals = 0;
+  args.authorize = async () => {
+    const g = sim.ledger.read()?.groups.at(-1);
+    if (g?.kind === 'exit' && !g.notSent && refusals < 3) {
+      refusals++; throw Error('SLOW_COMMIT');
+    }
+  };
+  const result = await execute(args);
+  assert.equal(result.status,'FLAT',result.reason);
+  assert.equal(sim.orders().length,2);
+  assert.equal(sim.ledger.read()?.groups.filter(g=>g.notSent).length,3);
+  assert.deepEqual(sim.ledger.read()!.attempts,{xyz:1,io:1});
+});
+
+test('签名许可返回时原报价若过期，禁止照发。已记录委托证据早于第二次查证', async t => {
+  const sim = simulator(t), args = sim.args();
+  let changed = false;
+  const record = args.ledger.observe, milestones: number[] = [];
+  args.ledger.observe = (trace,evidence) => { milestones.push(sim.calls.length); record(trace,evidence); };
+  args.authorize = async () => {
+    if (changed || sim.ledger.read()?.groups.at(-1)?.kind !== 'exit') return;
+    changed = true;
+    args.transport.feed.book('io')!.data.time -= 4000;
+  };
+  const result = await execute(args);
+  assert.equal(result.status,'FLAT',result.reason);
+  assert.equal(sim.ledger.read()?.groups[1].notSent,true);
+  assert.deepEqual(sim.ledger.read()!.attempts,{xyz:1,io:1});
+  assert.ok(milestones.includes(1) && milestones.includes(2));
+});
+
+test('异常终态及时间证据不允许被下一次正常响应抹去', async t => {
+  for (const kind of ['rejected','other','outOfOrder']) {
+    const sim = simulator(t), args = sim.args(), orig = args.transport.info;
+    let changed = false;
+    args.transport.info = async req => {
+      const r = await orig(req) as any;
+      if (req.type === 'orderStatus' && !changed && r.order.order.coin === 'io:NVDA') {
+        changed = true;
+        const value = structuredClone(r);
+        if (kind === 'outOfOrder') {
+          value.order.order.timestamp -= 10;
+          value.order.statusTimestamp--;
+        } else value.order.status = kind === 'other' ? 'futureCanceled' : 'iocCancelRejected';
+        return value;
+      }
+      return r;
+    };
+    const result = await execute(args);
+    assert.equal(result.status,'ATTENTION',kind);
+    assert.equal(sim.ledger.read()?.conflicts.io,true);
+    assert.deepEqual(sim.ledger.read()?.attempts,{xyz:1,io:0});
+  }
 });

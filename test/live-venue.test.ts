@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Trace } from '../live/common.ts';
 import { agentExpiry, avoidFunding, freeBalance, funding, markets } from '../live/venue.ts';
-import { streamState, waitPair } from '../live/network.ts';
+import { requestBudget, streamState, waitPair } from '../live/network.ts';
 import { simulator } from './helpers/live-sim.ts';
 import { execute } from '../live/engine.ts';
 import { summary } from '../live/report.ts';
@@ -89,4 +89,45 @@ test('末次授权结束时重新核对交易所时间，不能用已过期的�
   try { result=await execute(run); } finally { Date.now=now; }
   assert.equal(result.reason,'OLD_ACCOUNT');
   assert.equal(sim.calls.length,0);
+});
+
+test('请求额度按滚动时间预留，常规检查可复用，额度紧张不会触发新委托', async t => {
+  let time = 1_000;
+  const budget = requestBudget(() => time);
+  for (let i=0; i<12; i++) budget.add('userRole');
+  assert.equal(budget.waitFor(320),0);
+  time+=50;
+  budget.add('meta'); budget.add('orderStatus');
+  assert.equal(budget.waitFor(320),60_051);
+  const blocked = simulator(t), a = blocked.args();
+  a.transport.budget = budget;
+  const result = await execute(a);
+  assert.equal(result.status,'BLOCKED');
+  assert.equal(result.reason,'LOW_IP_BUDGET');
+  assert.equal(blocked.calls.length,0);
+  time+=60_051;
+  assert.equal(budget.waitFor(320),0);
+  const sim = simulator(t), args = sim.args(), lookup = args.transport.info;
+  const { addressOf } = await import('../live/sign.ts');
+  const agent = addressOf(args.key).toLowerCase();
+  const meta = await markets(lookup);
+  args.prepared = {user:args.user,agent,meta,validUntil:Date.now()+600000,checkedAt:Date.now()};
+  const called: unknown[] = [];
+  args.transport.info = async req => { called.push(req.type); return lookup(req); };
+  assert.equal((await execute(args)).status,'FLAT');
+  assert.ok(!called.some(name => ['userRole','perpDexs','meta','extraAgents'].includes(String(name))));
+  assert.ok(called.includes('activeAssetData') && called.includes('spotClearinghouseState'));
+  const other = simulator(t), bad = other.args();
+  bad.prepared = args.prepared;
+  assert.equal((await execute(bad)).reason,'INVALID_PREFLIGHT');
+  assert.equal(other.calls.length,0);
+});
+
+test('仅一场所非法推送时仍保留另一场所独立核账能力', () => {
+  const trace = new Trace(), stream = streamState(user, trace);
+  stream.accept({channel:'userFills',data:{user,isSnapshot:true,fills:[]}},trace.stamp());
+  stream.accept({channel:'userFills',data:{user,isSnapshot:false,fills:[{coin:'io:NVDA'}]}},trace.stamp());
+  assert.ok(stream.feed.polluted());
+  assert.ok(stream.feed.polluted('io'));
+  assert.equal(stream.feed.polluted('xyz'),false);
 });
