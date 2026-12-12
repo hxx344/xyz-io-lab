@@ -160,6 +160,10 @@ test('拒绝、响应缺失或错型、回读仍为旧值，均停止且不重�
     assert.ok(waited<=5500);
     if(reason==='ONE_X_UNKNOWN')assert.ok(waited>0 && saved().actions[0].readback===1);
     assert.equal(saved().verified,false);
+    if (fault==='old') {
+      assert.equal(saved().actions[0].readbackMode,'cross');
+      assert.equal(saved().actions[0].readback,3);
+    }
     assert.equal(sim.calls.length,0);
     assert.equal(sent,1);
     assert.equal(summary(r).ms.batches.length,0);
@@ -172,7 +176,7 @@ test('拒绝、响应缺失或错型、回读仍为旧值，均停止且不重�
 
 test('首盘设置后模式、仓位变化，及两盘回读后临近入场再变更都阻断入场',async t=>{
   for(const fault of ['io-mode','xyz-mode','position','final-mode','final-level','new-limit']){
-    const {sim,run}=await prepared(t);
+    const {sim,run,saved}=await prepared(t);
     const {exchange,info}=run.transport;
     run.transport.exchange=async(payload,seq)=>{
       const reply=await exchange(payload,seq);
@@ -196,6 +200,8 @@ test('首盘设置后模式、仓位变化，及两盘回读后临近入场再�
       fault==='new-limit'?'NOTIONAL_TOO_SMALL':'MARGIN_MODE_CHANGED',fault);
     assert.equal(sim.calls.length,0);
     assert.equal(sim.changes.length,fault.startsWith('final') || fault==='new-limit'?2:1);
+    if(fault==='position')assert.equal(saved().actions[0].readback,1);
+    if(fault==='xyz-mode')assert.equal(saved().actions[0].readbackMode,'isolated');
     assert.equal(r.status,'ATTENTION');
     assert.equal(r.halt,true);
     assert.equal(r.consumed,false);
@@ -239,4 +245,65 @@ test('两盘设置后遇到单腿只撤本轮，成交腿只减仓，配置不�
   assert.ok(sim.orders()[1].every(o=>o.r && o.a===130001));
   assert.deepEqual(sim.positions,{xyz:0n,io:0n});
   assert.equal(sim.changes.length,2);
+});
+
+test('仅额外预留实际需要写入的盘数，原 80 次入场和减险余额不挪用',async t=>{
+  const sim=simulator(t);
+  const {info}=sim.args().transport;
+  for(const n of [0,1,2]){
+    sim.state.settings={xyz:{type:'cross',value:n>0?2:1},io:{type:'isolated',value:n>1?3:1}};
+    let remaining=79+n;
+    const lookup=async (body:Record<string,unknown>)=>body.type==='userRateLimit'?
+      {nRequestsUsed:0,nRequestsCap:remaining}:info(body);
+    await assert.rejects(preflightAvailability(lookup,sim.user),/LOW_REQUEST_BUDGET/);
+    remaining++;
+    const funds=await preflightAvailability(lookup,sim.user);
+    assert.equal(funds.freeUsdc,'945');
+  }
+});
+
+test('原机交接过慢、核准期间盘口过期或落盘后时间错位均不可发送设置',async t=>{
+  for(const fault of ['startup','age','skew','expired']){
+    const {run,sim}=await prepared(t);
+    const {feed}=run.transport;
+    const stamp=run.trace.stamp.bind(run.trace);
+    if(fault==='startup')run.trace.stamp=()=>{const s=stamp();return {...s,us:s.us+56_000_000};};
+    let checks=0;
+    run.authorize=async()=>{
+      if(++checks!==(fault==='age'?1:2))return;
+      if(fault==='expired')run.trace.stamp=()=>{const s=stamp();return {at:s.at+56000,us:s.us+56_000_000};};
+      if(fault==='age')feed.book('xyz')!.data.at-=30000;
+      if(fault==='skew')feed.book('io')!.data.time-=1200;
+    };
+    const r=await execute(run);
+    assert.equal(r.status,'ATTENTION',fault);
+    assert.equal(r.reason,fault==='startup'||fault==='expired'?'SETUP_TOO_SLOW':'STALE_BOOK');
+    assert.equal(sim.changes.length+sim.calls.length,0);
+    assert.equal(sim.ledger.setupTaken(),fault==='skew'||fault==='expired');
+  }
+});
+
+test('首轮检查额度合格但深度不足，重取盘口后杠杆突变不能沿用前次 1 倍标记',async t=>{
+  const {sim,run}=await prepared(t,1,1);
+  const {info,feed}=run.transport;
+  let attempt=0;
+  run.transport.info=async body=>{
+    if(body.type==='userAbstraction'){
+      attempt++;
+      if(attempt===1){
+        for(const d of ['xyz','io'] as const){
+          const book=feed.book(d)!.data;
+          book.askSize='0.0001';
+          book.time+=1;
+        }
+      }else sim.state.settings.io!.value=3;
+    }
+    return info(body);
+  };
+  const r=await execute(run);
+  assert.equal(attempt,2);
+  assert.equal(r.reason,'LEVERAGE_NOT_ONE');
+  assert.ok(r.trace.some(m=>m.name==='oneXFinal'));
+  assert.deepEqual(summary(r).ms.leverage.map(m=>m.confirmed1x),[false,false]);
+  assert.equal(sim.changes.length+sim.calls.length,0);
 });

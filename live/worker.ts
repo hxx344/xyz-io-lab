@@ -5,7 +5,7 @@ import { account, check, codeOf, record, Trace, type LiveResult } from './common
 import { agentExpiry, preflightAvailability, avoidFunding, markets, positions, quiet } from './venue.ts';
 import { addressOf } from './sign.ts';
 import { execute } from './engine.ts';
-import { screenOneX } from './onex.ts';
+import { screenOneX, setupTime } from './onex.ts';
 import { books, waitPair, warmStream } from './network.ts';
 import { journal } from './ledger.ts';
 import { client, connect } from './network.ts';
@@ -52,6 +52,7 @@ async function worker() {
       const pair = await waitPair(socket.feed);
       avoidFunding(Date.now());
       const oneX = screenOneX({ now: Date.now(), markets: meta, books: books(pair), ...funds });
+      setupTime(trace);
       trace.mark('preflightEnd');
       importStarted = true;
       process.stdout.write('AGENT\n');

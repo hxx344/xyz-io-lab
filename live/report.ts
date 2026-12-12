@@ -26,13 +26,15 @@ export function summary(r: LiveResult) {
   const first = (n: MarkName) => r.trace.find(m => m.name === n);
   const last = (n: MarkName) => r.trace.findLast(m => m.name === n);
   const diff = (a?: Mark, b?: Mark) => a && b && b.us >= a.us ? (b.us - a.us) / 1000 : null;
+  const lastCheck = r.trace.findLastIndex(m => m.name === 'checkStart' && m.seq === 1);
   const leverage = r.trace.filter(m => m.name === 'oneXCross' || m.name === 'oneXIsolated').map(setting => {
     const find = (n: MarkName) => r.trace.find(m => m.seq === setting.seq && m.name === n);
     const send = find('dispatch');
     return { dex: setting.dex, mode: setting.name === 'oneXCross' ? 'cross' : 'isolated',
       skipped: !!find('oneXSkipped'), submitted: !!send, rejected: !!find('oneXRejected'),
       ackMs: diff(send, find('ack')), readbackMs: diff(send, find('oneXReadback')),
-      confirmed1x: !!find('oneXFinal') };
+      confirmed1x: lastCheck >= 0 && r.trace.some((m, i) =>
+        i > lastCheck && m.seq === setting.seq && m.name === 'oneXFinal') };
   });
   const batches = r.trace.filter(m => m.name === 'dispatch' && m.seq >= 1 && m.seq <= 21).map(start => {
     const seq = start.seq;

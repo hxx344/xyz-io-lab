@@ -1,7 +1,7 @@
 import { setTimeout as pause } from 'node:timers/promises';
 import { both, check, dexes, parallel, record, type Trace } from './common.ts';
 import type { Ledger } from './ledger.ts';
-import { sample, type Transport } from './network.ts';
+import { freshPair, sample, waitPair, type Transport } from './network.ts';
 import { signedOneX } from './sign.ts';
 import { planEntry, type Book, type Dex, type Market, type Pair } from './sizing.ts';
 import { active, avoidFunding, positions, quiet, type ActiveCapacity, type MarginMode } from './venue.ts';
@@ -14,9 +14,15 @@ export async function nextSetupNonce(previous: number) {
   return nonce;
 }
 
+export function setupTime(trace: Trace, validUntil?: number) {
+  const now = trace.stamp();
+  check(now.us < 55_000_000 && (validUntil === undefined || now.at + 105_000 < validUntil), 'SETUP_TOO_SLOW');
+  return Math.min(22_000, Math.ceil((55_000_000 - now.us) / 1000));
+}
+
 export type InitialSettings = Pair<{ mode: MarginMode; leverage: number }>;
 type Change = { dex: Dex; asset: number; mode: MarginMode; prior: number; nonce: number; expiresAfter: number;
-  status: 'intent' | 'ack' | 'unknown' | 'rejected' | 'verified'; readback?: number };
+  status: 'intent' | 'ack' | 'unknown' | 'rejected' | 'verified'; readback?: number; readbackMode?: MarginMode };
 const marker = (d: Dex) => d === 'xyz' ? 101 : 102;
 
 export function screenOneX(input: {
@@ -28,7 +34,7 @@ export function screenOneX(input: {
 }
 
 export async function setOneX(input: {
-  identity: string; user: string; key: string; settings: InitialSettings; meta: Pair<Market>; t: Transport;
+  identity: string; user: string; key: string; validUntil: number; settings: InitialSettings; meta: Pair<Market>; t: Transport;
   trace: Trace; ledger: Ledger; guard: (seq: number) => Promise<void>; requireClock: () => void;
   delay: (ms: number) => Promise<void>;
 }) {
@@ -47,33 +53,55 @@ export async function setOneX(input: {
   check(!t.budget?.waitFor(todo.length * 85 + 20 + 20 + 466), 'LOW_IP_BUDGET');
   const write = (verified = false) => ledger.saveSetup({identity:input.identity,actions,verified});
   function confirm(action: Change, current: ActiveCapacity) {
-    check(current.mode === action.mode, 'MARGIN_MODE_CHANGED');
     action.readback = current.leverage;
-    check(current.leverage === 1, 'ONE_X_UNCONFIRMED');
+    action.readbackMode = current.mode;
+    if (current.mode !== action.mode || current.leverage !== 1) {
+      write();
+      throw Error(current.mode !== action.mode ? 'MARGIN_MODE_CHANGED' : 'ONE_X_UNCONFIRMED');
+    }
     trace.once('oneXReadback', marker(action.dex), action.dex);
     action.status = 'verified';
     write();
   }
   for (const d of todo) {
-    const seq = marker(d), since = Date.now();
-    avoidFunding(since);
-    const [observed, flat] = await Promise.all([
-      parallel(k => active(t.info, user, k)), positions(t.info, user, Date.now, true),
-      !actions.length ? quiet(t.info, user, since - 5000) : undefined,
-    ]);
+    const seq = marker(d);
+    const observe = async () => {
+      requireClock();
+      await waitPair(t.feed, 0, setupTime(trace, input.validUntil));
+      setupTime(trace, input.validUntil);
+      const since = Date.now();
+      avoidFunding(since);
+      const [observed, flat] = await Promise.all([
+        parallel(k => active(t.info, user, k)), positions(t.info, user, Date.now, true),
+        !actions.length ? quiet(t.info, user, since - 5000) : undefined,
+      ]);
+      return { observed, flat, since };
+    };
+    const { observed, flat, since } = await observe().catch(async error => {
+      // 下一次写入前的检查被阻断时，仍核实上一盘的已应答动作。只读，不继续。
+      const prior = actions.at(-1);
+      if (prior?.status === 'ack') {
+        const latest = await active(t.info, user, prior.dex).catch(() => undefined);
+        if (latest) confirm(prior, latest);
+      }
+      throw error;
+    });
     for (const k of dexes) {
       const before = settings[k], value = observed[k];
-      check(value.mode === before.mode, 'MARGIN_MODE_CHANGED');
       const previous = actions.find(action => action.dex === k);
       if (previous) confirm(previous, value);
-      else check(value.leverage === before.leverage, 'SETTINGS_CHANGED');
+      else {
+        check(value.mode === before.mode, 'MARGIN_MODE_CHANGED');
+        check(value.leverage === before.leverage, 'SETTINGS_CHANGED');
+      }
     }
     await guard(seq);
     function recheck() {
       const now = Date.now();
       requireClock();
       avoidFunding(now);
-      sample(t.feed);
+      setupTime(trace, input.validUntil);
+      check(freshPair(sample(t.feed), now, 2000), 'STALE_BOOK');
       check(now >= since && now - since <= 3000 && dexes.every(k => now - flat[k].time <= 3000
         && flat[k].qty === 0n && !flat[k].open.length), 'OLD_ACCOUNT');
     }
@@ -106,9 +134,10 @@ export async function setOneX(input: {
       const wait = Math.min(5500, Math.max(0, action.expiresAfter + 300 - Date.now()));
       if (action.status === 'unknown' && wait) await delay(wait);
       const observed = await active(t.info,user,d).catch(() => undefined);
-      if (observed?.mode === action.mode) {
+      if (observed) {
         action.readback = observed.leverage;
-        if (observed.leverage === 1) trace.once('oneXReadback', seq, d);
+        action.readbackMode = observed.mode;
+        if (observed.mode === action.mode && observed.leverage === 1) trace.once('oneXReadback', seq, d);
         write();
       }
       throw Error(action.status === 'rejected' ? 'ONE_X_REJECTED' : 'ONE_X_UNKNOWN');

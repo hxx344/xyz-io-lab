@@ -3,7 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { both, check, codeOf, coin, dexes, Trace, type Group, type Intent, type Item, type LiveResult } from './common.ts';
 import { digest, type Ledger } from './ledger.ts';
 import { books, exitBook, sample, waitPair, warmStream, type Sample, type Transport } from './network.ts';
-import { nextSetupNonce, setOneX, type InitialSettings } from './onex.ts';
+import { nextSetupNonce, setOneX, setupTime, type InitialSettings } from './onex.ts';
 import { full, inspect, receipts, type Proof } from './reconcile.ts';
 import { addressOf, signedCancel, signedOrders } from './sign.ts';
 import { formatUnits, fromEntryFill, planEntry, planExit, type Dex, type Planned } from './sizing.ts';
@@ -132,7 +132,7 @@ export async function execute(run: Run): Promise<LiveResult> {
       if (run.oneX) {
         for (const d of dexes) {
           check(funds.capacity[d].mode === run.oneX[d].mode, 'MARGIN_MODE_CHANGED');
-          trace.once('oneXFinal', d === 'xyz' ? 101 : 102, d);
+          trace.mark('oneXFinal', d === 'xyz' ? 101 : 102, d);
         }
       }
       trace.mark('checkEnd', 1);
@@ -149,7 +149,7 @@ export async function execute(run: Run): Promise<LiveResult> {
       }
       check(!t.budget?.waitFor(320), 'LOW_IP_BUDGET');
       // 为撤单和只减仓保留完整恢复时间，设置、预检和等待盘口均计入运行时长。
-      if (run.oneX) check(trace.stamp().us < 55_000_000 && Date.now() + 105_000 < validUntil, 'SETUP_TOO_SLOW');
+      if (run.oneX) setupTime(trace, validUntil);
       for (const d of dexes) trace.mark('book', 1, d, data[d].data.time, data[d].stamp);
       trace.mark('decision', 1);
       const s: Intent = state = { version: 1, identity, markets: meta, at: Date.now(), cap: plan.cap,
@@ -305,7 +305,7 @@ export async function execute(run: Run): Promise<LiveResult> {
       await Promise.all([markets(t.info), agentExpiry(t.info, user, agent, Date.now)]);
     validUntil = expiry;
     if (!state && run.oneX) {
-      setupNonce = await setOneX({ identity, user, key, settings: run.oneX, meta, t, trace, ledger, guard, requireClock, delay });
+      setupNonce = await setOneX({ identity, user, key, validUntil, settings: run.oneX, meta, t, trace, ledger, guard, requireClock, delay });
     }
     if (!state) state = await enter(identity, meta);
     else check(sameMarkets(meta, state.markets), 'MARKETS_CHANGED');

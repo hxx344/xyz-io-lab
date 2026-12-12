@@ -79,8 +79,9 @@ export async function preflightAvailability(info: Info, user: string) {
   ]);
   check(mode === 'unifiedAccount', 'UNIFIED_REQUIRED');
   const q = record(quota);
-  // 预留撤单、过期请求和独立的只减仓额度，不调用预购请求或账户配置动作。
-  check(integer(q.nRequestsCap) - integer(q.nRequestsUsed) + integer(q.nRequestsSurplus ?? 0) >= 80, 'LOW_REQUEST_BUDGET');
+  // 另计需要调整的盘，不占用实际入场时给撤单、过期请求和减险保留的额度。
+  const remaining = integer(q.nRequestsCap) - integer(q.nRequestsUsed) + integer(q.nRequestsSurplus ?? 0);
+  check(remaining >= 80 + dexes.filter(d => limits[d].leverage !== 1).length, 'LOW_REQUEST_BUDGET');
   return { freeUsdc: freeBalance(spot), capacity: limits };
 }
 

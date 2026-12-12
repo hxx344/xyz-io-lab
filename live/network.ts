@@ -238,17 +238,21 @@ export async function exitBook(t: Transport, dex: Dex, trace: Trace): Promise<Sa
 
 export function books(s: Pair<Sample>): Pair<Book> { return both(d => s[d].data); }
 
+export function freshPair(pair: Pair<Sample>, at: number, ageMs: 1050 | 2000, after = 0) {
+  const a = pair.xyz.data, b = pair.io.data;
+  return Math.min(a.time, b.time) > after && Math.abs(a.time - b.time) <= 1000 &&
+    Math.abs(a.at - b.at) <= 1000 && dexes.every(d => {
+      const v = pair[d].data;
+      return v.time >= at - ageMs && v.time <= at + 250 && v.at >= at - ageMs && v.at <= at;
+    });
+}
+
 // 用实际新到达的双腿帧触发最后一组账户检查。只等新源时间，不刷新重复帧年龄。
 export async function waitPair(feed: Feed, after = 0, timeoutMs = 22_000) {
   const end = performance.now() + timeoutMs;
   for (;;) {
     const pair = sample(feed), at = Date.now();
-    const a = pair.xyz.data, b = pair.io.data;
-    if (Math.min(a.time, b.time) > after && Math.abs(a.time - b.time) <= 1000 &&
-      Math.abs(a.at - b.at) <= 1000 && dexes.every(d => {
-        const v = pair[d].data;
-        return v.time >= at - 1050 && v.time <= at + 250 && v.at >= at - 1050 && v.at <= at;
-      })) return pair;
+    if (freshPair(pair, at, 1050, after)) return pair;
     check(performance.now() < end, 'NO_FRESH_PAIR');
     await (feed.next?.(Math.max(1, end - performance.now())) ?? pause(25));
   }
