@@ -522,3 +522,221 @@ test('增量链不因过期中断，过期、深度不足、双腿错时、每�
   assert.equal(report().pairs.MU.l2, 2);
   assert.equal(JSON.stringify(metrics[0]), firstBucket);
 });
+
+function qualified(t: TestContext, split = false) {
+  const f = dual(t), { first, shadow, snapshot, of } = f;
+  first.frame('userFills', { user, fills: [] });
+  const diff = (key: string, at = Date.now()) => shadow.frame('l2', { u: noChanges(key, at) });
+  const both = () => { diff('xyz:MU'); diff('io:MU'); };
+  first.book('xyz:MU'); first.book('io:MU');
+  snapshot('xyz:MU'); snapshot('io:MU');
+  for (let i = 0; i < 3; i++) {
+    seconds(t, 1);
+    first.book('xyz:MU'); first.book('io:MU');
+    both();
+  }
+  // 两腿三次增量都命中，数量尚未改善。
+  assert.equal(of('gap').filter(x => x.reason === 'l2_start').length, 0);
+  t.mock.timers.tick(split ? 1950 : 1000);
+  both();
+  assert.equal(of('gap').filter(x => x.reason === 'l2_start').length, 1);
+  assert.deepEqual(of('sample').map(x => x.bookSource), Array(4).fill('l2Book'));
+  // 触发切源的 IO 是新半边，此前的 XYZ 不能复用。
+  t.mock.timers.tick(split ? 100 : 1);
+  diff('xyz:MU');
+  assert.equal(of('sample').at(-1)?.bookSource, 'l2');
+  return { ...f, diff, both };
+}
+
+test('切换后的两条新腿跨过巡检仍能配对，时间保留实际接收值', t => {
+  const { of } = qualified(t, true);
+  const sample = of('sample').at(-1)!;
+  assert.deepEqual([sample.aReceivedAt, sample.bReceivedAt, sample.t], [NOW + 5050, NOW + 4950, NOW + 5050]);
+  assert.deepEqual(of('gap').filter(g => g.symbol === mu).map(g => g.reason), ['l2_start']);
+});
+
+test('准入分腿核实，单腿证据不足不能靠另一腿或首幅凑数', t => {
+  const { first, shadow, snapshot, of, report } = dual(t);
+  first.book('xyz:MU'); first.book('io:MU');
+  snapshot('xyz:MU'); snapshot('io:MU');
+  for (let i = 1; i <= 6; i++) {
+    seconds(t, 1);
+    first.book('xyz:MU');
+    if (i < 3) first.book('io:MU');
+    shadow.frame('l2', { u: noChanges('xyz:MU') });
+    shadow.frame('l2', { u: noChanges('io:MU') });
+  }
+  seconds(t, 9);
+  const c = report();
+  assert.ok(c.pairs.MU.l2 > c.pairs.MU.l2Book);
+  assert.deepEqual([c.routing.MU.xyzMatches, c.routing.MU.ioMatches, c.routing.MU.primary], [6, 2, 0]);
+  assert.ok(of('sample').every(x => x.bookSource === 'l2Book'));
+});
+
+test('增量主源只写同源双腿，旧流不干扰巡检，实际计数独立于候选', t => {
+  const { both, first, of, report, shadow } = qualified(t);
+  for (let i = 0; i < 10; i++) {
+    seconds(t, 1);
+    both();
+    if (!i) { first.book('xyz:MU'); first.book('io:MU'); }
+  }
+  first.book('xyz:EWY'); first.book('io:EWY');
+  assert.equal(of('sample').at(-1)?.bookSource, 'l2Book');
+  assert.deepEqual(of('gap').filter(g => g.symbol === mu).map(g => g.reason), ['l2_start']);
+  seconds(t, 1);
+  const c = report(), m = c.routing.MU;
+  assert.deepEqual([m.primary, m.l2, m.l2Book, m.blocked], [1, 11, 4, 0]);
+  assert.equal(c.pairs.MU.l2Book, 5);
+  assert.equal(of('sample').filter(s => s.symbol === mu).length, m.l2 + m.l2Book);
+  assert.ok(!shadow.closed);
+});
+
+test('单腿静默两秒后只用完整新快照，增量恢复时不挪用旧腿', t => {
+  const { diff, first, of } = qualified(t);
+  seconds(t, 1); diff('xyz:MU');
+  seconds(t, 1);
+  first.book('io:MU');
+  assert.equal(of('sample').length, 5);
+  first.book('xyz:MU');
+  assert.equal(of('sample').length, 6);
+  assert.equal(of('sample').at(-1)?.bookSource, 'l2Book');
+  assert.ok(of('gap').some(x => x.reason === 'l2_fallback'));
+  seconds(t, 1);
+  diff('xyz:MU');
+  assert.equal(of('sample').length, 6);
+  diff('io:MU');
+  assert.equal(of('sample').length, 6);
+  t.mock.timers.tick(1);
+  diff('xyz:MU');
+  assert.equal(of('sample').at(-1)?.bookSource, 'l2');
+});
+
+test('坏增量撤掉半边，回退不复用已采源时，旧连接回调失效，重连不能继承准入', t => {
+  const { shadow, first, of, diff, sockets, report } = qualified(t);
+  seconds(t, 1); diff('xyz:MU');
+  shadow.frame('l2', { c: 'broken@@' });
+  assert.ok(shadow.closed);
+  first.book('io:MU'); first.book('xyz:MU');
+  assert.equal(of('sample').length, 5);
+  t.mock.timers.tick(1); first.book('xyz:MU');
+  assert.equal(of('sample').at(-1)?.bookSource, 'l2Book');
+  seconds(t, 3);
+  const next = sockets.at(-1)!;
+  assert.notEqual(next, shadow);
+  next.onopen!();
+  for (const coin of ['xyz:MU', 'io:MU']) {
+    next.frame('l2', { s: { coin, time: Date.now(), levels } });
+    diff(coin);
+  }
+  seconds(t, 7);
+  assert.equal(of('sample').length, 6);
+  const c = report();
+  assert.deepEqual([c.routing.MU.primary, c.routing.MU.xyzMatches, c.errors.invalid], [0, 0, 1]);
+});
+
+test('账户连接断开后不写增量，重连前收到的半边不能进入新样本', t => {
+  const { first, both, sockets, of, report } = qualified(t);
+  first.onerror!();
+  seconds(t, 1); both();
+  const next = sockets.at(-1)!;
+  next.onopen!();
+  seconds(t, 1); both();
+  assert.equal(of('sample').length, 5);
+  next.book('xyz:MU'); next.book('io:MU');
+  assert.equal(of('sample').at(-1)?.bookSource, 'l2Book');
+  seconds(t, 9);
+  assert.equal(report().routing.MU.primary, 0);
+});
+
+test('迟到同源冲突锁定标的，区间缺口能跨分片使原样本窗口失效', t => {
+  const { first, rows, of, report, shadow } = qualified(t);
+  const at = Date.now(), n = rows.length;
+  t.mock.timers.tick(100);
+  first.frame('l2Book', { coin: 'xyz:MU', time: at, levels: [[level('100')], [level('101')]] });
+  assert.ok(shadow.closed);
+  const g = of('gap').find(g => g.reason === 'l2_conflict')!;
+  assert.deepEqual([g.firstObservedAt, g.lastObservedAt, g.observedAt], [at, at + 100, at + 100]);
+  const dir = makeTempDir('lab-l2-', t);
+  const a = openSpool(dir, 10); a.write(rows[n - 1]); a.close();
+  const b = openSpool(dir, 10); b.write(g); b.close();
+  const result = windowReport(dir, 'MU', at, at + 1);
+  assert.deepEqual([result.samples, result.gaps], [1, 1]);
+  seconds(t, 11);
+  const c = report();
+  assert.deepEqual([c.errors.mismatch, c.routing.MU.blocked, c.routing.MU.primary], [1, 1, 0]);
+});
+
+test('增量先发现墙钟回拨也清空正式盘口并退出增量', t => {
+  const { shadow, of, diff } = qualified(t);
+  t.mock.timers.setTime(NOW + 3900);
+  diff('xyz:MU');
+  assert.ok(shadow.closed);
+  assert.equal(of('gap').filter(g => g.reason === 'clock_rollback').length, 1);
+  assert.equal(of('sample').length, 5);
+});
+
+test('增量主源写入失败不能被当成坏包吞下', t => {
+  const { both, rows, shadow } = qualified(t);
+  seconds(t, 1);
+  const push = rows.push;
+  rows.push = () => { throw Error('spool write failed'); };
+  try { assert.throws(both, /spool write failed/); } finally { rows.push = push; }
+  assert.ok(!shadow.closed);
+});
+
+for (const event of ['disconnect', 'burst', 'account']) test('已写样本在有效期内保留独立同源核验 ' + event, t => {
+  const { first, of, diff, sockets, shadow, report } = qualified(t);
+  const at = Date.now();
+  let main = first;
+  if (event === 'burst') {
+    for (let i = 0; i < 20; i++) { t.mock.timers.tick(4); diff('xyz:MU'); }
+  } else if (event === 'disconnect') {
+    t.mock.timers.tick(20);
+    shadow.onclose!();
+  } else {
+    first.onclose!();
+    seconds(t, 1);
+    main = sockets.at(-1)!;
+    main.onopen!();
+  }
+  t.mock.timers.tick(100);
+  main.frame('l2Book', { coin: 'xyz:MU', time: at, levels: [[level('100')], [level('101')]] });
+  const mark = of('gap').find(g => g.reason === 'l2_conflict');
+  assert.deepEqual([mark?.firstObservedAt, mark?.lastObservedAt], [at, Date.now()]);
+  seconds(t, 4);
+  const next = sockets.at(-1)!;
+  next.onopen!();
+  assert.equal(next.sent.length, 12);
+  assert.ok(next.sent.every(x => !JSON.stringify(x).includes(':MU')));
+  next.frame('l2', { s: { coin: 'xyz:EWY', time: Date.now(), levels } });
+  seconds(t, 7);
+  const c = report();
+  assert.deepEqual([c.errors.mismatch, c.errors.resets, c.routing.MU.blocked, c.legs['xyz:EWY'].snapshots], [1, 1, 1, 1]);
+});
+
+test('先开的快照连接的限频不能影响共同观察期，两路均可配四组时不切换', t => {
+  const reports: Record<string, unknown>[] = [];
+  const { first, sockets, of } = capture(t, undefined, x => reports.push(x), true);
+  const shadow = sockets[1];
+  first.book('xyz:MU'); first.book('io:MU');
+  t.mock.timers.tick(100);
+  shadow.onopen!();
+  for (const coin of ['xyz:MU', 'io:MU']) {
+    first.book(coin);
+    shadow.frame('l2', { s: { coin, time: Date.now(), levels } });
+  }
+  for (let i = 0; i < 3; i++) {
+    seconds(t, 1);
+    for (const coin of ['xyz:MU', 'io:MU']) {
+      first.book(coin);
+      shadow.frame('l2', { u: noChanges(coin) });
+    }
+  }
+  t.mock.timers.tick(1);
+  shadow.frame('l2', { u: noChanges('xyz:MU') });
+  assert.equal(of('gap').filter(g => g.reason === 'l2_start').length, 0);
+  seconds(t, 12);
+  const { routing, pairs } = JSON.parse(JSON.stringify(reports[0])).comparison;
+  assert.deepEqual(pairs.MU, { l2Book: 5, l2: 4 });
+  assert.equal(routing.MU.l2Book, 4);
+});
