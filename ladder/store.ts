@@ -460,6 +460,9 @@ export type StoreDiagnosis = {
   cycles: number | null;
   hasCycle: boolean;
   cycleHalt: boolean;
+  hasUncertainGroup: boolean;
+  activeLayers: number;
+  cycleSide: 'sellXyz' | 'buyXyz' | null;
   cycleGroups: number;
   layersMetaCount: number;
   cashUsdc: number | null;
@@ -475,6 +478,23 @@ export type StoreDiagnosis = {
   canClearUncertain: boolean;
   blockers: string[];
 };
+
+function groupIsUncertain(g: Group): boolean {
+  if (g.notSent || g.kind === 'cancel') return false;
+  return !g.ack || g.ack.length !== g.orders.length || g.ack.some(a => a.state === 'unknown' || a.state === 'resting');
+}
+
+function countActiveLayers(s: State | null): number {
+  if (!s?.cycle) return 0;
+  if (s.layersMeta?.length) return s.layersMeta.length;
+  let count = 0;
+  for (const g of s.cycle.intent.groups) {
+    if (g.notSent) continue;
+    if (g.kind === 'entry') count++;
+    else if (g.kind === 'exit' && count > 0) count--;
+  }
+  return count;
+}
 
 // 纯只读诊断账本与 WAL 状态（零写盘、零新建文件、零敏感字段输出）。
 export function diagnoseStore(dir: string, identity: string, cashStopUnits = DEFAULT_CASH_STOP_UNITS): StoreDiagnosis {
@@ -563,6 +583,9 @@ export function diagnoseStore(dir: string, identity: string, cashStopUnits = DEF
     cycles: loaded ? loaded.cycles : null,
     hasCycle: loaded ? loaded.cycle !== null : false,
     cycleHalt: Boolean(loaded?.cycle?.intent.halt),
+    hasUncertainGroup: Boolean(loaded?.cycle?.intent.groups.some(groupIsUncertain)),
+    activeLayers: countActiveLayers(loaded),
+    cycleSide: loaded?.cycle?.side ?? null,
     cycleGroups: loaded?.cycle?.intent.groups.length ?? 0,
     layersMetaCount: loaded?.layersMeta?.length ?? 0,
     cashUsdc: cashUnits !== null ? Number(cashUnits) / 1e8 : null,

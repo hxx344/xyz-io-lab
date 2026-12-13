@@ -14,6 +14,7 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { installer } from './tools/lab-publish.ts';
 import { BRANCH, files, sha, publicKey as original } from './tools/lab-update.ts';
+import { LADDER_FILES } from './tools/ladder-update.ts';
 const work = process.argv[2];
 const { publicKey, privateKey } = generateKeyPairSync('ed25519');
 const der = key => key.export({ type: 'spki', format: 'der' }).toString('base64');
@@ -49,8 +50,18 @@ function fixture(version) {
   const legacy = version === 4, commit = (legacy ? 'a' : 'b').repeat(40);
   const base = 'https://raw.githubusercontent.com/hxx344/' + (legacy ? 'trading-platform/' : 'xyz-io-lab/');
   const path = legacy ? '/tools/varlighter/' : '/src/';
-  const body = JSON.stringify({ channel: BRANCH, commit, version,
-    hashes: Object.fromEntries(files.map(name => [name, sha(sources[name])])) });
+  const hashes = Object.fromEntries(files.map(name => [name, sha(sources[name])]));
+  const manifestObj = legacy ? { channel: BRANCH, commit, version, hashes } : {
+    channel: BRANCH, commit, version, hashes,
+    ladder: {
+      hashes: Object.fromEntries(LADDER_FILES.map(rel => [
+        rel,
+        rel.startsWith('src/') ? hashes[rel.slice(4)] : sha(read(rel)),
+      ])),
+    },
+  };
+  const body = JSON.stringify(manifestObj);
+  if (Buffer.byteLength(body, 'utf8') > 4096) throw Error('测试双清单超出 4096 字节上限');
   const channel = base + 'codex/xyz-io-stable/channel.json';
   const payload = Object.fromEntries(files.map(name => [base + commit + path + name, sources[name]]));
   payload[channel] = JSON.stringify({body, signature:sign(null, Buffer.from(body), privateKey).toString('base64')});

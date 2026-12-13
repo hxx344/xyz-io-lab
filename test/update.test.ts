@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BRANCH, channelUrl, cycle, files, launch, manifest, sha, type Sources } from '../tools/lab-update.ts';
+import { LADDER_FILES } from '../tools/ladder-update.ts';
 import { installer } from '../tools/lab-publish.ts';
 
 function fixture(t: TestContext) {
@@ -119,4 +120,34 @@ test('候选试跑失败隔离版本，行情中断只推迟切换，旧报告�
   assert.equal(f.state().highest, 2);
   assert.equal(JSON.parse(readFileSync(join(f.dir, 'latest.json'), 'utf8')).observation, null);
   assert.equal((await f.tick(3)).version, 3);
+});
+
+test('既有采集端 lab-update.ts 零改动直接消费 r22+ 双清单 channel.json 完成无缝升级', async t => {
+  const f = fixture(t);
+  await f.tick(21);
+  const { privateKey, publicKey: key } = generateKeyPairSync('ed25519');
+  const mkDual = (version: number) => {
+    const src = Object.fromEntries(files.map(name => [name, name + ':' + version]));
+    const hashes = Object.fromEntries(Object.entries(src).map(([name, val]) => [name, sha(val)]));
+    const ladderHashes = Object.fromEntries(LADDER_FILES.map(rel => [
+      rel,
+      rel.startsWith('src/') ? hashes[rel.slice(4)] : sha(rel + ':' + version),
+    ]));
+    const body = JSON.stringify({ channel: BRANCH, commit: '2'.repeat(40), version, hashes, ladder: { hashes: ladderHashes } });
+    return {
+      src,
+      envelope: { body, signature: sign(null, Buffer.from(body), privateKey).toString('base64') },
+    };
+  };
+  const d21 = mkDual(21);
+  const d22 = mkDual(22);
+  const mkGet = (d: ReturnType<typeof mkDual>) => async (url: string) => {
+    if (url === channelUrl) return JSON.stringify(d.envelope);
+    return d.src[url.split('/').at(-1)!];
+  };
+  const dir2 = mkdtempSync(join(tmpdir(), 'lab-dual-compat-'));
+  t.after(() => rmSync(dir2, { recursive: true, force: true }));
+  assert.equal((await cycle(dir2, { key, get: mkGet(d21), run: () => f.data })).status, 'upgraded');
+  const r22 = await cycle(dir2, { key, get: mkGet(d22), run: () => f.data });
+  assert.deepEqual(r22, { version: 22, status: 'upgraded', ok: true });
 });

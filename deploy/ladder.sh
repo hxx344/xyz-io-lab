@@ -14,11 +14,17 @@ case "$mode" in
   --diagnose|--recover-uncertain) ;;
   *) fail '须明确选择首次启用、升级、诊断或恢复现有执行器' ;;
 esac
+LADDER_VERSION=__LADDER_VERSION__
 lab=/opt/xyz-io-lab
 app=/opt/xyz-io-ladder
+updater=/opt/xyz-io-ladder-updater
 conf=/etc/xyz-io-ladder
 unit=xyz-io-ladder.service
 service=/etc/systemd/system/$unit
+update_unit=xyz-io-ladder-update.service
+update_timer=xyz-io-ladder-update.timer
+update_service=/etc/systemd/system/$update_unit
+update_timer_file=/etc/systemd/system/$update_timer
 for dir in / /opt /etc /run /var /var/lib /etc/systemd /etc/systemd/system "$lab"; do
   [[ -d $dir && ! -L $dir && $(stat -c %u "$dir") == 0 ]] &&
     (( (8#$(stat -c %a "$dir") & 8#022) == 0 )) || fail '原机运行目录无效'
@@ -67,15 +73,102 @@ old_dex_stopped() {
 unpack_work() {
   work=$(mktemp -d /opt/.xyz-ladder.XXXXXXXX)
   trap 'rm -rf -- "$work"' EXIT
-  mkdir -p "$work/src" "$work/live" "$work/ladder"
+  mkdir -p "$work/app/src" "$work/app/live" "$work/app/ladder" "$work/updater"
 # EMBED_LADDER
-  printf '{"type":"module"}\n' >"$work/package.json"
-  chmod 755 "$work" "$work"/{src,live,ladder}
-  chmod 644 "$work/package.json" "$work"/*/*.ts
+# EMBED_UPDATER
+  printf '{"type":"module"}\n' >"$work/app/package.json"
+  cat >"$work/app/service" <<EOF
+[Unit]
+Description=XYZ IO independent NVDA ladder
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=xyz-io-ladder
+Group=xyz-io-ladder
+RemoveIPC=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+StateDirectory=xyz-io-ladder
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/xyz-io-ladder
+EnvironmentFile=$accounts
+LoadCredential=agent:$conf/agent
+ExecStart=/usr/bin/flock -n -F .lock $node $app/ladder/run.ts --nvda-12x3
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+InaccessiblePaths=-/etc/trading-platform -/etc/trading-platform-dex -/var/lib/trading-platform -/var/lib/trading-platform-dex -/var/lib/xyz-io-once-guard -/var/lib/xyz-io-lab
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+MemoryMax=384M
+TasksMax=48
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  cat >"$work/updater/update.service" <<EOF
+[Unit]
+Description=XYZ IO independent NVDA ladder signed updater
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemoveIPC=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+StateDirectory=xyz-io-ladder-updater
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/xyz-io-ladder-updater
+ExecStart=/usr/bin/flock -n /run/xyz-io-ladder.install.lock $node $updater/ladder-update.ts
+TimeoutStartSec=240
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ReadWritePaths=/opt /etc/xyz-io-ladder /run /var/lib/xyz-io-ladder-updater
+InaccessiblePaths=-/etc/trading-platform -/etc/trading-platform-dex -/var/lib/trading-platform -/var/lib/trading-platform-dex -/var/lib/xyz-io-once-guard -/var/lib/xyz-io-lab
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=256M
+TasksMax=32
+EOF
+  cat >"$work/updater/update.timer" <<'EOF'
+[Unit]
+Description=Check for XYZ IO NVDA ladder signed updates every five minutes
+
+[Timer]
+OnActiveSec=5min
+OnUnitInactiveSec=5min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+  chmod 755 "$work" "$work/app" "$work/app"/{src,live,ladder} "$work/updater"
+  chmod 644 "$work/app/package.json" "$work/app/service" "$work/app"/*/*.ts \
+    "$work/updater/ladder-update.ts" "$work/updater/update.service" "$work/updater/update.timer"
 }
 run_ladder_tool() {
   local tool_unit=$1 tool_flag=$2 use_flock=$3
-  local cmd=("$node" "$work/ladder/run.ts" "$tool_flag")
+  local cmd=("$node" "$work/app/ladder/run.ts" "$tool_flag")
   if [[ $use_flock == true ]]; then
     cmd=(/usr/bin/flock -n -F .lock "${cmd[@]}")
   fi
@@ -84,10 +177,41 @@ run_ladder_tool() {
     -p ProtectSystem=strict -p PrivateNetwork=yes -p NoNewPrivileges=yes -p LimitCORE=0 -p UMask=0077 \
     -p "EnvironmentFile=$accounts" -p "LoadCredential=agent:$conf/agent" "${cmd[@]}"
 }
+put_root_file() {
+  local src=$1 dst=$2 next
+  if [[ ! -f $dst || -L $dst ]] || ! cmp -s "$src" "$dst"; then
+    next=$(mktemp "$dst.XXXXXXXX")
+    install -m 644 "$src" "$next"
+    mv -fT "$next" "$dst"
+    return 0
+  fi
+  return 1
+}
+install_updater() {
+  local unit_changed=0
+  if [[ -e $updater || -L $updater ]]; then
+    [[ -d $updater && ! -L $updater && $(stat -c %u:%a "$updater") == 0:755 ]] || fail '自动更新器目录无效'
+  else
+    install -d -m 755 "$updater"
+  fi
+  put_root_file "$work/updater/ladder-update.ts" "$updater/ladder-update.ts" || true
+  if put_root_file "$work/updater/update.service" "$update_service"; then unit_changed=1; fi
+  if put_root_file "$work/updater/update.timer" "$update_timer_file"; then unit_changed=1; fi
+  if ((unit_changed)); then
+    systemctl daemon-reload
+  fi
+  env -i PATH="$PATH" "$node" "$updater/ladder-update.ts" --init-state \
+    --version "$LADDER_VERSION" --app-dir "$app" --lab-dir "$lab" \
+    --updater-state-dir /var/lib/xyz-io-ladder-updater >/dev/null
+  systemctl is-enabled --quiet "$update_timer" || systemctl enable "$update_timer" >/dev/null
+  systemctl is-active --quiet "$update_timer" || systemctl start "$update_timer"
+}
 if [[ $mode == --diagnose ]]; then
   state=/var/lib/xyz-io-ladder
   printf '=== xyz-io-ladder.service ===\n'
   systemctl show -p LoadState,ActiveState,SubState,MainPID,ControlPID,Result,ExecMainStatus "$unit" || true
+  printf '=== xyz-io-ladder-update.timer ===\n'
+  systemctl show -p LoadState,UnitFileState,ActiveState,SubState "$update_timer" || true
   printf '=== trading-platform-dex.service ===\n'
   systemctl show -p LoadState,ActiveState,SubState,MainPID,ControlPID,User trading-platform-dex.service || true
   ge=0; getent passwd trading-platform-dex >/dev/null || ge=$?
@@ -97,10 +221,17 @@ if [[ $mode == --diagnose ]]; then
   else
     printf 'old_dex_user=%s\n' "$([[ $ge == 2 ]] && echo absent || echo error)"
   fi
-  printf 'paused=%s upgrading=%s agent=%s\n' \
+  printf 'paused=%s flatten=%s upgrading=%s agent=%s\n' \
     "$([[ -e $conf/paused ]] && echo yes || echo no)" \
+    "$([[ -e $conf/flatten ]] && echo yes || echo no)" \
     "$([[ -e $app/.upgrading ]] && echo yes || echo no)" \
     "$([[ -f $conf/agent && ! -L $conf/agent ]] && echo present || echo missing)"
+  if [[ -f /var/lib/xyz-io-ladder-updater/state.json && ! -L /var/lib/xyz-io-ladder-updater/state.json ]]; then
+    upd_state=$(cat /var/lib/xyz-io-ladder-updater/state.json 2>/dev/null || true)
+    if [[ -n $upd_state && $upd_state != *'0x'* ]]; then
+      printf 'updater_state=%s\n' "$upd_state"
+    fi
+  fi
   if systemctl is-active --quiet "$unit"; then
     live=$(curl --noproxy '*' -fsS --max-time 1 -H 'X-XYZ-Lab: 1' http://127.0.0.1:18745/v1/ladder 2>/dev/null || true)
     if [[ -n $live && $live != *'0x'* ]]; then
@@ -148,6 +279,9 @@ if [[ $mode == --recover-uncertain ]]; then
   if [[ -e $conf/paused || -L $conf/paused ]]; then
     printf '保留原有手动停新标记 /etc/xyz-io-ladder/paused。\n'
   fi
+  if [[ -e $conf/flatten || -L $conf/flatten ]]; then
+    printf '保留原有安全平仓标记 /etc/xyz-io-ladder/flatten。\n'
+  fi
   exit 0
 fi
 if ! systemctl is-active --quiet "$unit"; then
@@ -156,57 +290,15 @@ if ! systemctl is-active --quiet "$unit"; then
 fi
 old_dex_stopped || fail '旧 DEX 还在运行或状态未知，未接管'
 unpack_work
-cat >"$work/service" <<EOF
-[Unit]
-Description=XYZ IO independent NVDA ladder
-After=network-online.target
-Wants=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=10
-
-[Service]
-Type=simple
-User=xyz-io-ladder
-Group=xyz-io-ladder
-RemoveIPC=yes
-RestrictSUIDSGID=yes
-RestrictNamespaces=yes
-LockPersonality=yes
-StateDirectory=xyz-io-ladder
-StateDirectoryMode=0700
-WorkingDirectory=/var/lib/xyz-io-ladder
-EnvironmentFile=$accounts
-LoadCredential=agent:$conf/agent
-ExecStart=/usr/bin/flock -n -F .lock $node $app/ladder/run.ts --nvda-12x3
-Restart=on-failure
-RestartSec=10
-TimeoutStopSec=30
-UMask=0077
-LimitCORE=0
-NoNewPrivileges=yes
-PrivateTmp=yes
-PrivateDevices=yes
-ProtectHome=yes
-ProtectSystem=strict
-ProtectKernelTunables=yes
-ProtectControlGroups=yes
-InaccessiblePaths=-/etc/trading-platform -/etc/trading-platform-dex -/var/lib/trading-platform -/var/lib/trading-platform-dex -/var/lib/xyz-io-once-guard -/var/lib/xyz-io-lab
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
-MemoryMax=384M
-TasksMax=48
-
-[Install]
-WantedBy=multi-user.target
-EOF
 new=false
 if [[ -e $app || -L $app ]]; then
   [[ -d $app && ! -L $app && $(stat -c %u:%a "$app") == 0:755 ]] || fail '原执行程序目录无效'
-  $upgrade || diff -qr "$work" "$app" >/dev/null ||
+  $upgrade || diff -qr "$work/app" "$app" >/dev/null ||
     fail '已有其他版本，保留服务和账本，未自动覆盖'
   [[ -d $conf && ! -L $conf && $(stat -c %u:%a "$conf") == 0:755 ]] || fail '独立配置异常'
-  if [[ -f $service && ! -L $service ]] && { cmp -s "$work/service" "$service" ||
-      ($upgrade && { cmp -s <(sed -e 's/^StartLimitIntervalSec=300$/StartLimitIntervalSec=120/' -e 's/^StartLimitBurst=10$/StartLimitBurst=3/' "$work/service") "$service" ||
-        cmp -s <(sed -e 's/^StartLimitIntervalSec=300$/StartLimitIntervalSec=120/' -e 's/^StartLimitBurst=10$/StartLimitBurst=3/' -e 's/^MemoryMax=384M$/MemoryMax=256M/' "$work/service") "$service"; }); }; then
+  if [[ -f $service && ! -L $service ]] && { cmp -s "$work/app/service" "$service" ||
+      ($upgrade && { cmp -s <(sed -e 's/^StartLimitIntervalSec=300$/StartLimitIntervalSec=120/' -e 's/^StartLimitBurst=10$/StartLimitBurst=3/' "$work/app/service") "$service" ||
+        cmp -s <(sed -e 's/^StartLimitIntervalSec=300$/StartLimitIntervalSec=120/' -e 's/^StartLimitBurst=10$/StartLimitBurst=3/' -e 's/^MemoryMax=384M$/MemoryMax=256M/' "$work/app/service") "$service"; }); }; then
     [[ -f $conf/agent && ! -L $conf/agent && $(stat -c %u:%a "$conf/agent") == 0:600 ]] || fail '独立授权缺失，拒绝重建'
     if ! $upgrade; then printf '版本一致，保留授权及账本，不重启运行中的服务。\n'; fi
   else
@@ -225,7 +317,7 @@ else
   [[ $(systemctl show -p LoadState --value "$unit") == not-found ]] || fail '已有其他服务，未替换'
   install -d -m 755 "$conf"
   install -m 600 /dev/null "$conf/installing"
-  mv -T "$work" "$app"
+  mv -T "$work/app" "$app"
   new=true
 fi
 # Ubuntu 上动态身份的系统总线连接可能被断开。单独建立不能登录、无补充组的低权限系统用户。
@@ -237,160 +329,16 @@ fi
    $(id -u xyz-io-ladder) != 0 && $(id -Gn xyz-io-ladder) == xyz-io-ladder &&
    $(getent passwd xyz-io-ladder) == *:/nonexistent:/usr/sbin/nologin ]] &&
   getent passwd xyz-io-ladder | cmp -s - "$conf/identity" || fail '独立服务身份不符，未启动'
-# 只检查服务自己的脱敏回报，不读账本内容。回报来自持有互斥锁的既有服务。
-flat_report() {
-  local pid
-  pid=$(systemctl show -p MainPID --value "$unit") || return 1
-  [[ $pid =~ ^[1-9][0-9]*$ ]] && systemctl is-active --quiet "$unit" || return 1
-  env -i PATH="$PATH" "$node" -e '
-    const [pid,phase,since,policy] = process.argv.slice(1);
-    const reject = () => process.exit(1);
-    const req = require("node:http").get({ hostname:"127.0.0.1", port:18745, path:"/v1/ladder",
-      headers:{"X-XYZ-Lab":"1"}, signal:AbortSignal.timeout(1200), agent:false }, res=>{
-      if(res.statusCode!==200 || res.headers["x-worker-pid"]!==pid || res.headers["content-type"]!=="application/json") reject();
-      let body="";
-      res.on("error",reject).on("data",chunk=>{ body+=chunk; if(body.length>16384) reject() }).on("end",()=>{
-        const r=JSON.parse(body), now=Date.now();
-        if(!res.complete || r.schema!==1 || r.symbol!=="NVDA" || !Number.isSafeInteger(r.at) ||
-          r.at>now || now-r.at>3000 || !Number.isSafeInteger(r.checkedAt) || r.checkedAt>r.at ||
-          now-r.checkedAt>30000 || r.checkedAt<Number(since) || r.xyzQty!==0 || r.ioQty!==0 ||
-          r.layers!==0 || r.side!==null || !Number.isSafeInteger(r.cycles) ||
-          ![r.cashUsdc,r.feeUsdc,r.fundingUsdc].every(Number.isFinite)) reject();
-        const paused = r.state==="halted" && r.reason==="paused";
-        if(phase==="before" ? !(paused || ["waiting","watching"].includes(r.state)) : !paused) reject();
-        if(policy==="legacy") { if("rolling" in r) reject(); }
-        else if(r.rolling?.policy!==policy) reject();
-        const state=[r.cycles,r.cashUsdc,r.feeUsdc,r.fundingUsdc,r.lastAt,r.lastAction];
-        console.log(require("node:crypto").createHash("sha256").update(JSON.stringify(state)).digest("hex"));
-      });
-    });
-    req.on("error", reject).on("upgrade", reject);
-  ' "$pid" "$1" "$2" "$3" 2>/dev/null
-}
-wait_flat() {
-  local value attempt
-  for attempt in {1..35}; do
-    if value=$(flat_report "$1" "$2" "$3") && [[ $value == "$baseline" ]]; then return 0; fi
-    sleep 1
-  done
-  return 1
-}
-restore_ladder() {
-  trap - EXIT HUP INT TERM
-  printf '切换未完成，保留停新和原有账本。\n' >&2
-  # 已把安装器的临时标记移开时，回退仍须先确保旧版能识别停新。
-  if [[ ! -e $paused && ! -L $paused ]]; then (set -C; : >"$paused") || exit 1; fi
-  [[ -f $paused && ! -L $paused && $(stat -c %u "$paused") == 0 ]] || exit 1
-  if [[ -d $backup ]]; then
-    systemctl stop "$unit" || exit 1
-    if [[ -d $app ]]; then mv -T "$app" "$work" || exit 1; fi
-    mv -T "$backup" "$app" || exit 1
-    if [[ -f $app/service ]] && ! cmp -s "$app/service" "$service"; then
-      install -m 644 "$app/service" "$service" || exit 1
-      systemctl daemon-reload || exit 1
-    fi
-  fi
-  # 新程序连续退出可能已耗尽本单元的启动次数。只对原执行器清理失败状态。
-  systemctl reset-failed "$unit" || [[ $(systemctl show -p ActiveState --value "$unit") == inactive ]] || exit 1
-  local restarted
-  restarted=$(date +%s%3N)
-  systemctl start "$unit" || exit 1
-  wait_flat paused "$restarted" "$prior_policy" || fail '旧程序尚未完成暂停核账，请检查服务，保留暂停'
-  printf '已恢复旧程序，保持停新，请核对执行器状态。\n' >&2
-  rm -rf -- "$work"
-  exit 1
-}
+
 if $upgrade; then
-  r11_hash=72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5
-  r17_hash=2c484bddc5523c327aec81be9cb8e8451132d3ab6fd518ddddd9c61588ce953c
-  r18_hash=c04ab22f9bd507a5a66b486548feaa8565d0d0d41ecfec572926d73ea7ea671e
-  r19_hash=82ff1d5c3b80f00300a95f68a3dcc45ad504191e334011901a3f7d66d0e270f9
-  r20_hash=fd964e5ecd1ae60c506a2fa72815835bbce06548ac17c3e4d5ac7e8e5c315ef8
-  paused=$conf/paused
-  state=/var/lib/xyz-io-ladder
-  [[ ! -e $conf/installing && ! -L $conf/installing && $(stat -c %u:%a "$service") == 0:644 &&
-     -z $(systemctl show -p DropInPaths --value "$unit") && $(systemctl show -p FragmentPath --value "$unit") == "$service" &&
-     $(systemctl show -p NeedDaemonReload --value "$unit") == no ]] && systemctl is-active --quiet "$unit" ||
-    fail '原执行器未运行或加载配置不一致，未升级'
-  [[ -d $state && ! -L $state && $(stat -c %U:%a "$state") == xyz-io-ladder:700 &&
-     -f $state/state.json && ! -L $state/state.json && $(stat -c %U:%a "$state/state.json") == xyz-io-ladder:600 ]] ||
-    fail '没有有效的既有账本，未升级'
-  invalid=$(find "$app" \( ! -uid 0 -o -perm /022 -o ! \( -type d -o -type f \) \) -print -quit)
-  [[ -z $invalid ]] && cmp -s "$app/service" "$service" && cmp -s "$app/package.json" "$work/package.json" ||
-    fail '原程序或权限不匹配，未升级'
-  if diff -qr "$work" "$app" >/dev/null; then
-    printf '已安装相同 carry-v2 版本，未重启或修改停新状态。\n'
-    exit 0
-  fi
-  prior=$(cd "$app" && sha256sum ladder/*.ts live/*.ts src/*.ts | sha256sum)
-  prior=${prior%% *}
-  if [[ $prior == "$r11_hash" ]]; then
-    backup=$app.r11
-    prior_policy=legacy
-  elif [[ $prior == "$r17_hash" ]]; then
-    backup=$app.r17
-    prior_policy=percentile-v1
-  elif [[ $prior == "$r18_hash" ]]; then
-    backup=$app.r18
-    prior_policy=carry-v2
-  elif [[ $prior == "$r19_hash" ]]; then
-    backup=$app.r19
-    prior_policy=carry-v2
-  elif [[ $prior == "$r20_hash" ]]; then
-    backup=$app.r20
-    prior_policy=carry-v2
-  else
-    fail '仅支持从正式 r11、r13–r17、r18、r19 或 r20 升级，原程序和备份保留'
-  fi
-  [[ ! -e $backup && ! -L $backup ]] || fail '已有对应版本备份，原程序和备份保留'
-  baseline=$(flat_report before 0 "$prior_policy") || fail '当前未核实双腿空仓无单或仍有在途，原执行器保持运行'
-  [[ $baseline =~ ^[0-9a-f]{64}$ ]] || fail '原核账回报不完整'
-  token=
-  : >"$work/.upgrading"
-  if [[ ! -e $paused && ! -L $paused ]]; then
-    # 先记录临时停新的身份和修改时间，再无覆盖地发布给旧程序。
-    token=$(mktemp "$conf/.pause.XXXXXXXX")
-    own_pause=$(stat -c '%d:%i:%s:%y' "$token")
-    if ! ln -T "$token" "$paused"; then rm -- "$token"; fail '停新状态有变化，未升级'; fi
-    rm -- "$token"
-  fi
-  [[ -f $paused && ! -L $paused && $(stat -c %u "$paused") == 0 ]] || fail '暂停标记不符，未升级'
-  printf '正在停新并等待原执行器再次核实空仓无单，保留原账户、授权及账本。\n'
-  wait_flat paused "$(date +%s%3N)" "$prior_policy" || fail '未取得暂停后的空仓证明，保留原进程及停新标记'
-  journal_stamp=$(stat -c '%d:%i:%y:%z' "$state/state.json")
-  trap restore_ladder EXIT
-  trap 'exit 1' HUP INT TERM
-  systemctl stop "$unit"
-  [[ $(systemctl show -p ActiveState --value "$unit") == inactive && -f $paused &&
-     $(stat -c '%d:%i:%y:%z' "$state/state.json") == "$journal_stamp" ]] || fail '停止期间状态发生变化'
-  mv -T "$app" "$backup"
-  mv -T "$work" "$app"
-  if ! cmp -s "$app/service" "$service"; then
-    install -m 644 "$app/service" "$service"
-    systemctl daemon-reload
-  fi
-  if [[ -n $token ]]; then
-    # 进程已停。先移走再确认，管理员同时 touch 的标记留在原处或恢复原件。
-    mv -T "$paused" "$token"
-    if [[ $(stat -c '%d:%i:%s:%y' "$token") == "$own_pause" ]]; then
-      rm -- "$token"
-    elif ln -T "$token" "$paused"; then
-      rm -- "$token"
-    else
-      fail '暂停标记再次变化，保留两份标记'
-    fi
-  fi
-  start=$(date +%s%3N)
-  systemctl start "$unit"
-  wait_flat after "$start" carry-v2 || fail '新程序未能在停新状态核实原账户与账本'
-  [[ $(stat -c '%d:%i:%y:%z' "$state/state.json") == "$journal_stamp" ]] || fail '升级期间原账本发生变化'
-  trap - EXIT HUP INT TERM
-  rm -- "$app/.upgrading"
-  if [[ ! -e $paused && ! -L $paused ]]; then
-    printf 'carry-v2（carry-v3.5）已生效，恢复原有运行状态。先积累至少 30 组、跨 3 分钟的新行情。\n'
-  else
-    printf 'carry-v2（carry-v3.5）已生效，保留管理员停新状态。\n'
-  fi
+  # 手动 --upgrade-v2 与自动更新器共用同一套方案 A 切换与自动回滚状态机；
+  # 仅在切换/核验全部通过后才安装并启用 xyz-io-ladder-update.timer。
+  env -i PATH="$PATH" "$node" "$work/updater/ladder-update.ts" --apply-local \
+    --stage "$work/app" --lab-dir "$lab" --app-dir "$app" --conf-dir "$conf" \
+    --state-dir /var/lib/xyz-io-ladder --updater-state-dir /var/lib/xyz-io-ladder-updater \
+    --unit "$unit" --service-file "$service"
+  install_updater
+  printf '自动升级定时器已启用（xyz-io-ladder-update.timer，r%s 起仅同源 Ed25519 签名通道自动滚动）。\n' "$((LADDER_VERSION + 1))"
   exit 0
 fi
 
@@ -422,6 +370,7 @@ for attempt in {1..25}; do
     [[ $pid =~ ^[1-9][0-9]*$ && $reply == *'"schema":1'* && $reply == *'"symbol":"NVDA"'* ]] &&
       grep -Fxq "X-Worker-Pid: $pid" <<<"${reply//$'\r'/}" && systemctl is-active --quiet "$unit" ||
       fail '执行器回报与进程不符'
+    install_updater
     printf 'NVDA 执行器已启动。每腿每档最多 12 USDC，三档上限 36，累计现金亏损 1 USDC 停新。\n'
     if $new || [[ $reply == *'"reason":"authorization"'* ]]; then
       printf '首次使用请在原账户 https://app.hyperliquid.xyz/API 批准下面的专用 API 钱包。使用未占用的新名称，勿替换已有钱包。核实后自动启动交易。\n'
@@ -431,6 +380,8 @@ for attempt in {1..25}; do
       printf '交易所或账户校验暂不可用，等待自动重试，无需重复批准。\n'
     fi
     printf '仅停新并保留减仓能力可运行 sudo touch /etc/xyz-io-ladder/paused\n'
+    printf '受控只减仓平净归零并保持停新可运行 sudo touch /etc/xyz-io-ladder/flatten\n'
+    printf '签名通道自动升级定时器已开启（xyz-io-ladder-update.timer）。\n'
     if command -v tailscale >/dev/null; then
       host=$(tailscale ip -4 2>/dev/null | head -n1 || true)
       [[ -z $host ]] || printf '指定采集电脑的专网看板 http://%s:18743/monitor\n' "$host"

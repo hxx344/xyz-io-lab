@@ -21,6 +21,7 @@ export type Signal = {
   bands: Bands;
   decision?: CarryV2Decision;
   urgent?: boolean;
+  flatten?: boolean;
 };
 
 const SCALE = 100_000_000n;
@@ -561,19 +562,36 @@ export function prepare(
 
   check(current && signal.side === opposite(current.side), 'NO_POSITION');
   let qty: bigint;
+  let hedged = 0n;
+  if (opts?.net && opts.net.xyz * opts.net.io < 0n) {
+    const absX = opts.net.xyz < 0n ? -opts.net.xyz : opts.net.xyz;
+    const absI = opts.net.io < 0n ? -opts.net.io : opts.net.io;
+    hedged = absX < absI ? absX : absI;
+  }
   if (opts?.layersMeta?.length) {
     qty = parseUnits(opts.layersMeta[opts.layersMeta.length - 1].qty);
+    if (hedged === 0n) {
+      hedged = opts.layersMeta.reduce((acc, l) => acc + parseUnits(l.qty), 0n);
+    }
+    // Hyperliquid 禁止 <$10 的非全平 reduceOnly；flatten/紧急平仓遇残层 <$10 且下层仍有仓时向下合并层直至 >=$10.5 或全平 hedged。
+    if ((signal.flatten || signal.urgent) && hedged > 0n && qty < hedged) {
+      const minBid = xQuote.bid < iQuote.bid ? xQuote.bid : iQuote.bid;
+      const effMinPx = minBid * (BPS - slipBps) / BPS;
+      if (effMinPx > 0n && qty * effMinPx < 10n * SCALE * SCALE) {
+        let merged = qty;
+        for (let i = opts.layersMeta.length - 2; i >= 0; i--) {
+          merged += parseUnits(opts.layersMeta[i].qty);
+          if (merged >= hedged || merged * effMinPx >= 105n * SCALE * SCALE / 10n) break;
+        }
+        qty = merged > hedged ? hedged : merged;
+      }
+    }
   } else {
     const { sizes, layers } = levels(current);
     check(layers > 0, 'NO_POSITION');
     qty = parseUnits(sizes[layers - 1]);
   }
-  if (opts?.net && opts.net.xyz * opts.net.io < 0n) {
-    const absX = opts.net.xyz < 0n ? -opts.net.xyz : opts.net.xyz;
-    const absI = opts.net.io < 0n ? -opts.net.io : opts.net.io;
-    const hedged = absX < absI ? absX : absI;
-    if (hedged > 0n && qty > hedged) qty = hedged;
-  }
+  if (hedged > 0n && qty > hedged) qty = hedged;
   check(qty > 0n, 'NO_POSITION');
   const size = formatUnits(qty);
   const rawOrders = dexes.map((d): Planned => {

@@ -28,6 +28,8 @@ export interface Driver {
   syncWalAsync?: () => Promise<void>;
   preopenWal?: () => void;
   pause: () => boolean;
+  upgrading?: () => boolean;
+  flatten?: () => boolean;
   valid: (tick: LiveBookTick) => boolean;
   hasNewerTick?: (tick: LiveBookTick) => boolean;
   config?: Partial<CarryV2Config>;
@@ -67,6 +69,7 @@ const ACCOUNT_DUE_MS = Math.floor(ACCOUNT_REFRESH_MS * 0.85);
 const RECONCILE_BACKOFF_MS = [1000, 2000, 4000, 8000] as const;
 const VERIFY_BACKOFF_MS = [1000, 2000, 4000, 8000, 15_000] as const;
 const RESCUE_BACKOFF_MS = [200, 500, 1000, 2000] as const;
+const FLATTEN_BACKOFF_MS = [1000, 2000, 4000] as const;
 const CLOCK_ROLLBACK_GRACE_MS = 10_000;
 const LOGGED_REASONS = new Set(['blocked', 'network', 'unknown', 'external', 'settlement', 'authorization', 'quota', 'circuit', 'liqguard']);
 const STALE_ERROR_CODES = new Set(['STALE_BOOK', 'MOVED', 'INSUFFICIENT_DEPTH', 'BOOK_SKEW', 'UNMARKETABLE_LIMIT', 'INVALID_BOOK']);
@@ -247,10 +250,14 @@ export function engine(s: State, api: Driver) {
   let reconcileRetryAt = 0, reconcileBackoffIdx = 0;
   let verifyRetryAt = 0, verifyBackoffIdx = 0;
   let rescueRetryAt = 0, rescueBackoffIdx = 0;
+  let flattenRetryAt = 0, flattenBackoffIdx = 0;
+  let flattenActiveLogged = false;
   let guardTimeouts = 0;
   let lastRecentActivityAt = 0;
   let clockWaitingReason: string | null = null;
 
+  const isUpgrading = () => Boolean(api.upgrading?.());
+  const isFlatten = () => Boolean(api.flatten?.());
   const activeLayerCount = () => !s.cycle ? 0 : (s.layersMeta?.length ? s.layersMeta.length : levels(s.cycle).layers);
   const atMaxLayers = () => activeLayerCount() >= cfg.maxLayers;
 
@@ -308,6 +315,16 @@ export function engine(s: State, api: Driver) {
     rescueRetryAt = Date.now() + delayMs;
     return delayMs;
   }
+  function scheduleFlattenBackoff() {
+    const delayMs = FLATTEN_BACKOFF_MS[Math.min(flattenBackoffIdx, FLATTEN_BACKOFF_MS.length - 1)];
+    flattenBackoffIdx = Math.min(flattenBackoffIdx + 1, FLATTEN_BACKOFF_MS.length);
+    flattenRetryAt = Date.now() + delayMs;
+    return delayMs;
+  }
+  function resetFlattenBackoff() {
+    flattenRetryAt = 0;
+    flattenBackoffIdx = 0;
+  }
 
   // 后台保鲜内存缓存（热路径零 REST 查询）。
   let cachedMarkets: Pair<Market> | null = null, marketsAt = 0;
@@ -355,11 +372,16 @@ export function engine(s: State, api: Driver) {
   function uncertain(g: Group) {
     return !g.ack || g.ack.length !== g.orders.length || g.ack.some(a => a.state === 'unknown' || a.state === 'resting');
   }
-  if (s.cycle?.intent.groups.some(uncertain) && !s.stop) { setStop('uncertain', 'INIT_UNCERTAIN_GROUP'); save(); }
+  if (s.cycle?.intent.groups.some(uncertain) && !s.stop) {
+    setStop('uncertain', 'INIT_UNCERTAIN_GROUP');
+    if (!isUpgrading()) save();
+  }
 
   function save() {
-    // 仅在非停新写盘时顺带持久化 EWMA；停新/升级核账期绝不触发写盘以维持 state.json 零篡改。
-    if (!api.pause()) {
+    // 升级验证冻结期严格零写盘，确保 state.json 与切换前逐字节一致以便无损回滚。
+    if (isUpgrading()) return;
+    // 仅在非停新/非清仓写盘时顺带持久化 EWMA；停新核账期避免无谓覆盖。
+    if (!api.pause() && !isFlatten()) {
       const snap = estimator.exportState();
       if (snap.samples > 0) s.estimatorState = snap;
     }
@@ -591,6 +613,65 @@ export function engine(s: State, api: Driver) {
       if (Date.now() - lastRecentActivityAt < 35_000 && prevExternal) external = true;
       resetReconcileBackoff();
     } else {
+      if (isUpgrading()) {
+        // 升级冻结态持仓核账：只在深拷贝 intent 上做只读核账，绝不改写内存 state 或写盘 state.json。
+        const clonedIntent = structuredClone(cycle.intent);
+        let p: Proof;
+        const venue = {
+          ...t,
+          info: async (q: Record<string, unknown>) => {
+            const data = await t.info(q);
+            if (q.type === 'clearinghouseState') {
+              for (const item of list(record(data).assetPositions)) {
+                const pos = record(record(item).position);
+                if (pos.coin !== coin(q.dex as Dex, symbol) && parseUnits(decimal(pos.szi)) !== 0n) external = true;
+              }
+            }
+            if (q.type === 'frontendOpenOrders' && list(data).length) external = true;
+            return data;
+          },
+        };
+        try { p = await inspect(clonedIntent, venue, user, new Trace()); }
+        catch (err) {
+          const code = codeOf(err);
+          if (code === 'INFO_UNAVAILABLE' || code === 'POSITION_UNAVAILABLE' || code === 'OLD_POSITION') {
+            restoreSnapshot();
+            external = prevExternal;
+            const retryMs = scheduleReconcileBackoff();
+            setReason('network', code);
+            emitLog('reconcile', code, { retryMs });
+            return;
+          }
+          throw err;
+        }
+        snapshotAt = Math.min(p.current.xyz.time, p.current.io.time);
+        const isoLegs = dexes.filter(d => p.current[d].leverageType === 'isolated');
+        cachedIsolated = isoLegs.length > 0 || Boolean(cachedContext?.aIsolated || cachedContext?.bIsolated);
+        const dists = isoLegs
+          .map(d => p.current[d].liqDistPct)
+          .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+        cachedLiqDistPct = dists.length ? Math.min(...dists) : null;
+        if (!p.proven) {
+          scheduleReconcileBackoff();
+          setReason('unknown', p.issue ?? 'RECONCILE_UNPROVEN');
+          return;
+        }
+        pending = false;
+        awaitingFillCheck = false;
+        proof = p;
+        const settleNow = Date.now();
+        const settlement = await settleDetailed(t.info, user, p, settleNow, symbol).catch(() => null);
+        if (settlement !== null && (!p.flat || p.accounting)) {
+          totals = accountTotals(s.total, p, settlement.total);
+        }
+        if (!totals) scheduleReconcileBackoff();
+        else resetReconcileBackoff();
+        checked = Date.now();
+        const mismatch = p.hardConflict || dexes.some(d => clonedIntent.conflicts[d]) || p.net.xyz !== -p.net.io || p.flat;
+        setReason(external ? 'external' : mismatch ? 'unknown' : totals ? 'ready' : 'settlement',
+          mismatch ? 'UPGRADE_RECONCILE_MISMATCH' : totals ? undefined : 'SETTLEMENT_PENDING');
+        return;
+      }
       const intent = cycle.intent;
       let p: Proof;
       const venue = {
@@ -857,20 +938,22 @@ export function engine(s: State, api: Driver) {
     }
     if (stopped || busy || pending) return;
     const now = Date.now();
-    if (!paused && !s.stop && !walPreopened) {
+    const upgrading = isUpgrading();
+    const flattening = isFlatten();
+    if (!upgrading && !paused && !flattening && !s.stop && !walPreopened) {
       api.preopenWal?.();
       walPreopened = true;
     }
     const quietState: { outcome: 'ok' | 'recent' | 'error' | 'skipped' } = { outcome: 'skipped' };
     const jobs: Promise<unknown>[] = [];
-    if (!(paused && !s.cycle)) {
+    if (!upgrading && !((paused || flattening) && !s.cycle)) {
       if ((!cachedMarkets || now - marketsAt >= MARKETS_REFRESH_MS) && !marketsPending && !t.budget?.waitFor(BG_BUDGET_RESERVE)) {
         jobs.push(refreshMarkets(false).catch(() => {}));
       }
       if ((!cachedContext || now - contextAt >= CONTEXT_REFRESH_MS) && !contextPending && !t.budget?.waitFor(BG_BUDGET_RESERVE)) {
         jobs.push(refreshContext(false).catch(() => {}));
       }
-      if (!paused && !s.stop) {
+      if (!paused && !flattening && !s.stop) {
         if (!atMaxLayers() && (!cachedFunds || now - fundsAt >= FUNDS_REFRESH_MS) && !fundsPending && !t.budget?.waitFor(BG_BUDGET_RESERVE)) {
           jobs.push(refreshFunds(false).catch(() => {}));
         }
@@ -943,7 +1026,7 @@ export function engine(s: State, api: Driver) {
         // 持仓态常规核账：在锁外深拷贝 intent 并行完成只读 inspect + settleDetailed，短持 busy 临界区核验 fgEpoch/nonce/cycle 后原子合入（防 500ms 丢帧与原地改写竞态）。
         const startCycle = s.cycle;
         if (!startCycle || stopped || busy || pending) return;
-        if (startCycle.intent.halt) {
+        if (startCycle.intent.halt || isUpgrading()) {
           busy = true;
           try {
             if (!stopped && !pending && s.cycle === startCycle) await reconcile();
@@ -1083,8 +1166,9 @@ export function engine(s: State, api: Driver) {
         await reconcile();
         if (!checked || before !== s.cycle) return;
       }
-      if (paused && !s.cycle) return;
-      if (!paused && !s.stop && !walPreopened) {
+      if (isUpgrading()) return;
+      if ((paused || isFlatten()) && !s.cycle) return;
+      if (!paused && !isFlatten() && !s.stop && !walPreopened) {
         api.preopenWal?.();
         walPreopened = true;
       }
@@ -1092,7 +1176,7 @@ export function engine(s: State, api: Driver) {
         refreshMarkets(force).catch(() => {}),
         refreshContext(force).catch(() => {}),
       ];
-      if (!paused && !s.stop) {
+      if (!paused && !isFlatten() && !s.stop) {
         jobs.push(refreshFunds(force).catch(() => {}));
         if (!s.cycle && Date.now() - s.nonce > 5000) {
           const quietFrom = Math.max(s.nonce ? s.nonce + 4_500 : 0, Date.now() - 5000);
@@ -1172,13 +1256,13 @@ export function engine(s: State, api: Driver) {
     const tSign = performance.now();
 
     const now = Date.now();
-    const stillFresh = !stopped && now >= nonce && now - nonce < 1000 &&
+    const stillFresh = !stopped && !isUpgrading() && now >= nonce && now - nonce < 1000 &&
       checked > 0 && now - checked <= ACCOUNT_STALE_MS &&
       expiry > now + 60_000 &&
       snapshotAt > 0 && now - snapshotAt <= ACCOUNT_STALE_MS && snapshotAt <= now + 500 &&
       guardOk && now - cachedGuardAt <= ACCOUNT_STALE_MS &&
       (!tick || (eligibleTick(tick, now, symbol) && api.valid(tick))) &&
-      (!opening || (!external && !api.pause()));
+      (!opening || (!external && !api.pause() && !isFlatten()));
     if (!stillFresh) {
       if (opening) counts.moved++;
       reason = 'stale';
@@ -1412,16 +1496,19 @@ export function engine(s: State, api: Driver) {
     }
     if (STALE_ERROR_CODES.has(code)) {
       if (countMoved) counts.moved++;
+      if (isFlatten()) scheduleFlattenBackoff();
       setReason('stale', code);
       return;
     }
     if (LIMIT_ERROR_CODES.has(code)) {
+      if (isFlatten()) scheduleFlattenBackoff();
       setReason('limit', code);
       return;
     }
     if (NETWORK_ERROR_CODES.has(code)) {
       fgEpoch++;
       scheduleReconcileBackoff();
+      if (isFlatten()) scheduleFlattenBackoff();
       setReason('network', code);
       return;
     }
@@ -1491,18 +1578,20 @@ export function engine(s: State, api: Driver) {
         await reconcile();
         if (!checked || before !== s.cycle) return;
       }
+      if (isUpgrading()) return;
       if (s.cycle?.intent.halt) {
-        while (!stopped && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
+        while (!stopped && !isUpgrading() && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
           if (!(await actRescueOnce(lastTick))) break;
         }
         return;
       }
-      if (!stopped && !paused && !s.stop) {
-        if (!walPreopened) { api.preopenWal?.(); walPreopened = true; }
+      const flattening = isFlatten();
+      if (!stopped && ((!paused && !flattening && !s.stop) || (s.cycle && s.stop !== 'uncertain' && s.stop !== 'partial'))) {
+        if (!paused && !flattening && !s.stop && !walPreopened) { api.preopenWal?.(); walPreopened = true; }
         if ((!cachedMarkets || now - marketsAt >= MARKETS_REFRESH_MS) && !marketsPending && !t.budget?.waitFor(BG_BUDGET_RESERVE)) {
           void refreshMarkets().catch(() => {});
         }
-        if (!atMaxLayers() && (!cachedFunds || now - fundsAt >= FUNDS_REFRESH_MS) && !fundsPending && !t.budget?.waitFor(BG_BUDGET_RESERVE)) {
+        if (!paused && !flattening && !s.stop && !atMaxLayers() && (!cachedFunds || now - fundsAt >= FUNDS_REFRESH_MS) && !fundsPending && !t.budget?.waitFor(BG_BUDGET_RESERVE)) {
           void refreshFunds().catch(() => {});
         }
         if ((!cachedContext || now - contextAt >= CONTEXT_REFRESH_MS) && !contextPending && !t.budget?.waitFor(BG_BUDGET_RESERVE)) {
@@ -1563,15 +1652,24 @@ export function engine(s: State, api: Driver) {
         await reconcile();
         if (!checked || before !== s.cycle) return;
       }
+      if (isUpgrading()) return;
       if (s.cycle?.intent.halt) {
-        while (!stopped && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
+        while (!stopped && !isUpgrading() && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
           if (!(await actRescueOnce(rawTick))) break;
         }
         return;
       }
-      if (!paused && !s.stop && !walPreopened) {
+      const flattening = isFlatten();
+      if (!paused && !flattening && !s.stop && !walPreopened) {
         api.preopenWal?.();
         walPreopened = true;
+      }
+      if (!flattening) {
+        flattenActiveLogged = false;
+        resetFlattenBackoff();
+      } else if (!flattenActiveLogged) {
+        flattenActiveLogged = true;
+        emitLog('flatten', 'FLATTEN_ACTIVE', { hasCycle: Boolean(s.cycle), layers: activeLayerCount(), stop: s.stop ?? 'null' }, 0);
       }
 
       if (!tickValid) return;
@@ -1586,7 +1684,7 @@ export function engine(s: State, api: Driver) {
       lastFrame = tick.observedAt;
       lastStepBookAt = { xyz: Math.max(lastStepBookAt.xyz, tick.aAt), io: Math.max(lastStepBookAt.io, tick.bAt) };
 
-      let allowOpen = !external && !paused && !s.stop && !!totals && !s.cycle?.intent.halt;
+      let allowOpen = !external && !paused && !flattening && !s.stop && !!totals && !s.cycle?.intent.halt;
       let mtmHardTriggered = false;
       if (s.cycle && s.layersMeta?.length && !s.cycle.intent.halt && eligibleTick(tick, now, symbol)) {
         const unrealizedUsd = computeUnrealizedUsd(s.layersMeta, tick);
@@ -1615,6 +1713,7 @@ export function engine(s: State, api: Driver) {
 
       if (!eligibleTick(tick, now, symbol)) {
         if (!external) reason = 'stale';
+        if (flattening && s.cycle) emitLog('flatten', 'FLATTEN_WAIT_BOOK', { layers: activeLayerCount() });
         return;
       }
       if (totals) {
@@ -1633,19 +1732,53 @@ export function engine(s: State, api: Driver) {
         }
       }
 
-      const activeSignal: Signal | null = mtmHardTriggered && s.cycle && signal?.kind !== 'close'
-        ? {
-            kind: 'close',
-            side: opposite(s.cycle.side),
-            level: Math.max(0, activeLayerCount() - 1),
-            threshold: 0,
-            bands: bands ?? s.cycle.bands,
-            decision,
-            urgent: true,
-          }
-        : signal;
+      let activeSignal: Signal | null = null;
+      if (flattening) {
+        if (!s.cycle) return;
+        if (s.stop === 'uncertain' || s.stop === 'partial') {
+          emitLog('flatten', 'FLATTEN_BLOCKED_STOP', { stop: s.stop, layers: activeLayerCount() });
+          return;
+        }
+        if (s.cycle.intent.groups.some(uncertain)) {
+          emitLog('flatten', 'FLATTEN_BLOCKED_UNCERTAIN', { groups: s.cycle.intent.groups.length });
+          return;
+        }
+        if (!proof?.proven || proof.hardConflict || proof.flat || proof.net.xyz !== -proof.net.io || s.cycle.intent.halt) {
+          emitLog('flatten', 'FLATTEN_BLOCKED_UNPROVEN', {
+            proven: Boolean(proof?.proven),
+            hardConflict: Boolean(proof?.hardConflict),
+            halt: Boolean(s.cycle.intent.halt),
+          });
+          return;
+        }
+        if (tick.aAt <= (s.lastFillBook?.xyz ?? 0) || tick.bAt <= (s.lastFillBook?.io ?? 0)) return;
+        if (now < flattenRetryAt) return;
+        activeSignal = {
+          kind: 'close',
+          side: opposite(s.cycle.side),
+          level: Math.max(0, activeLayerCount() - 1),
+          threshold: 0,
+          bands: bands ?? s.cycle.bands,
+          decision,
+          urgent: true,
+          flatten: true,
+        };
+      } else {
+        activeSignal = mtmHardTriggered && s.cycle && signal?.kind !== 'close'
+          ? {
+              kind: 'close',
+              side: opposite(s.cycle.side),
+              level: Math.max(0, activeLayerCount() - 1),
+              threshold: 0,
+              bands: bands ?? s.cycle.bands,
+              decision,
+              urgent: true,
+            }
+          : signal;
+      }
 
       if (!activeSignal) return;
+      if (activeSignal.kind === 'open' && flattening) return;
       if (activeSignal.kind === 'close' && (decision.reason === 'mtm_stop' || decision.reason === 'time_stop')) {
         emitLog('stop', decision.reason === 'mtm_stop' ? 'MTM_STOP' : 'TIME_STOP', {
           edgeNetBp: decision.edgeNetBp !== null ? round4(decision.edgeNetBp) : null,
@@ -1738,11 +1871,34 @@ export function engine(s: State, api: Driver) {
         cfg,
         { layersMeta: s.layersMeta, net: proof?.net, cashStopUnits, depth1kOk },
       );
+      const flattenBeforeLayers = activeSignal.flatten ? activeLayerCount() : 0;
+      const flattenBeforeHedged = activeSignal.flatten && proof
+        ? (proof.net.xyz < 0n ? -proof.net.xyz : proof.net.xyz)
+        : 0n;
       const tDecision = performance.now();
       await dispatchBatch(orders, cachedMarkets!, activeSignal, rawTick, t0, tDecision);
       // 单腿/部分成交在同一次 busy 内立刻非递归追平，消除等待下帧/housekeep 的 1–2s 裸敞口窗口。
-      while (!stopped && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
+      while (!stopped && !isUpgrading() && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
         if (!(await actRescueOnce(rawTick))) break;
+      }
+      if (activeSignal.flatten) {
+        if (!s.cycle) {
+          resetFlattenBackoff();
+          emitLog('flatten', 'FLATTEN_COMPLETE', {
+            cycles: s.cycles,
+            cashUsdc: totals ? round4(Number(cash(totals)) / 1e8) : null,
+          }, 0);
+        } else {
+          const afterLayers = activeLayerCount();
+          const afterHedged = proof ? (proof.net.xyz < 0n ? -proof.net.xyz : proof.net.xyz) : flattenBeforeHedged;
+          if (afterLayers < flattenBeforeLayers || afterHedged < flattenBeforeHedged) {
+            resetFlattenBackoff();
+            emitLog('flatten', 'FLATTEN_LAYER_CLOSED', { remainingLayers: afterLayers }, 0);
+          } else {
+            const delayMs = scheduleFlattenBackoff();
+            emitLog('flatten', 'FLATTEN_RETRY_WAIT', { delayMs, remainingLayers: afterLayers });
+          }
+        }
       }
     } catch (err) {
       classifyEngineError(err, entry && counts.submitted === submittedBefore);
@@ -1791,7 +1947,7 @@ export function engine(s: State, api: Driver) {
   function view(overrideTick?: LiveBookTick | null) {
     if (overrideTick) updateViewTick(overrideTick);
     const at = Date.now(), c = s.cycle;
-    const isPaused = api.pause();
+    const isPaused = api.pause() || isUpgrading() || isFlatten();
     const snap = estimator.snapshot();
     const known = !pending && checked > 0 && at >= checked && at - checked <= 45_000;
     const effectiveReason = s.stop ?? (isPaused ? 'paused' : reason);

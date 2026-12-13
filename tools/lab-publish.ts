@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { sign } from 'node:crypto';
 import { BRANCH, REPO, MAX_VERSION, manifest, sha, type Manifest } from './lab-update.ts';
+import { ladderManifest, type LadderManifest } from './ladder-update.ts';
 import { build, verifyArtifacts } from './lab-build.ts';
 export { installer } from './lab-build.ts';
 
@@ -49,10 +50,18 @@ function publish(version: number) {
   checkRelease(version, previous?.version ?? null, commit, main, runs[0]);
   if (git(['ls-remote', 'origin', tag]).trim()) throw Error('发布标签已存在');
   const pack = build(file => git(['show', commit + ':' + file]));
-  const release: Manifest = { channel: BRANCH, commit, version, hashes: pack.hashes };
+  const release: LadderManifest = {
+    channel: BRANCH,
+    commit,
+    version,
+    hashes: pack.hashes,
+    ladder: { hashes: pack.ladderHashes },
+  };
   const body = JSON.stringify(release);
   const key = readFileSync(join(homedir(), '.config/xyz-io-lab/signing.pem'));
   const signed = { body, signature: sign(null, Buffer.from(body), key).toString('base64') };
+  manifest(signed);
+  ladderManifest(signed);
   verifyArtifacts(pack, version, commit, signed, pack.script);
   const blob = (value: string) => git(['hash-object', '-w', '--stdin'], value).trim();
   const tree = git(['mktree'], '100644 blob ' + blob(JSON.stringify(signed) + '\n') + '\tchannel.json\n100755 blob '

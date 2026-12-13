@@ -736,7 +736,7 @@ test('持久意图丢回执时不再加仓，仍能核实后平仓', async t => 
   assert.equal((await tick(0, 2500)).layers, 0);
 });
 
-test('单独发行，不包含旧导入、旧账本、自动更新和实测入口，且包含五基线升级（含 r20）与诊断恢复入口', () => {
+test('单独发行，不包含旧导入、旧账本与实测入口，且包含六基线升级（含 r20/r21）、独立自动更新器与 flatten 开关', () => {
   const { script } = ladderPackage();
   assert.doesNotMatch(script, /live-keys\.json|openImport\(|nvda-one\.sh|lab-update\.ts|--capture/);
   assert.match(script, /--activate-nvda-12x3/);
@@ -744,11 +744,16 @@ test('单独发行，不包含旧导入、旧账本、自动更新和实测入�
   assert.match(script, /--diagnose/);
   assert.match(script, /--recover-uncertain/);
   assert.match(script, /StartLimitBurst=10/);
+  assert.match(script, /xyz-io-ladder-update\.service/);
+  assert.match(script, /xyz-io-ladder-update\.timer/);
+  assert.match(script, /ladder-update\.ts/);
+  assert.match(script, /\/etc\/xyz-io-ladder\/flatten/);
   assert.match(script, /2c484bddc5523c327aec81be9cb8e8451132d3ab6fd518ddddd9c61588ce953c/);
   assert.match(script, /72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5/);
   assert.match(script, /c04ab22f9bd507a5a66b486548feaa8565d0d0d41ecfec572926d73ea7ea671e/);
   assert.match(script, /82ff1d5c3b80f00300a95f68a3dcc45ad504191e334011901a3f7d66d0e270f9/);
   assert.match(script, /fd964e5ecd1ae60c506a2fa72815835bbce06548ac17c3e4d5ac7e8e5c315ef8/);
+  assert.match(script, /a057cf7168171fd9b0f13fac1c9212ae191838cf61b4fd644d0dde6d0d553f69/);
 });
 
 test('端到端热路径实测（真实 --serve 隔离签名子进程 + 真实 intent.wal）：P50 < 2.0ms 且 P95 < 3.0ms', async t => {
@@ -3354,4 +3359,316 @@ test('Phase B 升级兼容回归：旧 carry-v2 state.json 冷预热且停新零
     writeFileSync(join(dir, 'state.json'), JSON.stringify({ data, checksum: digest(data) }));
     assert.throws(() => journal(dir, 'synthetic').read(), /WRONG_STATE/);
   }
+});
+
+test('r22 方案 A 回归：r20 三层 sellXyz 持仓 state.json 无损交接、升级冻结零写盘与 3 分钟冷预热期正常风控/平仓/老化强平', async t => {
+  const ctx = setup(t);
+  await ctx.warm();
+  // 在 -14 / -18 / -22 bp 连续开 3 层 sellXyz（卖 XYZ / 买 IO，复刻现网 r20 3 层 sellXyz 持仓）
+  assert.equal((await ctx.open(-14)).layers, 1);
+  assert.equal((await ctx.open(-18)).layers, 2);
+  assert.equal((await ctx.open(-22)).layers, 3);
+  assert.equal(ctx.instance().view().side, 'sellXyz');
+  assert.ok(ctx.sim.positions.xyz < 0n && ctx.sim.positions.io === -ctx.sim.positions.xyz);
+
+  // 将磁盘 state.json 剥离为严格 r20 格式（无 r21/r22 新增字段，layersMeta 无 cloids/filled，无 estimatorState/terminalOrders/appliedFundingHours）
+  const cur = ctx.log.read();
+  const r20State = {
+    version: 2,
+    identity: cur.identity,
+    total: cur.total,
+    cycle: {
+      side: cur.cycle!.side,
+      bands: cur.cycle!.bands,
+      rescues: cur.cycle!.rescues,
+      intent: {
+        version: cur.cycle!.intent.version,
+        identity: cur.cycle!.intent.identity,
+        markets: cur.cycle!.intent.markets,
+        at: cur.cycle!.intent.at,
+        cap: cur.cycle!.intent.cap,
+        estimatedLoss: cur.cycle!.intent.estimatedLoss,
+        groups: cur.cycle!.intent.groups,
+        attempts: cur.cycle!.intent.attempts,
+        halt: false,
+        done: false,
+        observed: cur.cycle!.intent.observed,
+        conflicts: cur.cycle!.intent.conflicts,
+      },
+    },
+    nonce: cur.nonce,
+    cycles: cur.cycles,
+    stop: null,
+    action: cur.action,
+    lastFillBook: cur.lastFillBook,
+    circuit: cur.circuit,
+    layersMeta: cur.layersMeta!.map(({ cloids: _c, filled: _f, ...legacy }) => legacy),
+    cycleFundingUnits: cur.cycleFundingUnits ?? '0',
+  };
+  const r20Data = JSON.stringify(r20State);
+  const stateFile = join(ctx.sim.dir, 'state.json');
+  writeFileSync(stateFile, JSON.stringify({ data: r20Data, checksum: digest(r20Data) }), { mode: 0o600 });
+  const r20BytesBefore = readFileSync(stateFile);
+
+  // 1) diagnoseStore 只读核验 r20 持仓账本：零 WRONG_STATE，准确输出 activeLayers=3, cycleSide=sellXyz, hasUncertainGroup=false
+  const diag = diagnoseStore(ctx.sim.dir, 'synthetic');
+  assert.equal(diag.ok, true);
+  assert.equal(diag.stop, null);
+  assert.equal(diag.hasCycle, true);
+  assert.equal(diag.activeLayers, 3);
+  assert.equal(diag.cycleSide, 'sellXyz');
+  assert.equal(diag.hasUncertainGroup, false);
+  assert.equal(diag.wal.sizeBytes, 0);
+
+  // 2) 以 upgrading=true 启动 r22：核账通过并输出 100% 兼容 publicExecution 的 halted+paused 基线，且对 state.json 零写盘、零下单
+  let upgrading = true;
+  const r22Store = journal(ctx.sim.dir, 'synthetic');
+  t.after(() => r22Store.close());
+  const callsBeforeUpgrade = ctx.sim.calls.length;
+  const r22App = engine(r22Store.read(), {
+    ...ctx.api,
+    save: r22Store.save,
+    appendWal: r22Store.appendWal,
+    syncWalAsync: r22Store.syncWalAsync,
+    preopenWal: r22Store.preopenWal,
+    pause: () => false,
+    upgrading: () => upgrading,
+  });
+  await r22App.housekeep();
+  // 即使推送强烈盈利平仓盘口 (+15bp)，upgrading 冻结期内绝不下单也不改写 state.json
+  ctx.delay(2500);
+  await r22App.step(makeBookTick(ctx.now(), 15));
+  await r22App.backgroundTick();
+  const upgView = r22App.view();
+  assert.equal(upgView.state, 'halted');
+  assert.equal(upgView.reason, 'paused');
+  assert.equal(upgView.layers, 3);
+  assert.equal(upgView.side, 'sellXyz');
+  assert.ok(upgView.xyzQty! < 0 && upgView.ioQty === -upgView.xyzQty!);
+  assert.equal(ctx.sim.calls.length, callsBeforeUpgrade, 'upgrading 冻结期内绝不可发单');
+  assert.deepEqual(readFileSync(stateFile), r20BytesBefore, 'upgrading 冻结期内 state.json 必须逐字节零写盘');
+  assert.deepEqual(publicExecution(upgView, ctx.now()), upgView);
+
+  // 3) 移除 .upgrading 恢复运行 -> 处于 3 分钟冷预热期（samples < 30）：正常 LIFO 盈利平仓与时间老化强平照常放行
+  upgrading = false;
+  assert.equal(r22App.estimator.snapshot().warmed, false);
+  // 盈利回归 (+2bp) -> 冷预热期内立即放行平掉 L3（3 -> 2 层）
+  ctx.delay(2500);
+  await r22App.step(makeBookTick(ctx.now(), 2));
+  assert.equal(r22App.view().layers, 2, 'r20->r22 冷预热 3 分钟内必须允许正常 LIFO 止盈平仓');
+  assert.equal(r22App.estimator.snapshot().warmed, false);
+
+  // 推进 4.5 小时（超过中性/负套息 4h 老化上限），2 帧 >= 250ms 触发 time_stop 强平 L2（2 -> 1 层）
+  ctx.delay(4.5 * 3_600_000);
+  // 用不含跨整点模拟资费的纯净 userFunding 应答（仅验证冷预热期老化强平链路）
+  const origInfo = ctx.api.venue.info;
+  ctx.api.venue.info = async q => {
+    if (q.type === 'userFunding') {
+      const start = Number(q.startTime), end = Number(q.endTime);
+      const rows: unknown[] = [];
+      for (let h = Math.ceil(start / 3_600_000) * 3_600_000; h <= end; h += 3_600_000) {
+        if (h < start) continue;
+        rows.push(
+          { time: h + 100, delta: { type: 'funding', coin: 'xyz:NVDA', szi: formatUnits(ctx.sim.positions.xyz), usdc: '0' } },
+          { time: h + 100, delta: { type: 'funding', coin: 'io:NVDA', szi: formatUnits(ctx.sim.positions.io), usdc: '0' } },
+        );
+      }
+      return rows;
+    }
+    return origInfo(q);
+  };
+  await r22App.housekeep();
+  ctx.delay(1500);
+  await r22App.step(makeBookTick(ctx.now(), -20)); // 不满足盈利止盈，仅靠 time_stop 触发第 1 帧
+  assert.equal(r22App.view().layers, 2);
+  ctx.delay(400);
+  await r22App.step(makeBookTick(ctx.now(), -20)); // 第 2 帧 >= 250ms 触发 time_stop 强平 L2
+  assert.equal(r22App.view().layers, 1, '冷预热期内必须允许库存老化 time_stop 强平');
+});
+
+test('r22 /etc/xyz-io-ladder/flatten 安全平仓开关：最高优先级双腿只减仓逐层平净归零保持停新，且严守安全护栏', async t => {
+  const ctx = setup(t);
+  let flatten = false;
+  let upgrading = false;
+  let curTick: LiveBookTick | null = null;
+  ctx.sim.state.fillPx = (d, buy, limitPx) => {
+    if (!curTick) return limitPx;
+    const bbo = d === 'xyz' ? (buy ? curTick.aAsk0 : curTick.aBid0) : (buy ? curTick.bAsk0 : curTick.bBid0);
+    const lim = Number(limitPx);
+    return String(buy ? Math.min(bbo, lim) : Math.max(bbo, lim));
+  };
+  const logs: string[] = [];
+  const store = ctx.log;
+  const makeApp = () => engine(store.read(), {
+    ...ctx.api,
+    pause: () => ctx.flags.paused,
+    upgrading: () => upgrading,
+    flatten: () => flatten,
+    log: line => logs.push(line),
+  });
+  let app = makeApp();
+  const feed = async (basisBp: number, dt = 1500) => {
+    ctx.delay(dt);
+    const tk = makeBookTick(ctx.now(), basisBp);
+    if (ctx.flags.stale) tk.aAt = ctx.now() - 2500;
+    curTick = tk;
+    await app.step(tk);
+    return app.view();
+  };
+  const warmAndOpen3 = async () => {
+    for (let i = 0; i < 32; i++) await feed(0, 10_000);
+    for (const bp of [-18, -18, -18]) {
+      await feed(bp, 2500);
+      await feed(bp, 600);
+    }
+  };
+
+  await warmAndOpen3();
+  assert.equal(app.view().layers, 3);
+  assert.equal(app.view().side, 'sellXyz');
+
+  // 1) upgrading 优先于 flatten；行情过期时 flatten 绝不盲目下单
+  flatten = true;
+  upgrading = true;
+  const calls0 = ctx.sim.calls.length;
+  await feed(-25, 2500);
+  assert.equal(ctx.sim.calls.length, calls0, 'upgrading 冻结态下 flatten 绝不可下单');
+  upgrading = false;
+
+  ctx.flags.stale = true;
+  await feed(-25, 2500);
+  assert.equal(ctx.sim.calls.length, calls0, '行情过期时 flatten 绝不可盲目下单');
+  ctx.flags.stale = false;
+
+  // 2) 即使叠加 paused=true、行情仍逆向 (-25bp 远未达止盈)，flatten 以最高优先级双腿 reduceOnly IOC（20bp 紧急缓冲）逐层平净 3 -> 2 -> 1 -> 0
+  ctx.flags.paused = true;
+  const v2 = await feed(-25, 2500);
+  assert.equal(v2.layers, 2);
+  assert.equal(v2.state, 'halted');
+  assert.equal(v2.reason, 'paused');
+  const lastOrders = ctx.sim.orders().at(-1)!;
+  assert.equal(lastOrders.length, 2);
+  assert.ok(lastOrders.every(o => o.r === true), 'flatten 必须双腿只减仓 reduceOnly=true');
+  assert.equal(lastOrders[0].b, true, 'flatten 仍保持 Buy 腿优先排序');
+
+  const v1 = await feed(-25, 2500);
+  assert.equal(v1.layers, 1);
+  const v0 = await feed(-25, 2500);
+  assert.equal(v0.layers, 0);
+  assert.equal(v0.xyzQty, 0);
+  assert.equal(v0.ioQty, 0);
+  assert.equal(v0.cycles, 1);
+  assert.equal(v0.state, 'halted');
+  assert.equal(v0.reason, 'paused');
+  assert.deepEqual(publicExecution(v0, ctx.now()), v0, 'flatten 归零状态必须 100% 兼容 publicExecution');
+  assert.ok(logs.some(l => l.includes('FLATTEN_ACTIVE')));
+  assert.ok(logs.some(l => l.includes('FLATTEN_COMPLETE')));
+  for (const l of logs) assert.doesNotMatch(l, /0x[0-9a-fA-F]{6,}/);
+
+  // 3) 归零后即使解除 paused 且给强价差信号，只要 flatten 仍在就永久禁开新仓
+  ctx.flags.paused = false;
+  const callsAfterFlat = ctx.sim.calls.length;
+  await feed(35, 7000);
+  await feed(35, 600);
+  assert.equal(ctx.sim.calls.length, callsAfterFlat, 'flatten 存在时归零后绝不可开新仓');
+  assert.equal(app.view().state, 'halted');
+  assert.equal(app.view().reason, 'paused');
+
+  // 4) 管理员删除 flatten 后恢复正常开仓
+  flatten = false;
+  await feed(45, 2500);
+  const reopened = await feed(45, 600);
+  assert.equal(reopened.layers, 1);
+
+  // 5) 独立场景：stop='loss' 时仍允许 flatten 安全平净持仓；stop='uncertain' 与 stop='partial' 严格硬阻断 flatten
+  const mkSub = () => {
+    const sub = setup(t);
+    let subFlat = false;
+    const subLogs: string[] = [];
+    let subTick: LiveBookTick | null = null;
+    sub.sim.state.fillPx = (d, buy, limitPx) => {
+      if (!subTick) return limitPx;
+      const bbo = d === 'xyz' ? (buy ? subTick.aAsk0 : subTick.aBid0) : (buy ? subTick.bAsk0 : subTick.bBid0);
+      const lim = Number(limitPx);
+      return String(buy ? Math.min(bbo, lim) : Math.max(bbo, lim));
+    };
+    const build = () => engine(sub.log.read(), {
+      ...sub.api,
+      flatten: () => subFlat,
+      log: line => subLogs.push(line),
+    });
+    let subApp = build();
+    const subFeed = async (bp: number, dt = 1500) => {
+      sub.delay(dt);
+      subTick = makeBookTick(sub.now(), bp);
+      await subApp.step(subTick);
+      return subApp.view();
+    };
+    return {
+      sub, subLogs, subFeed,
+      setFlat: (v: boolean) => { subFlat = v; },
+      reload: () => { subApp = build(); return subApp; },
+    };
+  };
+
+  // 5a) stop='loss' 下仍允许 flatten 安全平净并真实核账归零
+  const lossSub = mkSub();
+  for (let i = 0; i < 32; i++) await lossSub.subFeed(0, 10_000);
+  await lossSub.subFeed(-18, 2500);
+  assert.equal((await lossSub.subFeed(-18, 600)).layers, 1);
+  const stLoss = lossSub.sub.log.read();
+  stLoss.stop = 'loss';
+  lossSub.sub.log.save(stLoss);
+  const lossApp = lossSub.reload();
+  lossSub.setFlat(true);
+  await lossApp.housekeep();
+  const flatFromLoss = await lossSub.subFeed(-25, 2500);
+  assert.equal(flatFromLoss.layers, 0, 'stop=loss 时 flatten 必须允许安全平净已核实持仓');
+  assert.equal(flatFromLoss.xyzQty, 0);
+  assert.equal(lossSub.sub.log.read().cycle, null);
+
+  // 5b) stop='uncertain' 与 stop='partial' 时必须严格硬阻断 flatten（零发单）
+  for (const blockedStop of ['uncertain', 'partial'] as const) {
+    const blkSub = mkSub();
+    for (let i = 0; i < 32; i++) await blkSub.subFeed(0, 10_000);
+    await blkSub.subFeed(-18, 2500);
+    assert.equal((await blkSub.subFeed(-18, 600)).layers, 1);
+    const stBlk = blkSub.sub.log.read();
+    stBlk.stop = blockedStop;
+    blkSub.sub.log.save(stBlk);
+    const blkApp = blkSub.reload();
+    blkSub.setFlat(true);
+    const callsBefore = blkSub.sub.sim.calls.length;
+    await blkApp.housekeep();
+    await blkSub.subFeed(0, 2500);
+    assert.equal(blkSub.sub.sim.calls.length, callsBefore, `stop=${blockedStop} 时 flatten 必须硬阻断不下单`);
+    assert.ok(blkSub.subLogs.some(l => l.includes('FLATTEN_BLOCKED_STOP')));
+  }
+
+  // 6) 残层 < $10（如部分成交裁剪后 L1=0.09, L2=0.02）在 flatten 下合并至 >= $10.5 或全平 hedged，防止 minTradeNtlRejected 死循环
+  const dustNow = Date.now();
+  const mkts = { xyz: { asset: 130001, szDecimals: 3 }, io: { asset: 120001, szDecimals: 3 } };
+  const books = {
+    xyz: { time: dustNow - 10, at: dustNow, bid: '120.00', ask: '120.01', bidSize: '20', askSize: '20' },
+    io: { time: dustNow - 10, at: dustNow, bid: '120.00', ask: '120.01', bidSize: '20', askSize: '20' },
+  };
+  const dustOrders = prepare(
+    { kind: 'close', side: 'buyXyz', level: 1, threshold: 0, bands: { open: [3], close: [4.8] }, urgent: true, flatten: true },
+    { side: 'sellXyz', bands: { open: [3], close: [4.8] }, rescues: 0, intent: { groups: [] } as never },
+    books,
+    mkts,
+    dustNow,
+    null,
+    0n,
+    LADDER_CARRY_V2_CONFIG,
+    {
+      layersMeta: [
+        { entryAt: 1, side: 'sellXyz', qty: '0.09', notionalUsd: 10.8, openEdgeBp: 10, xyzEntryPx: 120, ioEntryPx: 119.88, fundingUsd: 0, lastFundingHour: 0 },
+        { entryAt: 2, side: 'sellXyz', qty: '0.02', notionalUsd: 2.4, openEdgeBp: 10, xyzEntryPx: 120, ioEntryPx: 119.88, fundingUsd: 0, lastFundingHour: 0 },
+      ],
+      net: { xyz: -parseUnits('0.11'), io: parseUnits('0.11') },
+    },
+  );
+  assert.equal(dustOrders[0].size, '0.11', '残层 $2.4 < $10 且下层有仓时应合并全平 0.11 避免 minTradeNtlRejected');
+  assert.ok(dustOrders.every(o => o.reduceOnly === true));
 });

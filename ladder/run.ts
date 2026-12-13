@@ -7,10 +7,13 @@ import { account, check, codeOf, Trace, type Group } from '../live/common.ts';
 import { client } from '../live/network.ts';
 import { agentExpiry } from '../live/venue.ts';
 import { startStream } from '../src/reference-stream.ts';
+import { CARRY_ALGO_VERSION, carryV2DynamicLimitBps } from '../src/reference-replay.ts';
 import type { LiveBookTick } from '../src/reference-types.ts';
+import { cash } from './accounting.ts';
 import { engine } from './engine.ts';
 import { createSignerSupervisor } from './signer.ts';
-import { clearUncertain, diagnoseStore, digest, journal, resetLossEpoch } from './store.ts';
+import { clearUncertain, diagnoseStore, digest, initial, journal, resetLossEpoch } from './store.ts';
+import { createLadderEstimator, orderBuyFirst, prepare } from './strategy.ts';
 
 const signer = fileURLToPath(new URL('./signer.ts', import.meta.url));
 const syncOpts = { encoding: 'utf8' as const, timeout: 1500, maxBuffer: 8192, stdio: ['ignore', 'pipe', 'ignore'] as ('ignore' | 'pipe')[] };
@@ -181,12 +184,26 @@ export function statusServer(view: () => object) {
 }
 
 async function run() {
+  const mode = process.argv[2];
+  if (mode === '--self-test') {
+    // 离线纯确定性自检：无网络、无凭据、零写盘；覆盖 19 文件静态导入与核心策略/账本不变量。
+    const est = createLadderEstimator('NVDA');
+    const st = initial(digest('ladder-self-test'));
+    check(st.version === 2 && st.stop === null && st.cycle === null, 'SELF_TEST_STORE');
+    check(CARRY_ALGO_VERSION === 'carry-v3.5' && typeof engine === 'function' && typeof prepare === 'function', 'SELF_TEST_ENGINE');
+    const lim = carryV2DynamicLimitBps(4, est.config, false);
+    check(Number.isFinite(lim) && lim >= 11 && lim <= 18, 'SELF_TEST_STRATEGY');
+    const ordered = orderBuyFirst([{ buy: false }, { buy: true }]);
+    check(ordered[0].buy === true && ordered[1].buy === false, 'SELF_TEST_ORDER');
+    check(cash(st.total) === 0n, 'SELF_TEST_ACCOUNTING');
+    process.stdout.write(JSON.stringify({ ok: true, algoVersion: CARRY_ALGO_VERSION, at: Date.now() }) + '\n');
+    return;
+  }
   check(process.platform === 'linux' && process.getuid?.() !== 0, 'NEED_ISOLATION');
   const user = account(process.env.XYZ_ACCOUNT);
   check(user === account(process.env.IO_ACCOUNT) && user !== account(process.env.XYZ_REFERENCE), 'ACCOUNT_BINDING');
   const agent = account(execFileSync(process.execPath, [signer, '--address'], syncOpts).trim());
   const identity = digest(user + '/' + agent);
-  const mode = process.argv[2];
   const lastRunLogs = new Map<string, number>();
   const emitRunLog = (key: string, code: string, extra?: Record<string, string | number | boolean>, throttleMs = 60_000) => {
     const now = Date.now();
@@ -239,10 +256,18 @@ async function run() {
   });
 
   const upgradingUrl = new URL('../.upgrading', import.meta.url);
-  const checkPaused = () => !!lstatSync(upgradingUrl, { throwIfNoEntry: false }) ||
-    !!lstatSync('/etc/xyz-io-ladder/paused', { throwIfNoEntry: false });
+  const checkUpgrading = () => !!lstatSync(upgradingUrl, { throwIfNoEntry: false });
+  const checkPaused = () => !!lstatSync('/etc/xyz-io-ladder/paused', { throwIfNoEntry: false });
+  const checkFlatten = () => !!lstatSync('/etc/xyz-io-ladder/flatten', { throwIfNoEntry: false });
+  let upgradingCache = checkUpgrading();
   let pausedCache = checkPaused();
-  const pauseTimer = setInterval(() => { pausedCache = checkPaused(); }, 250);
+  let flattenCache = checkFlatten();
+  const refreshFlags = () => {
+    upgradingCache = checkUpgrading();
+    pausedCache = checkPaused();
+    flattenCache = checkFlatten();
+  };
+  const pauseTimer = setInterval(refreshFlags, 250);
   pauseTimer.unref();
 
   let streamEpoch = {};
@@ -261,6 +286,8 @@ async function run() {
     background: true,
     log: line => console.error(line),
     pause: () => pausedCache,
+    upgrading: () => upgradingCache,
+    flatten: () => flattenCache,
     valid: tick => tickEpochs.get(tick) === streamEpoch,
     hasNewerTick: () => queuedTick !== null,
     venue: { ...net, feed: { ready: () => false, book: () => undefined, pushes: [], polluted: () => false } },
@@ -295,7 +322,7 @@ async function run() {
   });
 
   const server = statusServer(() => {
-    pausedCache = checkPaused();
+    refreshFlags();
     const result = app.view();
     if (approval === 'ready') return result;
     if (approval === 'checking' && (result.reason === 'partial' || result.reason === 'loss' || result.reason === 'uncertain')) return result;
@@ -369,7 +396,7 @@ async function run() {
   process.once('SIGTERM', beginStop);
   process.once('SIGINT', beginStop);
   while (!stopping) {
-    pausedCache = checkPaused();
+    refreshFlags();
     if (signerSupervisor.fatal()) throw Error('SIGNER_FATAL');
     await app.housekeep();
     if (stopping) break;
