@@ -92,7 +92,7 @@ sudo systemctl stop "$unit"
 # 仍走 100% 真实 inspect()、settleDetailed()、validateLoadedState() 与 18745/v1/ladder。
 sed -e 's/const until = await agentExpiry(net.info, user, agent, Date.now);/const until = Date.now() + 3600000;/' \
   -e 's/const close = startManagedStream(.*);/const close = () => {};/' \
-  -e '/^  const net = client(new Trace());$/a\  net.info = async q => { const p="/etc/xyz-io-ladder/mock-venue.json"; if(existsSync(p)){ const m=JSON.parse((await import("node:fs")).readFileSync(p,"utf8")); if(q.type==="clearinghouseState") return {time:Date.now(),assetPositions:m.positions[q.dex]||[]}; if(q.type==="orderStatus") return m.orders[q.oid]||{status:"unknownOid"}; if(q.type==="userFillsByTime") return m.fills||[]; if(q.type==="userFunding"){ const rows=[]; const st=Number(q.startTime), en=Number(q.endTime); for(let h=Math.ceil(st/3600000)*3600000;h<=en;h+=3600000){ if(h<st) continue; rows.push({time:h+100,delta:{type:"funding",coin:"xyz:NVDA",szi:"-0.27",usdc:"0"}},{time:h+100,delta:{type:"funding",coin:"io:NVDA",szi:"0.27",usdc:"0"}}); } return rows; } if(q.type==="frontendOpenOrders") return []; return []; } return q.type === "clearinghouseState" ? {time:Date.now(),assetPositions:[]} : []; };' \
+  -e '/^  const net = client(new Trace());$/a\  net.info = async q => { const p="/etc/xyz-io-ladder/mock-venue.json"; if(existsSync(p)){ const m=JSON.parse((await import("node:fs")).readFileSync(p,"utf8")); if(q.type==="clearinghouseState") return {time:Date.now(),assetPositions:m.positions[q.dex]||[]}; if(q.type==="orderStatus") return m.orders[q.oid]||{status:"unknownOid"}; if(q.type==="userFillsByTime") return m.fills||[]; if(q.type==="userFunding"){ const rows=[]; const st=Number(q.startTime), en=Number(q.endTime); for(let h=Math.ceil(st/3600000)*3600000;h<=en;h+=3600000){ if(h<st) continue; for(const cn of ["xyz:NVDA","io:NVDA"]){ const pos=(m.fills||[]).filter(f=>f.coin===cn && f.time<h).reduce((acc,f)=>acc+(f.side==="B"?1:-1)*Math.round(Number(f.sz)*100),0); if(pos!==0) rows.push({time:h,delta:{type:"funding",coin:cn,szi:(pos/100).toFixed(2).replace(/\\.?0+$/,""),usdc:"0"}}); } } return rows; } if(q.type==="frontendOpenOrders") return []; return []; } return q.type === "clearinghouseState" ? {time:Date.now(),assetPositions:[]} : []; };' \
   -e 's/const DEFAULT_WAIT_ATTEMPTS = 35;/const DEFAULT_WAIT_ATTEMPTS = 9;/' \
   dist/isolated.sh >dist/mock.sh
 
@@ -173,6 +173,7 @@ for mark in existing concurrent; do
   sleep 1
   wait_for '"reason":"paused"'
   [[ -f $conf/paused && ! -e $app/.upgrading ]]
+  sudo systemctl disable --now "$update_timer"
 done
 
 # 夹具 2：模拟原机已存在 $app.r11 且线上运行 r17 (percentile-v1 + 旧版 MemoryMax=256M & StartLimitBurst=3) -> 升级与失败回滚。
@@ -210,6 +211,7 @@ pid=$(systemctl show -p MainPID --value "$unit")
 sudo bash dist/mock17.sh --upgrade-rolling
 [[ $(systemctl show -p MainPID --value "$unit") == "$pid" && ! -e $conf/paused ]]
 [[ $(sudo sha256sum /etc/xyz-io-ladder/agent /var/lib/xyz-io-ladder/state.json) == "$before" ]]
+sudo systemctl disable --now "$update_timer"
 
 # 夹具 3：模拟 r18 (carry-v2 + StartLimitBurst=3) -> 升级与回滚。
 sudo systemctl reset-failed "$unit"
@@ -241,6 +243,7 @@ grep -Fxq 'StartLimitBurst=10' "/etc/systemd/system/$unit"
 [[ ! -e $conf/paused && -d $app.r11 && -d $app.r17 && -d $app.r18 ]]
 grep -Fq '// r18-fixture' "$app.r18/ladder/run.ts"
 ! grep -Fq '// r18-fixture' "$app/ladder/run.ts"
+sudo systemctl disable --now "$update_timer"
 
 # 夹具 4：模拟 r19 -> 升级与回滚。
 sudo systemctl reset-failed "$unit"
@@ -268,6 +271,7 @@ sudo bash dist/mock19.sh --upgrade-v2
 wait_for '"policy":"carry-v2"'
 wait_for '"reason":"ready"'
 [[ ! -e $conf/paused && -d $app.r11 && -d $app.r17 && -d $app.r18 && -d $app.r19 ]]
+sudo systemctl disable --now "$update_timer"
 
 # 工具函数：向 /var/lib/xyz-io-ladder/state.json 与 /etc/xyz-io-ladder/mock-venue.json 注入真实 3 层 sellXyz r20 持仓夹具
 seed_r20_holding_3layers() {
@@ -404,7 +408,7 @@ sudo systemctl reset-failed "$unit"
 sudo bash dist/mock20.sh --upgrade-v2
 wait_for '"state":"holding"'
 [[ $answer == *'"policy":"carry-v2"'* && $answer == *'"layers":3'* && $answer == *'"side":"sellXyz"'* && $answer == *'"xyzQty":-0.27'* && $answer == *'"ioQty":0.27'* && $answer == *'"cycles":2'* ]]
-[[ ! -e $conf/paused && ! -e $app/.upgrading && -d $app.r20 ]]
+[[ ! -e $conf/paused && ! -e $app/.upgrading && -d $app.r20 && ! -e $app.r20/.upgrading ]]
 grep -Fq '// r20-fixture' "$app.r20/ladder/run.ts"
 ! grep -Fq '// r20-fixture' "$app/ladder/run.ts"
 [[ $(sudo sha256sum /etc/xyz-io-ladder/agent) == "$keyhash" ]]
@@ -575,7 +579,7 @@ sudo systemctl start "$update_unit"
 wait_for '"state":"holding"'
 [[ $answer == *'"layers":3'* && $answer == *'"side":"sellXyz"'* && $answer == *'"xyzQty":-0.27'* && $answer == *'"ioQty":0.27'* ]]
 grep -Fq '// r24-auto-upgraded' "$app/ladder/run.ts"
-[[ -d $app.previous && ! -e $conf/paused && ! -e $app/.upgrading ]]
+[[ -d $app.previous && ! -e $app.previous/.upgrading && ! -e $conf/paused && ! -e $app/.upgrading ]]
 sudo grep -Fq '"highest":24' /var/lib/xyz-io-ladder-updater/state.json
 sudo grep -Fq '"lastStatus":"upgraded"' /var/lib/xyz-io-ladder-updater/state.json
 

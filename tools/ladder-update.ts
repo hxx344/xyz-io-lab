@@ -327,7 +327,7 @@ export type SwitchResult =
 
 export interface SwitchOps {
   now: () => number;
-  sleep: (ms: number) => Promise<void>;
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   oldDexStopped: () => boolean;
   isServiceActive: () => boolean;
   servicePrecheck: () => string | null;
@@ -344,7 +344,7 @@ export interface SwitchOps {
   verifyStopped: () => boolean;
   journalStamp: () => string | null;
   walIsEmpty: () => boolean;
-  swapInCandidate: (candidateDir: string) => { ok: boolean; backupPath: string; serviceChanged?: boolean; reason?: string };
+  swapInCandidate: (candidateDir: string) => { ok: boolean; swapped: boolean; backupPath: string; serviceChanged?: boolean; reason?: string };
   startService: () => boolean;
   clearNewUpgrading: () => void;
   finalizeBackup: (backupPath: string) => void;
@@ -361,12 +361,15 @@ export interface SwitchConfig {
   allowHolding: boolean;
   waitAttempts?: number;
   waitIntervalMs?: number;
+  waitTimeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 // 手动 --upgrade-v2 与自动更新器共用同一套方案 A 状态机。
 export async function switchLadder(ops: SwitchOps, cfg: SwitchConfig): Promise<SwitchResult> {
   const attempts = cfg.waitAttempts ?? 35;
   const intervalMs = cfg.waitIntervalMs ?? 1000;
+  const waitTimeoutMs = cfg.waitTimeoutMs ?? (attempts * intervalMs);
   const allowHolding = cfg.allowHolding && cfg.priorPolicy === 'carry-v2';
 
   const waitReport = async (
@@ -374,11 +377,21 @@ export async function switchLadder(ops: SwitchOps, cfg: SwitchConfig): Promise<S
     since: number,
     policy: PriorPolicy,
     expectedBaseline?: string,
+    ignoreAbort = false,
   ): Promise<{ report: LiveReport; baseline: string; holding: boolean } | null> => {
+    const deadline = ops.now() + waitTimeoutMs;
     for (let i = 0; i < attempts; i++) {
+      if (!ignoreAbort && cfg.signal?.aborted) return null;
       const res = await ops.fetchReport({ phase, since, policy, allowHolding });
       if (res && (!expectedBaseline || res.baseline === expectedBaseline)) return res;
-      if (i + 1 < attempts) await ops.sleep(intervalMs);
+      if (i + 1 >= attempts || ops.now() >= deadline) break;
+      if (!ignoreAbort && cfg.signal?.aborted) return null;
+      const remain = Math.min(intervalMs, Math.max(1, deadline - ops.now()));
+      try {
+        await ops.sleep(remain, ignoreAbort ? undefined : cfg.signal);
+      } catch {
+        if (!ignoreAbort && cfg.signal?.aborted) return null;
+      }
     }
     return null;
   };
@@ -404,83 +417,124 @@ export async function switchLadder(ops: SwitchOps, cfg: SwitchConfig): Promise<S
   if (!preDiag) return { outcome: 'deferred', reason: 'PRE_DIAG_FAILED' };
   const preDiagErr = verifyDiagMatchesReport(preDiag, pre.report);
   if (preDiagErr) return { outcome: 'deferred', reason: 'PRE_' + preDiagErr };
+  if (cfg.signal?.aborted) return { outcome: 'deferred', reason: 'INTERRUPTED_BEFORE_PAUSE' };
 
   ops.markCandidateUpgrading(cfg.candidateDir);
   const pauseHandle = ops.acquireOldPause(cfg.priorPolicy);
   if (!pauseHandle.ok) return { outcome: 'deferred', reason: pauseHandle.reason ?? 'PAUSE_ACQUIRE_FAILED' };
 
-  const pausedAt = ops.now();
-  // 对于 r11 空仓，必须与停新前基线一致；对于 r18–r21 持仓，接受停新后最新健康核账并锁死该 10 字段基线（r20 停新仍允许平仓，故停机后二次核验零漂移）。
-  const pausedRes = await waitReport('paused', pausedAt, cfg.priorPolicy, pre.holding ? undefined : pre.baseline);
-  if (!pausedRes) {
-    pauseHandle.release();
-    return { outcome: 'deferred', reason: 'PAUSE_VERIFY_TIMEOUT' };
-  }
-  if (pausedRes.holding && ops.hasFlattenFlag()) {
-    pauseHandle.release();
-    return { outcome: 'deferred', reason: 'FLATTEN_IN_PROGRESS' };
-  }
-  const lockedBaseline = pausedRes.baseline;
-
-  if (!ops.stopService() || !ops.verifyStopped()) {
-    pauseHandle.release();
-    if (!ops.isServiceActive()) ops.startService();
-    return { outcome: 'deferred', reason: 'STOP_FAILED' };
-  }
-
-  const postStopDiag = ops.runDiagnose(cfg.candidateDir, true);
-  const postStopErr = postStopDiag ? verifyDiagMatchesReport(postStopDiag, pausedRes.report) : 'POST_STOP_DIAG_FAILED';
-  if (postStopErr) {
-    // 旧版停机前瞬间发生盘面变化或 WAL 非空：原样重启旧版，绝不误写 admin paused。
-    pauseHandle.release();
-    ops.startService();
-    return { outcome: 'deferred', reason: 'DRIFT_BEFORE_STOP_' + postStopErr };
-  }
-  const stampBefore = ops.journalStamp();
-  if (!stampBefore || !ops.walIsEmpty()) {
-    pauseHandle.release();
-    ops.startService();
-    return { outcome: 'deferred', reason: 'JOURNAL_UNSTABLE_BEFORE_SWAP' };
-  }
-
-  const swap = ops.swapInCandidate(cfg.candidateDir);
-  if (!swap.ok) {
-    pauseHandle.release();
-    ops.startService();
-    return { outcome: 'deferred', reason: swap.reason ?? 'SWAP_FAILED' };
-  }
+  let phase: 'paused-old' | 'stopped' | 'swapped' | 'done' = 'paused-old';
+  let lockedBaseline = '';
+  let swapBackupPath = '';
+  let swapServiceChanged = false;
 
   const rollback = async (failReason: string): Promise<SwitchResult> => {
     ops.log?.('切换未完成（' + failReason + '），保留停新并自动回滚旧版');
     const pausedOk = ops.ensureRollbackPaused();
-    ops.stopService();
-    const restored = ops.restoreFromBackup(swap.backupPath, cfg.candidateDir, swap.serviceChanged);
+    const stoppedOk = ops.stopService() && ops.verifyStopped();
+    const restored = stoppedOk && ops.restoreFromBackup(swapBackupPath, cfg.candidateDir, swapServiceChanged);
     if (!pausedOk || !restored) return { outcome: 'rolled-back', reason: failReason, rollbackHealthy: false };
     const restartAt = ops.now();
     if (!ops.resetFailedAndStart()) return { outcome: 'rolled-back', reason: failReason, rollbackHealthy: false };
-    const oldBack = await waitReport('paused', restartAt, cfg.priorPolicy, lockedBaseline);
+    const oldBack = await waitReport('paused', restartAt, cfg.priorPolicy, lockedBaseline, true);
     return { outcome: 'rolled-back', reason: failReason, rollbackHealthy: Boolean(oldBack) };
   };
 
-  // r11 临时停新标记必须在启动新版前归还/清理（新版靠 $app/.upgrading 保持冻结态，绝不覆盖管理员同时新建的 paused）。
-  if (cfg.priorPolicy === 'legacy' && !pauseHandle.release()) {
-    return rollback('LEGACY_PAUSE_CONFLICT');
+  try {
+    const pausedAt = ops.now();
+    // 对于 r11 空仓，必须与停新前基线一致；对于 r18–r21 持仓，接受停新后最新健康核账并锁死该 10 字段基线（r20 停新仍允许平仓，故停机后二次核验零漂移）。
+    const pausedRes = await waitReport('paused', pausedAt, cfg.priorPolicy, pre.holding ? undefined : pre.baseline);
+    if (!pausedRes) {
+      pauseHandle.release();
+      return { outcome: 'deferred', reason: cfg.signal?.aborted ? 'INTERRUPTED_PRE_STOP' : 'PAUSE_VERIFY_TIMEOUT' };
+    }
+    if (pausedRes.holding && ops.hasFlattenFlag()) {
+      pauseHandle.release();
+      return { outcome: 'deferred', reason: 'FLATTEN_IN_PROGRESS' };
+    }
+    if (cfg.signal?.aborted) {
+      pauseHandle.release();
+      return { outcome: 'deferred', reason: 'INTERRUPTED_PRE_STOP' };
+    }
+    lockedBaseline = pausedRes.baseline;
+
+    if (!ops.stopService() || !ops.verifyStopped()) {
+      pauseHandle.release();
+      if (!ops.isServiceActive()) ops.startService();
+      return { outcome: 'deferred', reason: 'STOP_FAILED' };
+    }
+    phase = 'stopped';
+
+    if (cfg.signal?.aborted) {
+      pauseHandle.release();
+      ops.startService();
+      return { outcome: 'deferred', reason: 'INTERRUPTED_STOPPED' };
+    }
+
+    const postStopDiag = ops.runDiagnose(cfg.candidateDir, true);
+    const postStopErr = postStopDiag ? verifyDiagMatchesReport(postStopDiag, pausedRes.report) : 'POST_STOP_DIAG_FAILED';
+    if (postStopErr) {
+      // 旧版停机前瞬间发生盘面变化或 WAL 非空：原样重启旧版，绝不误写 admin paused。
+      pauseHandle.release();
+      ops.startService();
+      return { outcome: 'deferred', reason: 'DRIFT_BEFORE_STOP_' + postStopErr };
+    }
+    const stampBefore = ops.journalStamp();
+    if (!stampBefore || !ops.walIsEmpty()) {
+      pauseHandle.release();
+      ops.startService();
+      return { outcome: 'deferred', reason: 'JOURNAL_UNSTABLE_BEFORE_SWAP' };
+    }
+    if (cfg.signal?.aborted) {
+      pauseHandle.release();
+      ops.startService();
+      return { outcome: 'deferred', reason: 'INTERRUPTED_STOPPED' };
+    }
+
+    const swap = ops.swapInCandidate(cfg.candidateDir);
+    swapBackupPath = swap.backupPath;
+    swapServiceChanged = Boolean(swap.serviceChanged);
+    if (swap.swapped) phase = 'swapped';
+    if (!swap.ok) {
+      if (swap.swapped) {
+        // 目录已切入新版后任何失败（含 unit 安装或 daemon-reload 失败）严禁走 deferred 删 .upgrading，必须完整回滚！
+        return await rollback(swap.reason ?? 'SWAP_POST_FAILED');
+      }
+      pauseHandle.release();
+      ops.startService();
+      return { outcome: 'deferred', reason: swap.reason ?? 'SWAP_FAILED' };
+    }
+
+    // r11 临时停新标记必须在启动新版前归还/清理（新版靠 $app/.upgrading 保持冻结态，绝不覆盖管理员同时新建的 paused）。
+    if (cfg.priorPolicy === 'legacy' && !pauseHandle.release()) {
+      return await rollback('LEGACY_PAUSE_CONFLICT');
+    }
+
+    if (cfg.signal?.aborted) return await rollback('INTERRUPTED_AFTER_SWAP');
+    const startedAt = ops.now();
+    if (!ops.startService()) return await rollback('NEW_START_FAILED');
+
+    const afterRes = await waitReport('after', startedAt, 'carry-v2', lockedBaseline);
+    if (!afterRes) {
+      return await rollback(cfg.signal?.aborted ? 'INTERRUPTED_AFTER_SWAP' : 'NEW_BASELINE_MISMATCH');
+    }
+
+    const stampAfter = ops.journalStamp();
+    if (stampAfter !== stampBefore || !ops.walIsEmpty()) {
+      return await rollback('STATE_MODIFIED_DURING_VERIFY');
+    }
+    if (cfg.signal?.aborted) return await rollback('INTERRUPTED_AFTER_SWAP');
+
+    ops.clearNewUpgrading();
+    phase = 'done';
+    ops.finalizeBackup(swap.backupPath);
+    return { outcome: 'upgraded', holding: afterRes.holding, baseline: lockedBaseline, backupPath: swap.backupPath };
+  } catch {
+    if (phase === 'swapped') return await rollback('SWITCH_EXCEPTION');
+    pauseHandle.release();
+    if (phase === 'stopped' && !ops.isServiceActive()) ops.startService();
+    return { outcome: 'deferred', reason: 'SWITCH_EXCEPTION_PRE_SWAP' };
   }
-
-  const startedAt = ops.now();
-  if (!ops.startService()) return rollback('NEW_START_FAILED');
-
-  const afterRes = await waitReport('after', startedAt, 'carry-v2', lockedBaseline);
-  if (!afterRes) return rollback('NEW_BASELINE_MISMATCH');
-
-  const stampAfter = ops.journalStamp();
-  if (stampAfter !== stampBefore || !ops.walIsEmpty()) {
-    return rollback('STATE_MODIFIED_DURING_VERIFY');
-  }
-
-  ops.clearNewUpgrading();
-  ops.finalizeBackup(swap.backupPath);
-  return { outcome: 'upgraded', holding: afterRes.holding, baseline: lockedBaseline, backupPath: swap.backupPath };
 }
 
 export interface UpdateCycleResult {
@@ -497,6 +551,7 @@ export interface UpdateCycleDeps {
   readState: () => UpdaterState;
   writeState: (state: UpdaterState) => void;
   currentTreeHash: () => string;
+  hasUpgradingMarker?: () => boolean;
   stageCandidate: (sources: Record<string, string>) => string;
   cleanupStage: (dir: string) => void;
   runSwitch: (candidateDir: string, version: number) => Promise<SwitchResult>;
@@ -537,6 +592,11 @@ export async function updateCycle(deps: UpdateCycleDeps): Promise<UpdateCycleRes
     const status = isSame ? 'current' : 'ignored';
     deps.writeState({ ...state, lastStatus: status, lastReason: null, checkedAt: now() });
     return { version: activeVer, status, ok: true };
+  }
+
+  if (deps.hasUpgradingMarker?.()) {
+    deps.writeState({ ...state, lastStatus: 'deferred', lastReason: 'DANGLING_UPGRADING_MARKER', checkedAt: now() });
+    return { version: activeVer, status: 'deferred', ok: true, reason: 'DANGLING_UPGRADING_MARKER' };
   }
 
   const candidateTree = treeHashFromHashes(m.ladder.hashes);
@@ -716,7 +776,34 @@ function fileEqual(a: string, b: string): boolean {
   }
 }
 
+const EXPECTED_APP_FILES = new Set<string>([...LADDER_FILES, 'package.json', 'service']);
+const EXPECTED_APP_DIRS = new Set<string>(['src', 'live', 'ladder']);
+
+function hasExactAppLayout(dir: string): boolean {
+  const seen = new Set<string>();
+  const walk = (cur: string, relBase: string): boolean => {
+    for (const ent of readdirSync(cur, { withFileTypes: true })) {
+      const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
+      const full = join(cur, ent.name);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) return false;
+      if (st.isDirectory()) {
+        if (!EXPECTED_APP_DIRS.has(rel)) return false;
+        if (!walk(full, rel)) return false;
+      } else if (st.isFile()) {
+        if (!EXPECTED_APP_FILES.has(rel)) return false;
+        seen.add(rel);
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  return walk(dir, '') && seen.size === EXPECTED_APP_FILES.size;
+}
+
 function dirsIdentical(candidateDir: string, appDir: string, compareService: boolean): boolean {
+  if (!hasExactAppLayout(appDir)) return false;
   if (!fileEqual(join(candidateDir, 'package.json'), join(appDir, 'package.json'))) return false;
   if (compareService && !fileEqual(join(candidateDir, 'service'), join(appDir, 'service'))) return false;
   for (const rel of LADDER_FILES) {
@@ -811,13 +898,16 @@ function createLinuxSwitchOps(params: {
     return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
   };
 
+  let transientSeq = 0;
+
   return {
     now: () => Date.now(),
-    sleep: (ms: number) => delay(ms),
+    sleep: (ms: number, signal?: AbortSignal) => delay(ms, undefined, signal ? { signal } : undefined),
     oldDexStopped: oldDexStoppedLinux,
     isServiceActive: () => runCmd('/usr/bin/systemctl', ['is-active', '--quiet', unit], 3000).ok,
     servicePrecheck: () => {
       if (lstatSync(join(confDir, 'installing'), { throwIfNoEntry: false })) return 'INSTALLING_MARKER';
+      if (lstatSync(join(appDir, '.upgrading'), { throwIfNoEntry: false })) return 'DANGLING_UPGRADING_MARKER';
       const svcSt = lstatSync(serviceFile, { throwIfNoEntry: false });
       if (!svcSt || svcSt.isSymbolicLink() || !svcSt.isFile() || svcSt.uid !== 0 || (svcSt.mode & 0o777) !== 0o644) {
         return 'SERVICE_FILE_INVALID';
@@ -844,7 +934,7 @@ function createLinuxSwitchOps(params: {
         const curSvc = readFileSync(serviceFile, 'utf8');
         if (!allowedServices.includes(curSvc)) return 'SERVICE_TEMPLATE_MISMATCH';
       }
-      if (!rotatePrevious && lstatSync(backupPath, { throwIfNoEntry: false })) return 'BACKUP_EXISTS';
+      if (!rotatePrevious && backupPath && lstatSync(backupPath, { throwIfNoEntry: false })) return 'BACKUP_EXISTS';
       return null;
     },
     treesIdentical: (candidateDir: string) => dirsIdentical(candidateDir, appDir, mode === 'manual'),
@@ -852,7 +942,7 @@ function createLinuxSwitchOps(params: {
     hasAdminPausedFlag: () => Boolean(lstatSync(pausedFile, { throwIfNoEntry: false })),
     runSelfTest: (candidateDir: string) => {
       const r = runCmd('/usr/bin/systemd-run', [
-        '--quiet', '--pipe', '--wait', '--collect', '--unit=xyz-io-ladder-selftest',
+        '--quiet', '--pipe', '--wait', '--collect', `--unit=xyz-io-ladder-selftest-${process.pid}-${++transientSeq}`,
         '-p', 'DynamicUser=yes', '-p', 'PrivateNetwork=yes', '-p', 'ProtectSystem=strict',
         '-p', 'NoNewPrivileges=yes', '-p', 'PrivateTmp=yes', '-p', 'PrivateDevices=yes',
         '-p', 'ProtectHome=yes', '-p', 'LimitCORE=0',
@@ -873,7 +963,7 @@ function createLinuxSwitchOps(params: {
         ? ['/usr/bin/flock', '-n', '-F', '.lock', node, join(candidateDir, 'ladder/run.ts'), '--diagnose']
         : [node, join(candidateDir, 'ladder/run.ts'), '--diagnose'];
       const r = runCmd('/usr/bin/systemd-run', [
-        '--quiet', '--pipe', '--wait', '--collect', '--unit=xyz-io-ladder-diagnose',
+        '--quiet', '--pipe', '--wait', '--collect', `--unit=xyz-io-ladder-diagnose-${process.pid}-${++transientSeq}`,
         '-p', 'User=xyz-io-ladder', '-p', 'Group=xyz-io-ladder',
         '-p', 'StateDirectory=xyz-io-ladder', '-p', 'StateDirectoryMode=0700',
         '-p', 'WorkingDirectory=' + stateDir,
@@ -983,22 +1073,22 @@ function createLinuxSwitchOps(params: {
       try {
         renameSync(appDir, backupPath);
       } catch {
-        return { ok: false, backupPath, reason: 'BACKUP_RENAME_FAILED' };
+        return { ok: false, swapped: false, backupPath, reason: 'BACKUP_RENAME_FAILED' };
       }
       try {
         renameSync(candidateDir, appDir);
       } catch {
         try { renameSync(backupPath, appDir); } catch {}
-        return { ok: false, backupPath, reason: 'CANDIDATE_RENAME_FAILED' };
+        return { ok: false, swapped: false, backupPath, reason: 'CANDIDATE_RENAME_FAILED' };
       }
       let serviceChanged = false;
       if (mode === 'manual' && !fileEqual(join(appDir, 'service'), serviceFile)) {
         const inst = runCmd('/usr/bin/install', ['-m', '644', join(appDir, 'service'), serviceFile], 5000);
         const rel = inst.ok && runCmd('/usr/bin/systemctl', ['daemon-reload'], 10_000).ok;
-        if (!rel) return { ok: false, backupPath, serviceChanged: true, reason: 'SERVICE_INSTALL_FAILED' };
+        if (!rel) return { ok: false, swapped: true, backupPath, serviceChanged: true, reason: 'SERVICE_INSTALL_FAILED' };
         serviceChanged = true;
       }
-      return { ok: true, backupPath, serviceChanged };
+      return { ok: true, swapped: true, backupPath, serviceChanged };
     },
     startService: () => runCmd('/usr/bin/systemctl', ['start', unit], 20_000).ok,
     clearNewUpgrading: () => {
@@ -1006,6 +1096,11 @@ function createLinuxSwitchOps(params: {
       if (lstatSync(p, { throwIfNoEntry: false })) unlinkSync(p);
     },
     finalizeBackup: (bPath: string) => {
+      // 统一清理旧备份目录内残留的 .upgrading，确保管理员日后人工回退 .r20/.r21/.previous 不会被隐藏标记卡死。
+      const oldUpg = join(bPath, '.upgrading');
+      if (lstatSync(oldUpg, { throwIfNoEntry: false })) {
+        try { unlinkSync(oldUpg); } catch {}
+      }
       if (!rotatePrevious) return;
       // 仅在新版验证通过后再轮换 .previous，清理更早一版备份。
       const prevDir = appDir + '.previous';
@@ -1062,23 +1157,28 @@ function createLinuxSwitchOps(params: {
 
 function stageDownloadedSources(parentDir: string, appDir: string, sources: Record<string, string>): string {
   const dir = mkdtempSync(join(parentDir, '.xyz-ladder-stage.'));
-  mkdirSync(join(dir, 'src'), { mode: 0o755 });
-  mkdirSync(join(dir, 'live'), { mode: 0o755 });
-  mkdirSync(join(dir, 'ladder'), { mode: 0o755 });
-  for (const rel of LADDER_FILES) {
-    const full = join(dir, rel);
-    writeFileSync(full, sources[rel], { flag: 'wx', mode: 0o644 });
-    chmodSync(full, 0o644);
+  try {
+    mkdirSync(join(dir, 'src'), { mode: 0o755 });
+    mkdirSync(join(dir, 'live'), { mode: 0o755 });
+    mkdirSync(join(dir, 'ladder'), { mode: 0o755 });
+    for (const rel of LADDER_FILES) {
+      const full = join(dir, rel);
+      writeFileSync(full, sources[rel], { flag: 'wx', mode: 0o644 });
+      chmodSync(full, 0o644);
+    }
+    writeFileSync(join(dir, 'package.json'), '{"type":"module"}\n', { flag: 'wx', mode: 0o644 });
+    copyFileSync(join(appDir, 'service'), join(dir, 'service'));
+    // 显式赋予 0755/0644 权限（绕开 systemd UMask=0077，确保 xyz-io-ladder 可只读执行）。
+    for (const p of [dir, join(dir, 'src'), join(dir, 'live'), join(dir, 'ladder')]) {
+      chmodSync(p, 0o755);
+    }
+    chmodSync(join(dir, 'package.json'), 0o644);
+    chmodSync(join(dir, 'service'), 0o644);
+    return dir;
+  } catch (err) {
+    rmSync(dir, { recursive: true, force: true });
+    throw err;
   }
-  writeFileSync(join(dir, 'package.json'), '{"type":"module"}\n', { flag: 'wx', mode: 0o644 });
-  copyFileSync(join(appDir, 'service'), join(dir, 'service'));
-  // 显式赋予 0755/0644 权限（绕开 systemd UMask=0077，确保 xyz-io-ladder 可只读执行）。
-  for (const p of [dir, join(dir, 'src'), join(dir, 'live'), join(dir, 'ladder')]) {
-    chmodSync(p, 0o755);
-  }
-  chmodSync(join(dir, 'package.json'), 0o644);
-  chmodSync(join(dir, 'service'), 0o644);
-  return dir;
 }
 
 function parseCliArgs(argv: string[]): Record<string, string> {
@@ -1109,117 +1209,78 @@ async function runCli() {
   const serviceFile = args['service-file'] ?? DEFAULT_SERVICE_FILE;
   const waitAttempts = Number(args['wait-attempts'] ?? DEFAULT_WAIT_ATTEMPTS);
 
-  if (mode === '--init-state') {
-    const version = Number(args.version ?? DEFAULT_LADDER_VERSION);
-    if (!Number.isSafeInteger(version) || version < MIN_LADDER_VERSION || version > MAX_VERSION) {
-      throw Error('无效的执行器版本号');
-    }
-    const prev = readUpdaterState(updaterStateDir);
-    const treeHash = treeHashFromDir(appDir);
-    saveUpdaterState(updaterStateDir, {
-      ...prev,
-      highest: Math.max(prev.highest, version),
-      activeVersion: version,
-      activeTreeHash: treeHash,
-      lastStatus: 'initialized',
-      lastReason: null,
-      checkedAt: Date.now(),
-    });
-    console.log(JSON.stringify({ initialized: true, version, highest: Math.max(prev.highest, version) }));
-    return;
-  }
+  const abortCtl = new AbortController();
+  const onTerm = () => abortCtl.abort();
+  process.on('SIGTERM', onTerm);
+  process.on('SIGINT', onTerm);
+  process.on('SIGHUP', onTerm);
+  const cleanupSignals = () => {
+    process.off('SIGTERM', onTerm);
+    process.off('SIGINT', onTerm);
+    process.off('SIGHUP', onTerm);
+  };
 
-  if (mode === '--apply-local') {
-    const stageDir = args.stage;
-    if (!stageDir || !existsSync(stageDir)) throw Error('缺少本地候选目录');
-    const node = findNode(labDir);
-    // 手动 --upgrade-v2 先判断是否已是同版，再匹配历史升级哈希基线。
-    const curSvc = existsSync(join(stageDir, 'service')) ? readFileSync(join(stageDir, 'service'), 'utf8') : '';
-    const allowedServices = curSvc ? [
-      curSvc,
-      curSvc.replace(/^StartLimitIntervalSec=300$/m, 'StartLimitIntervalSec=120').replace(/^StartLimitBurst=10$/m, 'StartLimitBurst=3'),
-      curSvc.replace(/^StartLimitIntervalSec=300$/m, 'StartLimitIntervalSec=120').replace(/^StartLimitBurst=10$/m, 'StartLimitBurst=3').replace(/^MemoryMax=384M$/m, 'MemoryMax=256M'),
-    ] : undefined;
-
-    if (dirsIdentical(stageDir, appDir, true) && fileEqual(join(appDir, 'service'), serviceFile)) {
-      console.log('已安装相同 carry-v2 版本，未重启或修改停新状态。');
-      return;
-    }
-
-    const priorHash = treeHashFromDir(appDir);
-    let prior = KNOWN_PRIOR_HASHES[priorHash];
-    if (!prior) {
-      // 允许从已登记的 r22+ 手动升级到更高版本。
-      try {
-        const st = readUpdaterState(updaterStateDir);
-        if (st.activeVersion && st.activeVersion >= MIN_LADDER_VERSION && st.activeTreeHash === priorHash) {
-          prior = { label: 'r' + st.activeVersion, policy: 'carry-v2' };
-        }
-      } catch {}
-    }
-    if (!prior) {
-      throw Error('仅支持从正式 r11、r13–r17、r18、r19、r20、r21 或已登记版本升级，原程序和备份保留');
-    }
-
-    const backupPath = `${appDir}.${prior.label}`;
-    const ops = createLinuxSwitchOps({
-      mode: 'manual',
-      labDir,
-      appDir,
-      confDir,
-      stateDir,
-      unit,
-      serviceFile,
-      node,
-      backupPath,
-      rotatePrevious: false,
-      allowedServices,
-    });
-    const res = await switchLadder(ops, {
-      mode: 'manual',
-      candidateDir: stageDir,
-      priorPolicy: prior.policy,
-      allowHolding: prior.policy === 'carry-v2',
-      waitAttempts,
-    });
-    if (res.outcome === 'noop') {
-      console.log('已安装相同 carry-v2 版本，未重启或修改停新状态。');
-      return;
-    }
-    if (res.outcome === 'upgraded') {
-      const hasAdminPaused = ops.hasAdminPausedFlag();
-      if (hasAdminPaused) {
-        console.log('carry-v2（carry-v3.5）已生效，保留管理员停新状态。');
-      } else if (res.holding) {
-        console.log('carry-v2（carry-v3.5）已带仓无损生效并恢复运行。3 分钟冷预热期间禁开新仓，正常平仓与风控照常执行。');
-      } else {
-        console.log('carry-v2（carry-v3.5）已生效，恢复原有运行状态。先积累至少 30 组、跨 3 分钟的新行情。');
+  try {
+    if (mode === '--init-state') {
+      const version = Number(args.version ?? DEFAULT_LADDER_VERSION);
+      if (!Number.isSafeInteger(version) || version < MIN_LADDER_VERSION || version > MAX_VERSION) {
+        throw Error('无效的执行器版本号');
       }
+      const prev = readUpdaterState(updaterStateDir);
+      const treeHash = treeHashFromDir(appDir);
+      const nextHighest = Math.max(prev.highest, version);
+      // 若之前已通过纯采集通道推进至更高 activeVersion，重跑低版脚本不倒退 activeVersion，仅保持单调。
+      const nextActive = prev.activeVersion && prev.activeVersion > version && prev.activeTreeHash === treeHash
+        ? prev.activeVersion
+        : version;
+      saveUpdaterState(updaterStateDir, {
+        ...prev,
+        highest: nextHighest,
+        activeVersion: nextActive,
+        activeTreeHash: treeHash,
+        lastStatus: 'initialized',
+        lastReason: null,
+        checkedAt: Date.now(),
+      });
+      console.log(JSON.stringify({ initialized: true, version: nextActive, highest: nextHighest }));
       return;
     }
-    if (res.outcome === 'rolled-back') {
-      console.error(res.rollbackHealthy
-        ? '已恢复旧程序，保持停新，请核对执行器状态。'
-        : '旧程序尚未完成暂停核账，请检查服务，保留暂停');
-      process.exitCode = 1;
-      return;
-    }
-    throw Error('升级未执行，原因 ' + res.reason);
-  }
 
-  // 默认模式：定时签名通道自动检查与升级（xyz-io-ladder-update.service）。
-  const node = findNode(labDir);
-  const parentDir = dirname(appDir);
-  const result = await updateCycle({
-    readState: () => readUpdaterState(updaterStateDir),
-    writeState: s => saveUpdaterState(updaterStateDir, s),
-    currentTreeHash: () => treeHashFromDir(appDir),
-    stageCandidate: sources => stageDownloadedSources(parentDir, appDir, sources),
-    cleanupStage: dir => { if (existsSync(dir)) rmSync(dir, { recursive: true, force: true }); },
-    runSwitch: async (candidateDir, version) => {
-      const backupPath = `${appDir}.rollback.${version}.${Date.now()}`;
+    if (mode === '--apply-local') {
+      const stageDir = args.stage;
+      if (!stageDir || !existsSync(stageDir)) throw Error('缺少本地候选目录');
+      const node = findNode(labDir);
+      const curSvc = existsSync(join(stageDir, 'service')) ? readFileSync(join(stageDir, 'service'), 'utf8') : '';
+      const allowedServices = curSvc ? [
+        curSvc,
+        curSvc.replace(/^StartLimitIntervalSec=300$/m, 'StartLimitIntervalSec=120').replace(/^StartLimitBurst=10$/m, 'StartLimitBurst=3'),
+        curSvc.replace(/^StartLimitIntervalSec=300$/m, 'StartLimitIntervalSec=120').replace(/^StartLimitBurst=10$/m, 'StartLimitBurst=3').replace(/^MemoryMax=384M$/m, 'MemoryMax=256M'),
+      ] : undefined;
+
+      // 统一经 switchLadder() 先执行 oldDexStopped + servicePrecheck 后再判同版 noop，严禁绕过服务健康检查提前短路。
+      const sameTree = dirsIdentical(stageDir, appDir, true);
+      let prior: { label: string; policy: PriorPolicy } | undefined;
+      if (sameTree) {
+        prior = { label: 'noop', policy: 'carry-v2' };
+      } else {
+        const priorHash = treeHashFromDir(appDir);
+        prior = KNOWN_PRIOR_HASHES[priorHash];
+        if (!prior) {
+          try {
+            const st = readUpdaterState(updaterStateDir);
+            if (st.activeVersion && st.activeVersion >= MIN_LADDER_VERSION && st.activeTreeHash === priorHash) {
+              prior = { label: 'r' + st.activeVersion, policy: 'carry-v2' };
+            }
+          } catch {}
+        }
+        if (!prior) {
+          throw Error('仅支持从正式 r11、r13–r17、r18、r19、r20、r21 或已登记版本升级，原程序和备份保留');
+        }
+      }
+
+      const backupPath = sameTree ? '' : `${appDir}.${prior.label}`;
       const ops = createLinuxSwitchOps({
-        mode: 'auto',
+        mode: 'manual',
         labDir,
         appDir,
         confDir,
@@ -1228,19 +1289,81 @@ async function runCli() {
         serviceFile,
         node,
         backupPath,
-        rotatePrevious: true,
+        rotatePrevious: false,
+        allowedServices,
       });
-      return switchLadder(ops, {
-        mode: 'auto',
-        candidateDir,
-        priorPolicy: 'carry-v2',
-        allowHolding: true,
+      const res = await switchLadder(ops, {
+        mode: 'manual',
+        candidateDir: stageDir,
+        priorPolicy: prior.policy,
+        allowHolding: prior.policy === 'carry-v2',
         waitAttempts,
+        signal: abortCtl.signal,
       });
-    },
-  });
-  console.log(JSON.stringify(result));
-  if (!result.ok) process.exitCode = 1;
+      if (res.outcome === 'noop') {
+        console.log('已安装相同 carry-v2 版本，未重启或修改停新状态。');
+        return;
+      }
+      if (res.outcome === 'upgraded') {
+        const hasAdminPaused = ops.hasAdminPausedFlag();
+        if (hasAdminPaused) {
+          console.log('carry-v2（carry-v3.5）已生效，保留管理员停新状态。');
+        } else if (res.holding) {
+          console.log('carry-v2（carry-v3.5）已带仓无损生效并恢复运行。3 分钟冷预热期间禁开新仓，正常平仓与风控照常执行。');
+        } else {
+          console.log('carry-v2（carry-v3.5）已生效，恢复原有运行状态。先积累至少 30 组、跨 3 分钟的新行情。');
+        }
+        return;
+      }
+      if (res.outcome === 'rolled-back') {
+        console.error(res.rollbackHealthy
+          ? '已恢复旧程序，保持停新，请核对执行器状态。'
+          : '旧程序尚未完成暂停核账，请检查服务，保留暂停');
+        process.exitCode = 1;
+        return;
+      }
+      throw Error('升级未执行，原因 ' + res.reason);
+    }
+
+    // 默认模式：定时签名通道自动检查与升级（xyz-io-ladder-update.service）。
+    const node = findNode(labDir);
+    const parentDir = dirname(appDir);
+    const result = await updateCycle({
+      readState: () => readUpdaterState(updaterStateDir),
+      writeState: s => saveUpdaterState(updaterStateDir, s),
+      currentTreeHash: () => treeHashFromDir(appDir),
+      hasUpgradingMarker: () => Boolean(lstatSync(join(appDir, '.upgrading'), { throwIfNoEntry: false })),
+      stageCandidate: sources => stageDownloadedSources(parentDir, appDir, sources),
+      cleanupStage: dir => { if (existsSync(dir)) rmSync(dir, { recursive: true, force: true }); },
+      runSwitch: async (candidateDir, version) => {
+        const backupPath = `${appDir}.rollback.${version}.${Date.now()}`;
+        const ops = createLinuxSwitchOps({
+          mode: 'auto',
+          labDir,
+          appDir,
+          confDir,
+          stateDir,
+          unit,
+          serviceFile,
+          node,
+          backupPath,
+          rotatePrevious: true,
+        });
+        return switchLadder(ops, {
+          mode: 'auto',
+          candidateDir,
+          priorPolicy: 'carry-v2',
+          allowHolding: true,
+          waitAttempts,
+          signal: abortCtl.signal,
+        });
+      },
+    });
+    console.log(JSON.stringify(result));
+    if (!result.ok) process.exitCode = 1;
+  } finally {
+    cleanupSignals();
+  }
 }
 
 if (import.meta.main) {

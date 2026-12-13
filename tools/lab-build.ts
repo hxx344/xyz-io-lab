@@ -12,11 +12,15 @@ export function installer(template: string, source: string) {
 
 export function build(read = (name: string) => readFileSync(name, 'utf8').replaceAll('\r\n', '\n')) {
   const sources = Object.fromEntries(files.map(name => [name, read('src/' + name)]));
-  if (files.some(name => Buffer.byteLength(sources[name]) > 256 * 1024)) throw Error('运行文件超出下载上限');
+  if (files.some(name => Buffer.byteLength(sources[name]) > 256 * 1024 || /[\r\0]/.test(sources[name]))) {
+    throw Error('运行文件超出下载上限或含非法控制字符');
+  }
   if (typeof launch(sources, true) === 'string') throw Error('空目录自检失败');
   const hashes = Object.fromEntries(files.map(name => [name, sha(sources[name])]));
   const ladderSources = Object.fromEntries(LADDER_FILES.map(rel => [rel, read(rel)]));
-  if (LADDER_FILES.some(rel => Buffer.byteLength(ladderSources[rel]) > 256 * 1024)) throw Error('执行器运行文件超出下载上限');
+  if (LADDER_FILES.some(rel => Buffer.byteLength(ladderSources[rel]) > 256 * 1024 || /[\r\0]/.test(ladderSources[rel]))) {
+    throw Error('执行器运行文件超出下载上限或含非法控制字符');
+  }
   if (runLadderSelfTest(ladderSources) === 'broken') throw Error('执行器空目录自检失败');
   const ladderHashes = Object.fromEntries(LADDER_FILES.map(rel => [rel, sha(ladderSources[rel])]));
   for (const rel of LADDER_FILES) {

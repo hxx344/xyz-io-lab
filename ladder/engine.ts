@@ -240,6 +240,7 @@ export function engine(s: State, api: Driver) {
 
   let totals: Totals | null = null, proof: Proof | undefined, checked = 0, inspected = 0;
   let busy = false, lastFrame = 0, expiry = 0, pending = !!s.cycle, failures = 0;
+  let inFlightSettlement = false;
   let lastStepBookAt = { xyz: 0, io: 0 };
   let reason = 'checking', paused = false, external = false, snapshotAt = 0;
   let walPreopened = false;
@@ -257,6 +258,10 @@ export function engine(s: State, api: Driver) {
   let clockWaitingReason: string | null = null;
 
   const isUpgrading = () => Boolean(api.upgrading?.());
+  // 仅当无已在途发单/结算/同批单腿追平（!inFlightSettlement）时生效只读冻结态。
+  // 启动期即使 pending=!!s.cycle 也处于冻结态（零写盘、零下单）；
+  // 若 .upgrading 恰好在 POST /exchange 已发出后到达，inFlightSettlement 保证当前批次完成 ack 写盘、WAL 截断、reconcile 与单腿追平。
+  const isUpgradeFrozen = () => isUpgrading() && !inFlightSettlement;
   const isFlatten = () => Boolean(api.flatten?.());
   const activeLayerCount = () => !s.cycle ? 0 : (s.layersMeta?.length ? s.layersMeta.length : levels(s.cycle).layers);
   const atMaxLayers = () => activeLayerCount() >= cfg.maxLayers;
@@ -378,8 +383,8 @@ export function engine(s: State, api: Driver) {
   }
 
   function save() {
-    // 升级验证冻结期严格零写盘，确保 state.json 与切换前逐字节一致以便无损回滚。
-    if (isUpgrading()) return;
+    // 启动/空闲升级验证冻结期严格零写盘，确保 state.json 与切换前逐字节一致以便无损回滚。
+    if (isUpgradeFrozen()) return;
     // 仅在非停新/非清仓写盘时顺带持久化 EWMA；停新核账期避免无谓覆盖。
     if (!api.pause() && !isFlatten()) {
       const snap = estimator.exportState();
@@ -613,7 +618,7 @@ export function engine(s: State, api: Driver) {
       if (Date.now() - lastRecentActivityAt < 35_000 && prevExternal) external = true;
       resetReconcileBackoff();
     } else {
-      if (isUpgrading()) {
+      if (isUpgradeFrozen()) {
         // 升级冻结态持仓核账：只在深拷贝 intent 上做只读核账，绝不改写内存 state 或写盘 state.json。
         const clonedIntent = structuredClone(cycle.intent);
         let p: Proof;
@@ -1103,7 +1108,7 @@ export function engine(s: State, api: Driver) {
         busy = true;
         try {
           const commitNow = Date.now();
-          if (stopped || fatalError || pending || s.cycle !== startCycle || s.nonce !== startNonce ||
+          if (stopped || fatalError || pending || isUpgrading() || s.cycle !== startCycle || s.nonce !== startNonce ||
               fgEpoch !== startEpoch || !guardOk || expiry <= commitNow + 120_000 ||
               commitNow < Math.max(s.nonce, checked, inspected)) {
             return;
@@ -1255,8 +1260,9 @@ export function engine(s: State, api: Driver) {
     const payload = await api.sign(g);
     const tSign = performance.now();
 
+    const isRescueDispatch = !signal && Boolean(s.cycle?.intent.halt) && inFlightSettlement;
     const now = Date.now();
-    const stillFresh = !stopped && !isUpgrading() && now >= nonce && now - nonce < 1000 &&
+    const stillFresh = !stopped && (isRescueDispatch || !isUpgrading()) && now >= nonce && now - nonce < 1000 &&
       checked > 0 && now - checked <= ACCOUNT_STALE_MS &&
       expiry > now + 60_000 &&
       snapshotAt > 0 && now - snapshotAt <= ACCOUNT_STALE_MS && snapshotAt <= now + 500 &&
@@ -1342,58 +1348,65 @@ export function engine(s: State, api: Driver) {
       estimator.markOrderBook(tick.aAt, tick.bAt);
     }
 
-    // 热路径持久化：优先单次预打开 intent.wal writeSync（~0.04ms），并携带真实开仓 bands 供崩溃恢复。
-    if (api.appendWal) {
-      try {
-        api.appendWal({
-          nonce,
-          action: s.action,
-          side: s.cycle.side,
-          group: g,
-          intent: createdIntent,
-          bands: createdIntent ? s.cycle.bands : undefined,
-          layerMeta,
-          rescue: !signal,
-        });
-      } catch {
-        throw Error('JOURNAL_FAILED');
-      }
-    } else {
-      save();
-    }
-
-    const tWal = performance.now();
-    if (signal) {
-      recordPrep(tDecision - t0, tSign - tDecision, tWal - tSign, tWal - t0);
-    }
-
-    pending = true;
-    awaitingFillCheck = true;
-    fgEpoch++;
-    fundsSeq++;
-    checked = 0;
-    proof = undefined;
-    totals = null;
-    reason = 'checking';
-    if (opening) counts.submitted++;
-
-    // 发出 POST /exchange 后立刻非阻塞刷盘 WAL，绝不阻塞发单前热路径。
-    const exchangeCall = t.exchange(payload, g.seq);
-    void api.syncWalAsync?.();
+    // 写 WAL / POST /exchange 开始后进入在途收敛保护：即使期间出现 .upgrading 也必须完成 ack 写盘、reconcile 与单腿追平。
+    const prevInFlight = inFlightSettlement;
+    inFlightSettlement = true;
     try {
-      const rawReply = await exchangeCall;
-      if (hasOracleReject(rawReply)) {
-        estimator.recordReject(Date.now(), 'oracle');
-        syncCircuitState();
+      // 热路径持久化：优先单次预打开 intent.wal writeSync（~0.04ms），并携带真实开仓 bands 供崩溃恢复。
+      if (api.appendWal) {
+        try {
+          api.appendWal({
+            nonce,
+            action: s.action,
+            side: s.cycle.side,
+            group: g,
+            intent: createdIntent,
+            bands: createdIntent ? s.cycle.bands : undefined,
+            layerMeta,
+            rescue: !signal,
+          });
+        } catch {
+          throw Error('JOURNAL_FAILED');
+        }
+      } else {
+        save();
       }
-      g.ack = receipts(rawReply, g);
-    } catch (err) {
-      setStop(s.stop ?? 'uncertain', codeOf(err));
+
+      const tWal = performance.now();
+      if (signal) {
+        recordPrep(tDecision - t0, tSign - tDecision, tWal - tSign, tWal - t0);
+      }
+
+      pending = true;
+      awaitingFillCheck = true;
+      fgEpoch++;
+      fundsSeq++;
+      checked = 0;
+      proof = undefined;
+      totals = null;
+      reason = 'checking';
+      if (opening) counts.submitted++;
+
+      // 发出 POST /exchange 后立刻非阻塞刷盘 WAL，绝不阻塞发单前热路径。
+      const exchangeCall = t.exchange(payload, g.seq);
+      void api.syncWalAsync?.();
+      try {
+        const rawReply = await exchangeCall;
+        if (hasOracleReject(rawReply)) {
+          estimator.recordReject(Date.now(), 'oracle');
+          syncCircuitState();
+        }
+        g.ack = receipts(rawReply, g);
+      } catch (err) {
+        setStop(s.stop ?? 'uncertain', codeOf(err));
+      }
+      if (uncertain(g)) setStop(s.stop ?? 'uncertain', 'UNCERTAIN_ACK');
+      save();
+      await reconcile();
+      if (!stopped && !paused && !isUpgrading() && !s.stop) void refreshFunds(true).catch(() => {});
+    } finally {
+      inFlightSettlement = prevInFlight;
     }
-    if (uncertain(g)) setStop(s.stop ?? 'uncertain', 'UNCERTAIN_ACK');
-    save();
-    await reconcile();
-    if (!stopped && !paused && !s.stop) void refreshFunds(true).catch(() => {});
   }
 
   // 单次非递归追平执行：优先 <1000ms WS 盘口（零 REST），次选 REST snapshot，最终降级 fromEntryFill 兜底。
@@ -1578,9 +1591,9 @@ export function engine(s: State, api: Driver) {
         await reconcile();
         if (!checked || before !== s.cycle) return;
       }
-      if (isUpgrading()) return;
+      if (isUpgradeFrozen()) return;
       if (s.cycle?.intent.halt) {
-        while (!stopped && !isUpgrading() && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
+        while (!stopped && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
           if (!(await actRescueOnce(lastTick))) break;
         }
         return;
@@ -1652,9 +1665,9 @@ export function engine(s: State, api: Driver) {
         await reconcile();
         if (!checked || before !== s.cycle) return;
       }
-      if (isUpgrading()) return;
+      if (isUpgradeFrozen()) return;
       if (s.cycle?.intent.halt) {
-        while (!stopped && !isUpgrading() && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
+        while (!stopped && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
           if (!(await actRescueOnce(rawTick))) break;
         }
         return;
@@ -1877,9 +1890,17 @@ export function engine(s: State, api: Driver) {
         : 0n;
       const tDecision = performance.now();
       await dispatchBatch(orders, cachedMarkets!, activeSignal, rawTick, t0, tDecision);
-      // 单腿/部分成交在同一次 busy 内立刻非递归追平，消除等待下帧/housekeep 的 1–2s 裸敞口窗口。
-      while (!stopped && !isUpgrading() && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
-        if (!(await actRescueOnce(rawTick))) break;
+      // 单腿/部分成交在同一次 busy 内立刻非递归追平（即使期间 .upgrading 到达也必须先收敛刚产生的单腿敞口）。
+      if (!stopped && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
+        const prevInFlight = inFlightSettlement;
+        inFlightSettlement = true;
+        try {
+          while (!stopped && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
+            if (!(await actRescueOnce(rawTick))) break;
+          }
+        } finally {
+          inFlightSettlement = prevInFlight;
+        }
       }
       if (activeSignal.flatten) {
         if (!s.cycle) {

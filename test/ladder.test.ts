@@ -3672,3 +3672,77 @@ test('r22 /etc/xyz-io-ladder/flatten 安全平仓开关：最高优先级双腿�
   assert.equal(dustOrders[0].size, '0.11', '残层 $2.4 < $10 且下层有仓时应合并全平 0.11 避免 minTradeNtlRejected');
   assert.ok(dustOrders.every(o => o.reduceOnly === true));
 });
+
+test('R3 P0-1 / P1-1 回归：POST /exchange 在途遇 .upgrading 仍完成 ack 落盘、WAL 截断与单腿追平；backgroundTick 提交复检 upgrading', async t => {
+  // 1) P0-1：在 POST /exchange 飞行途中出现 .upgrading 且恰好单腿成交 -> 必须完成 ack 写盘、截断 WAL 并执行 actRescueOnce 收敛单腿敞口
+  const ctx = setup(t);
+  let upgrading = false;
+  const origEx = ctx.api.venue.exchange;
+  let injectedMidFlight = false;
+  ctx.api.venue.exchange = async (payload, seq) => {
+    const res = await origEx(payload, seq);
+    ctx.delay(200);
+    if (!injectedMidFlight) {
+      injectedMidFlight = true;
+      upgrading = true; // 模拟在 POST /exchange 期间更新器写入 .upgrading！
+    }
+    return res;
+  };
+  let curTick: LiveBookTick | null = null;
+  ctx.sim.state.fillPx = (d, buy, limitPx) => {
+    if (!curTick) return limitPx;
+    const bbo = d === 'xyz' ? (buy ? curTick.aAsk0 : curTick.aBid0) : (buy ? curTick.bAsk0 : curTick.bBid0);
+    const lim = Number(limitPx);
+    return String(buy ? Math.min(bbo, lim) : Math.max(bbo, lim));
+  };
+  const app = engine(ctx.log.read(), {
+    ...ctx.api,
+    upgrading: () => upgrading,
+  });
+  const feed = async (bp: number, dt = 1500) => {
+    ctx.delay(dt);
+    curTick = makeBookTick(ctx.now(), bp);
+    await app.step(curTick);
+    return app.view();
+  };
+  for (let i = 0; i < 32; i++) await feed(0, 10_000);
+  // 首笔开仓设单腿成交 mode='one'，飞行中触发 upgrading=true
+  ctx.sim.state.mode = 'one';
+  await feed(-18, 2500);
+  await feed(-18, 600);
+  assert.equal(injectedMidFlight, true);
+  // 单腿敞口必须已在同一步内通过 actRescueOnce 收敛归零，WAL 为空且 stop === null（绝不脏留 WAL 永久锁 uncertain）
+  assert.equal(ctx.sim.positions.xyz, 0n, '在途遇 .upgrading 仍必须完成单腿追平归零');
+  assert.equal(ctx.sim.positions.io, 0n);
+  const diagAfter = diagnoseStore(ctx.sim.dir, 'synthetic');
+  assert.equal(diagAfter.ok, true);
+  assert.equal(diagAfter.stop, null, '在途收敛后绝不可误锁 uncertain');
+  assert.equal(diagAfter.wal.sizeBytes, 0, 'ack 写盘后 WAL 必须已截断清空');
+
+  // 2) P1-1：backgroundTick 在锁外 inspect 期间出现 .upgrading -> 临界区必须放弃提交，对 state.json 零写盘
+  const bgCtx = setup(t);
+  await bgCtx.warm();
+  assert.equal((await bgCtx.open(-18)).layers, 1);
+  let bgUpgrading = false;
+  const bgApp = engine(bgCtx.log.read(), {
+    ...bgCtx.api,
+    upgrading: () => bgUpgrading,
+  });
+  await bgApp.housekeep();
+  const statePath = join(bgCtx.sim.dir, 'state.json');
+  const bytesBefore = readFileSync(statePath);
+  bgCtx.delay(15_000);
+  const origBgInfo = bgCtx.api.venue.info;
+  let flipped = false;
+  bgCtx.api.venue.info = async q => {
+    const out = await origBgInfo(q);
+    if (q.type === 'clearinghouseState' && !flipped) {
+      flipped = true;
+      bgUpgrading = true; // 锁外 inspect 返回期间 .upgrading 到达
+    }
+    return out;
+  };
+  await bgApp.backgroundTick();
+  assert.equal(flipped, true);
+  assert.deepEqual(readFileSync(statePath), bytesBefore, 'backgroundTick 提交临界区发现 upgrading 必须放弃写盘');
+});

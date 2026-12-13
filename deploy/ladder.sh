@@ -133,8 +133,8 @@ LockPersonality=yes
 StateDirectory=xyz-io-ladder-updater
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/xyz-io-ladder-updater
-ExecStart=/usr/bin/flock -n /run/xyz-io-ladder.install.lock $node $updater/ladder-update.ts
-TimeoutStartSec=240
+ExecStart=/usr/bin/flock -E 0 -n /run/xyz-io-ladder.install.lock $node $updater/ladder-update.ts
+TimeoutStartSec=360
 UMask=0077
 LimitCORE=0
 NoNewPrivileges=yes
@@ -179,7 +179,7 @@ run_ladder_tool() {
 }
 put_root_file() {
   local src=$1 dst=$2 next
-  if [[ ! -f $dst || -L $dst ]] || ! cmp -s "$src" "$dst"; then
+  if [[ ! -f $dst || -L $dst || $(stat -c '%u:%a' "$dst") != 0:644 ]] || ! cmp -s "$src" "$dst"; then
     next=$(mktemp "$dst.XXXXXXXX")
     install -m 644 "$src" "$next"
     mv -fT "$next" "$dst"
@@ -188,11 +188,14 @@ put_root_file() {
   return 1
 }
 install_updater() {
-  local unit_changed=0
+  local unit_changed=0 upd_state_dir=/var/lib/xyz-io-ladder-updater
   if [[ -e $updater || -L $updater ]]; then
     [[ -d $updater && ! -L $updater && $(stat -c %u:%a "$updater") == 0:755 ]] || fail '自动更新器目录无效'
   else
     install -d -m 755 "$updater"
+  fi
+  if [[ -e $upd_state_dir || -L $upd_state_dir ]]; then
+    [[ -d $upd_state_dir && ! -L $upd_state_dir && $(stat -c %u:%a "$upd_state_dir") == 0:700 ]] || fail '自动更新器状态目录无效'
   fi
   put_root_file "$work/updater/ladder-update.ts" "$updater/ladder-update.ts" || true
   if put_root_file "$work/updater/update.service" "$update_service"; then unit_changed=1; fi
@@ -202,7 +205,7 @@ install_updater() {
   fi
   env -i PATH="$PATH" "$node" "$updater/ladder-update.ts" --init-state \
     --version "$LADDER_VERSION" --app-dir "$app" --lab-dir "$lab" \
-    --updater-state-dir /var/lib/xyz-io-ladder-updater >/dev/null
+    --updater-state-dir "$upd_state_dir" >/dev/null
   systemctl is-enabled --quiet "$update_timer" || systemctl enable "$update_timer" >/dev/null
   systemctl is-active --quiet "$update_timer" || systemctl start "$update_timer"
 }
@@ -242,7 +245,7 @@ if [[ $mode == --diagnose ]]; then
   fi
   if [[ -f $conf/agent && ! -L $conf/agent && -f $state/state.json && ! -L $state/state.json ]] && id -u xyz-io-ladder >/dev/null 2>&1; then
     unpack_work
-    diag_out=$(run_ladder_tool xyz-io-ladder-diagnose --diagnose false) || fail '无法读取账本诊断'
+    diag_out=$(run_ladder_tool "xyz-io-ladder-diagnose-$$" --diagnose false) || fail '无法读取账本诊断'
     [[ $diag_out != *'0x'* ]] || fail '诊断输出异常'
     printf 'store_diagnosis=%s\n' "$diag_out"
   else
@@ -274,7 +277,7 @@ if [[ $mode == --recover-uncertain ]]; then
      -f $state/state.json && ! -L $state/state.json && $(stat -c %U:%a "$state/state.json") == xyz-io-ladder:600 ]] ||
     fail '没有有效的既有账本'
   unpack_work
-  rec_out=$(run_ladder_tool xyz-io-ladder-recover --clear-uncertain true) || fail '不满足受控解除条件，保留原有停新与账本'
+  rec_out=$(run_ladder_tool "xyz-io-ladder-recover-$$" --clear-uncertain true) || fail '不满足受控解除条件，保留原有停新与账本'
   printf '已解除 stop=uncertain：%s\n' "$rec_out"
   if [[ -e $conf/paused || -L $conf/paused ]]; then
     printf '保留原有手动停新标记 /etc/xyz-io-ladder/paused。\n'
@@ -351,7 +354,7 @@ if $new; then
       fail '账本已存在，不重置授权'
     env -i PATH="$PATH" "$node" "$app/ladder/signer.ts" --create >"$conf/public"
   fi
-  systemd-run --quiet --wait --collect --unit=xyz-io-ladder-enroll -p User=xyz-io-ladder -p Group=xyz-io-ladder \
+  systemd-run --quiet --wait --collect --unit="xyz-io-ladder-enroll-$$" -p User=xyz-io-ladder -p Group=xyz-io-ladder \
     -p StateDirectory=xyz-io-ladder -p StateDirectoryMode=0700 -p ProtectSystem=strict -p PrivateNetwork=yes \
     -p NoNewPrivileges=yes -p LimitCORE=0 -p UMask=0077 -p "EnvironmentFile=$accounts" -p "LoadCredential=agent:$conf/agent" \
     "$node" "$app/ladder/run.ts" --enroll

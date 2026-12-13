@@ -286,7 +286,7 @@ async function run() {
     background: true,
     log: line => console.error(line),
     pause: () => pausedCache,
-    upgrading: () => upgradingCache,
+    upgrading: () => checkUpgrading(),
     flatten: () => flattenCache,
     valid: tick => tickEpochs.get(tick) === streamEpoch,
     hasNewerTick: () => queuedTick !== null,

@@ -179,7 +179,7 @@ function makeSwitchHarness(opts: {
     swapInCandidate: () => {
       swapped = true;
       events.push('swapInCandidate');
-      return { ok: true, backupPath: '/opt/xyz-io-ladder.r20' };
+      return { ok: true, swapped: true, backupPath: '/opt/xyz-io-ladder.r20' };
     },
     startService: () => {
       events.push('startService');
@@ -482,4 +482,66 @@ test('updateCycle 自动通道演进：防降级、纯采集升级免重启、�
   const nextTick = await runWith(ch25Broken, async () => { throw Error('故障版不得再次拉起'); });
   assert.equal(nextTick.status, 'ignored');
   assert.equal(nextTick.version, 24);
+});
+
+test('R3 P0-2 / P0-3 回归：换目录后 unit 安装失败必须走 rollback、SIGTERM 中断分阶段恢复、悬空 .upgrading 绝不短路 unchanged', async () => {
+  // 1) P0-2：swapInCandidate 已切入新版目录但 install/daemon-reload 失败 -> 必须 rollback（写 paused、还原备份），绝不删 .upgrading 直接起新版
+  const hSwapErr = makeSwitchHarness();
+  let rollbackCalled = false;
+  hSwapErr.ops.swapInCandidate = () => ({ ok: false, swapped: true, backupPath: '/opt/xyz-io-ladder.r20', serviceChanged: true, reason: 'SERVICE_INSTALL_FAILED' });
+  const origRestore = hSwapErr.ops.restoreFromBackup;
+  hSwapErr.ops.restoreFromBackup = (b, c, sc) => { rollbackCalled = true; assert.equal(sc, true); return origRestore(b, c, sc); };
+  const rSwapErr = await switchLadder(hSwapErr.ops, {
+    mode: 'manual', candidateDir: '/tmp/c', priorPolicy: 'carry-v2', allowHolding: true, waitAttempts: 2, waitIntervalMs: 1,
+  });
+  assert.deepEqual(rSwapErr, { outcome: 'rolled-back', reason: 'SERVICE_INSTALL_FAILED', rollbackHealthy: true });
+  assert.equal(rollbackCalled, true);
+  assert.equal(hSwapErr.state().adminPaused, true);
+  assert.equal(hSwapErr.events.includes('clearNewUpgrading'), false);
+
+  // 2) P0-3a：停机前（paused-old）收到 SIGTERM/Abort -> 清理旧 .upgrading，返回 deferred，绝不写 admin paused
+  const acPre = new AbortController();
+  const hPreAbort = makeSwitchHarness({ pausedReport: null });
+  hPreAbort.ops.sleep = async () => { acPre.abort(); };
+  const rPreAbort = await switchLadder(hPreAbort.ops, {
+    mode: 'auto', candidateDir: '/tmp/c', priorPolicy: 'carry-v2', allowHolding: true, waitAttempts: 5, waitIntervalMs: 10, signal: acPre.signal,
+  });
+  assert.deepEqual(rPreAbort, { outcome: 'deferred', reason: 'INTERRUPTED_PRE_STOP' });
+  assert.equal(hPreAbort.state().oldUpgrading, false);
+  assert.equal(hPreAbort.state().adminPaused, false);
+
+  // 3) P0-3b：换目录启动新版验证期收到 SIGTERM/Abort -> 触发完整自动回滚并核实旧版恢复
+  const acPost = new AbortController();
+  const hPostAbort = makeSwitchHarness({ afterReport: null });
+  const origSleep = hPostAbort.ops.sleep;
+  hPostAbort.ops.sleep = async (ms, sig) => {
+    if (hPostAbort.state().swapped) acPost.abort();
+    await origSleep(ms, sig);
+  };
+  const rPostAbort = await switchLadder(hPostAbort.ops, {
+    mode: 'auto', candidateDir: '/tmp/c', priorPolicy: 'carry-v2', allowHolding: true, waitAttempts: 5, waitIntervalMs: 10, signal: acPost.signal,
+  });
+  assert.deepEqual(rPostAbort, { outcome: 'rolled-back', reason: 'INTERRUPTED_AFTER_SWAP', rollbackHealthy: true });
+  assert.equal(hPostAbort.state().swapped, false);
+  assert.equal(hPostAbort.state().adminPaused, true);
+
+  // 4) P0-3c：appDir 存在悬空 .upgrading 时，updateCycle 即使 treeHash 相同也绝不可走 unchanged 短路推进 highest
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const ch23 = makeDualChannel(23, COMMIT_B, privateKey, { collectorTag: 'c22', ladderTag: 'l22' });
+  let st: UpdaterState = { highest: 22, activeVersion: 22, activeCommit: COMMIT_A };
+  const resDangling = await updateCycle({
+    key: publicKey,
+    now: () => 1_800_000_900_000,
+    get: async () => JSON.stringify(ch23.envelope),
+    readState: () => ({ ...st }),
+    writeState: s => { st = s; },
+    currentTreeHash: () => treeHashFromSources(ch23.ladderSources),
+    hasUpgradingMarker: () => true,
+    stageCandidate: () => '/tmp/stage',
+    cleanupStage: () => {},
+    runSwitch: async () => { throw Error('不应进入 switch'); },
+  });
+  assert.equal(resDangling.status, 'deferred');
+  assert.equal(resDangling.reason, 'DANGLING_UPGRADING_MARKER');
+  assert.equal(st.highest, 22, '存在悬空 .upgrading 时绝不可推进 highest');
 });
