@@ -10,7 +10,7 @@ import { startStream } from '../src/reference-stream.ts';
 import type { LiveBookTick } from '../src/reference-types.ts';
 import { engine } from './engine.ts';
 import { createSignerSupervisor } from './signer.ts';
-import { clearUncertain, diagnoseStore, digest, journal } from './store.ts';
+import { clearUncertain, diagnoseStore, digest, journal, resetLossEpoch } from './store.ts';
 
 const signer = fileURLToPath(new URL('./signer.ts', import.meta.url));
 const syncOpts = { encoding: 'utf8' as const, timeout: 1500, maxBuffer: 8192, stdio: ['ignore', 'pipe', 'ignore'] as ('ignore' | 'pipe')[] };
@@ -210,6 +210,12 @@ async function run() {
     process.stdout.write(JSON.stringify(cleared) + '\n');
     return;
   }
+  if (mode === '--reset-loss-epoch') {
+    check(process.env.STATE_DIRECTORY === '/var/lib/xyz-io-ladder', 'EXPLICIT_MODE');
+    const reset = resetLossEpoch(process.env.STATE_DIRECTORY!, identity, line => console.error(line));
+    process.stdout.write(JSON.stringify(reset) + '\n');
+    return;
+  }
 
   const store = journal(process.env.STATE_DIRECTORY!, identity, { log: line => console.error(line) });
   if (mode === '--enroll') {
@@ -256,6 +262,7 @@ async function run() {
     log: line => console.error(line),
     pause: () => pausedCache,
     valid: tick => tickEpochs.get(tick) === streamEpoch,
+    hasNewerTick: () => queuedTick !== null,
     venue: { ...net, feed: { ready: () => false, book: () => undefined, pushes: [], polluted: () => false } },
     verify: async () => {
       try {

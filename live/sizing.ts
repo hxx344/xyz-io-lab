@@ -135,27 +135,41 @@ export function planEntry(input: {
   return { orders, cap: formatUnits(cap), estimatedLoss: formatUnits(loss) };
 }
 
-export function planExit(dex: Dex, market: Market, book: Book, now: number, signedQty: string, attempt: number): Planned {
+export function planExit(dex: Dex, market: Market, book: Book, now: number, signedQty: string, attempt: number, slipBpsOverride?: bigint): Planned {
   if (dex !== 'xyz' && dex !== 'io') throw new Error('INVALID_MARKET');
-  if (!Number.isInteger(attempt) || attempt < 0 || attempt >= EXIT_BPS.length) throw new Error('INVALID_ATTEMPT');
+  let slipBps: bigint;
+  if (slipBpsOverride !== undefined) {
+    if (typeof slipBpsOverride !== 'bigint' || slipBpsOverride < 0n || slipBpsOverride > 200n) throw new Error('INVALID_ATTEMPT');
+    slipBps = slipBpsOverride;
+  } else {
+    if (!Number.isInteger(attempt) || attempt < 0 || attempt >= EXIT_BPS.length) throw new Error('INVALID_ATTEMPT');
+    slipBps = EXIT_BPS[attempt];
+  }
   const step = lot(market);
   const signed = parseUnits(signedQty);
   const buy = signed < 0n;
   const qty = (buy ? -signed : signed) / step * step;
   if (qty === 0n) throw new Error('INVALID_POSITION');
   const { bid, ask } = quotes(book, now);
-  const price = limit(buy ? ask : bid, market, buy, EXIT_BPS[attempt]);
+  const price = limit(buy ? ask : bid, market, buy, slipBps);
   return { dex, asset: market.asset, buy, size: formatUnits(qty), price: formatUnits(price), reduceOnly: true };
 }
 
 // 确认仓位属于本轮、但两种盘口都失效时，按本轮实际成交价发只减仓 IOC。
 // 不把成交价冒充盘口，最大偏移与普通减险共用上限，禁止扩大净仓。
-export function fromEntryFill(dex: Dex, market: Market, price: string, signedQty: string, attempt: number): Planned {
-  if (!Number.isInteger(attempt) || attempt < 0 || attempt >= EXIT_BPS.length) throw new Error('INVALID_ATTEMPT');
+export function fromEntryFill(dex: Dex, market: Market, price: string, signedQty: string, attempt: number, slipBpsOverride?: bigint): Planned {
+  let slipBps: bigint;
+  if (slipBpsOverride !== undefined) {
+    if (typeof slipBpsOverride !== 'bigint' || slipBpsOverride < 0n || slipBpsOverride > 200n) throw new Error('INVALID_ATTEMPT');
+    slipBps = slipBpsOverride;
+  } else {
+    if (!Number.isInteger(attempt) || attempt < 0 || attempt >= EXIT_BPS.length) throw new Error('INVALID_ATTEMPT');
+    slipBps = EXIT_BPS[attempt];
+  }
   const anchor = parseUnits(price), signed = parseUnits(signedQty);
   const step = lot(market), buy = signed < 0n;
   const qty = (buy ? -signed : signed) / step * step;
   if (anchor <= 0n || !qty) throw new Error('INVALID_POSITION');
-  const px = limit(anchor, market, buy, EXIT_BPS[attempt]);
+  const px = limit(anchor, market, buy, slipBps);
   return { dex, asset: market.asset, buy, price: formatUnits(px), size: formatUnits(qty), reduceOnly: true };
 }

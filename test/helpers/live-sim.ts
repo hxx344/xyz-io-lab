@@ -43,6 +43,11 @@ export function simulator(t: TestContext, opts?: { realClock?: boolean }) {
     mode: 'both' as Outcome, loseAck: false, noPush: false, unknown: false, loss: false, open: false,
     low: false, stale: false, late: 0, auth: true, leverage: 1, cap: 950, wrongCoin: false, fundingFail: false,
     settings: {} as Partial<Record<Dex, Setting>>,
+    growth: { xyz: true, io: true } as Record<Dex, boolean>,
+    contextFail: false,
+    marginMode: {} as Partial<Record<Dex, string>>,
+    fundingRate: { xyz: '0', io: '0' } as Record<Dex, string>,
+    fillPx: undefined as undefined | ((d: Dex, buy: boolean, limitPx: string) => string),
     canceled: false, delayLedger: false, beforeHistory: false,
   };
   const setting = (d: Dex): Setting => state.settings[d] ?? { type: 'cross', value: state.leverage };
@@ -67,6 +72,23 @@ export function simulator(t: TestContext, opts?: { realClock?: boolean }) {
       case 'perpDexs': return [null, { name: 'other' }, { name: 'io' }, { name: 'xyz' }];
       case 'meta': return { collateralToken: 0, universe: [{ name: d + ':OTHER', isDelisted: true },
         { name: state.wrongCoin ? 'NVDA' : coin(d), szDecimals: 3 }] };
+      case 'metaAndAssetCtxs': {
+        if (state.contextFail) throw Error('offline');
+        const gm = state.growth[d] ? 'enabled' : 'disabled';
+        const mm = state.marginMode[d];
+        return [
+          {
+            universe: [
+              { name: d + ':OTHER', isDelisted: true },
+              { name: state.wrongCoin ? 'NVDA' : coin(d), szDecimals: 3, growthMode: gm, ...(mm ? { marginMode: mm } : {}) },
+            ],
+          },
+          [
+            { markPx: '1', oraclePx: '1', funding: '0' },
+            { markPx: '120.5', oraclePx: '120.5', funding: state.fundingRate[d] },
+          ],
+        ];
+      }
       case 'userRole': return req.user === user ? { role:'user' } : { role: 'agent', data: { user: state.auth ? user : '0x' + '3'.repeat(40) } };
       case 'extraAgents': return [{ address: agent, validUntil: Date.now() + 600000 }];
       case 'userAbstraction': return 'unifiedAccount';
@@ -141,10 +163,11 @@ export function simulator(t: TestContext, opts?: { realClock?: boolean }) {
       });
       if (rest) return { resting: { oid } };
       if (reject) return { error: 'no liquidity' };
-      const entryPx = parseUnits(fills.find(f => f.coin === coin(d))?.px ?? o.p);
-      const pnl = (parseUnits(o.p) - entryPx) * (o.b ? -qty : qty) / 100_000_000n;
+      const px = state.fillPx ? state.fillPx(d, o.b, o.p) : o.p;
+      const entryPx = parseUnits(fills.find(f => f.coin === coin(d))?.px ?? px);
+      const pnl = (parseUnits(px) - entryPx) * (o.b ? -qty : qty) / 100_000_000n;
       const f: Fill = { oid, tid: 1000 + oid, time: at, coin: coin(d), side: o.b ? 'B' : 'A',
-        sz: formatUnits(qty), px: o.p, fee: state.loss ? '0.6' : '0.002',
+        sz: formatUnits(qty), px, fee: state.loss ? '0.6' : '0.002',
         startPosition: formatUnits(positions[d]), closedPnl: o.r ? formatUnits(pnl) : '0' };
       positions[d] += o.b ? qty : -qty;
       fills.push(f);

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { both, check, coin, decimal, dexes, integer, list, record,
   type Ack, type BookStamp, type Fill, type Group, type Intent, type Item, type Trace } from './common.ts';
 import type { Transport } from './network.ts';
-import { parseUnits, type Dex } from './sizing.ts';
+import { formatUnits, parseUnits, type Dex } from './sizing.ts';
 import { fill, positions } from './venue.ts';
 
 export function receipts(raw: unknown, g: Group): Ack[] {
@@ -44,7 +44,10 @@ const states = new Set([
   'openInterestIncreaseRejected', 'insufficientSpotBalanceRejected', 'oracleRejected', 'perpMaxPositionRejected',
 ]);
 type Status = { oid: number; terminal: boolean; canceled: boolean; qty: bigint; at: number; placed: number };
-type Order = { g: Group; o: Item; a?: Ack; status?: Status; stamp?: BookStamp; oid?: number; rows: Fill[] };
+type Order = {
+  g: Group; o: Item; a?: Ack; status?: Status; stamp?: BookStamp; oid?: number; rows: Fill[];
+  unknownOid?: boolean; provenZeroRejected?: boolean; fromCache?: boolean;
+};
 export function orderStatus(raw: unknown, o: Item, g: Group): Status | undefined {
   const r = record(raw);
   if (r.status === 'unknownOid') return;
@@ -114,10 +117,28 @@ function totalForLeg(dex: Dex, orders: Order[], trace: Trace) {
   // 每笔买卖金额保留 16 位。只有已完全平仓才把全部价差作为已实现收益。
   const cash = value / 100_000_000n;
   const error = cash - closed;
-  const tolerance = BigInt(entryFills + exitFills) * 100n;
+  const baseTolerance = BigInt(entryFills + exitFills) * 100n;
+  const tolerance = baseTolerance > 500n ? baseTolerance : 500n;
   return { net, at, ready, complete, fee, entryFills, exitFills, entryValue, anchor, allEntriesFull,
     ackMismatch, fillLag,
     pnl: net === 0n ? cash : closed, accounting: net === 0n && error <= tolerance && error >= -tolerance };
+}
+
+function validCachedTerminal(entry: unknown): Status | null {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  const c = entry as Record<string, unknown>;
+  if (c.terminal !== true || typeof c.canceled !== 'boolean') return null;
+  if (typeof c.oid !== 'number' || !Number.isSafeInteger(c.oid) || c.oid < 1) return null;
+  if (typeof c.at !== 'number' || !Number.isSafeInteger(c.at) || c.at < 1) return null;
+  if (typeof c.placed !== 'number' || !Number.isSafeInteger(c.placed) || c.placed < 1 || c.at < c.placed) return null;
+  if (typeof c.qty !== 'string') return null;
+  try {
+    const qty = parseUnits(c.qty);
+    if (qty < 0n) return null;
+    return { oid: c.oid, terminal: true, canceled: c.canceled, qty, at: c.at, placed: c.placed };
+  } catch {
+    return null;
+  }
 }
 
 export async function inspect(s: Intent, t: Transport, user: string, trace: Trace) {
@@ -132,9 +153,32 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
   const markTransient = (code: string) => { if (!transientIssue) transientIssue = code; };
   await Promise.all(orders.map(async order => {
     const { o, g, a } = order;
+    const cached = validCachedTerminal(s.terminalOrders?.[o.cloid]);
+    if (cached && cached.qty <= parseUnits(o.size)) {
+      order.stamp = trace.stamp();
+      try {
+        check(!a?.oid || a.oid === cached.oid, 'ACK_CONFLICT');
+        order.status = cached;
+        order.oid = cached.oid;
+        order.fromCache = true;
+        const prev = seen.get(order.oid);
+        if (prev) {
+          unsafe[prev.o.dex] = unsafe[o.dex] = true;
+          markHard('DUPLICATE_OID');
+        } else seen.set(order.oid, order);
+        return;
+      } catch (err) {
+        s.conflicts[o.dex] = unsafe[o.dex] = true;
+        markHard(err instanceof Error && /^[A-Z][A-Z_]{1,50}$/.test(err.message) ? err.message : 'ORDER_CONFLICT');
+        return;
+      }
+    }
     const raw = await t.info({ type: 'orderStatus', user, oid: o.cloid }).catch(() => null);
     order.stamp = trace.stamp();
     try {
+      const isUnknownOid = raw !== null && typeof raw === 'object' && !Array.isArray(raw) &&
+        (raw as Record<string, unknown>).status === 'unknownOid';
+      if (isUnknownOid) order.unknownOid = true;
       const status = raw === null ? undefined : orderStatus(raw, o, g);
       if (status && !status.terminal) active.add(g);
       check(!status || !a?.oid || a.oid === status.oid, 'ACK_CONFLICT');
@@ -155,12 +199,41 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
     }
   }));
 
-  const raw = list(await t.info({ type: 'userFillsByTime', user, startTime: s.at - 3000, aggregateByTime: false }));
-  check(raw.length < 2000, 'FILLS_TRUNCATED');
+  // 边界重读分页：跨页同毫秒重复项在进入 DUPLICATE_TRADE 前先按 (coin/oid/tid) 去重，单页满 2000 且游标未前进立即抛 FILLS_TRUNCATED 防死循环。
+  const raw: Record<string, unknown>[] = [];
+  const priorPageKeys = new Map<string, string>();
+  let fillStart = Math.max(0, s.at - 3000);
+  for (let page = 0; page < 8; page++) {
+    const batch = list(await t.info({ type: 'userFillsByTime', user, startTime: fillStart, aggregateByTime: false }));
+    const pageKeys = new Map<string, string>();
+    let newest = fillStart;
+    for (const value of batch) {
+      const item = record(value);
+      check(typeof item.coin === 'string', 'MALFORMED_HISTORY');
+      const tMs = typeof item.time === 'number' && Number.isSafeInteger(item.time) ? item.time : -1;
+      if (tMs > newest) newest = tMs;
+      const hasId = typeof item.oid === 'number' && Number.isSafeInteger(item.oid) &&
+        typeof item.tid === 'number' && Number.isSafeInteger(item.tid);
+      if (hasId) {
+        const k = `${item.coin}/${item.oid}/${item.tid}`;
+        const serialized = JSON.stringify(item);
+        const prev = priorPageKeys.get(k);
+        if (prev !== undefined && prev === serialized) continue;
+        if (!pageKeys.has(k)) pageKeys.set(k, serialized);
+      }
+      raw.push(item);
+    }
+    for (const [k, v] of pageKeys) if (!priorPageKeys.has(k)) priorPageKeys.set(k, v);
+    if (batch.length < 2000) break;
+    if (newest <= fillStart || page >= 7) {
+      unsafe.xyz = unsafe.io = true;
+      markHard('FILLS_TRUNCATED');
+      break;
+    }
+    fillStart = newest;
+  }
   const fills = new Map<string, Fill>();
-  for (const value of raw) {
-    const item = record(value);
-    check(typeof item.coin === 'string', 'MALFORMED_HISTORY');
+  for (const item of raw) {
     const d = dexes.find(k => coin(k) === item.coin);
     if (!d) continue;
     try {
@@ -187,6 +260,17 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
     } catch (err) {
       s.conflicts[d] = unsafe[d] = true;
       markHard(err instanceof Error && /^[A-Z][A-Z_]{1,50}$/.test(err.message) ? err.message : 'FILL_CONFLICT');
+    }
+  }
+  // 命中 terminalOrders 缓存后必须复验逐笔成交总量一致；不符则立即失效该缓存并标记 FILL_LAG 等待重查。
+  for (const order of orders) {
+    if (!order.fromCache || !order.status) continue;
+    const fillSum = order.rows.reduce((sum, f) => sum + parseUnits(f.sz), 0n);
+    if (fillSum !== order.status.qty) {
+      if (s.terminalOrders) delete s.terminalOrders[order.o.cloid];
+      order.status = undefined;
+      order.fromCache = false;
+      markTransient('FILL_LAG');
     }
   }
   for (const d of dexes) {
@@ -266,8 +350,41 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
       && !current[r.o.dex].unavailable && current[r.o.dex].time >= r.status.at
       && !current[r.o.dex].open.includes(r.o.cloid))) trace.once('cancelConfirmed', c.seq);
   }
+  // 6 条件合成证明：明确拒单且交易所返回 unknownOid、过有效期+5s后持仓吻合无挂单无成交，标记 provenZeroRejected（严禁伪造 oid:0）。
+  const proofNow = Date.now();
+  for (const order of orders) {
+    if (order.status) continue;
+    const d = order.o.dex, pos = current[d];
+    if (order.unknownOid === true && order.rows.length === 0 && order.a?.state === 'rejected' &&
+        !unsafe[d] && !inconsistentPush && !pos.unavailable &&
+        proofNow >= order.g.expiresAfter + 5_000 &&
+        pos.time >= Math.max(order.g.nonce + 500, order.g.expiresAfter) &&
+        pos.open.length === 0 && net[d] === pos.qty) {
+      order.provenZeroRejected = true;
+    }
+  }
+  // 缓存已核实的真实终态订单（oid >= 1），后续 reconcile 跳过重复 orderStatus REST 查询。
+  for (const order of orders) {
+    if (order.fromCache || !order.status?.terminal || order.status.oid < 1) continue;
+    const d = order.o.dex, pos = current[d];
+    if (unsafe[d] || pos.unavailable || pos.time < order.status.at) continue;
+    const fillSum = order.rows.reduce((sum, f) => sum + parseUnits(f.sz), 0n);
+    if (fillSum !== order.status.qty) continue;
+    if (order.a?.state === 'fill' && parseUnits(order.a.size!) !== fillSum) continue;
+    if (order.a?.state === 'rejected' && fillSum !== 0n) continue;
+    s.terminalOrders ??= {};
+    s.terminalOrders[order.o.cloid] = {
+      oid: order.status.oid,
+      terminal: true,
+      canceled: order.status.canceled,
+      qty: formatUnits(order.status.qty),
+      at: order.status.at,
+      placed: order.status.placed,
+    };
+  }
   const ok = (d: Dex) => !unsafe[d] && leg[d].ready;
-  const allTerminal = dexes.every(d => leg[d].complete);
+  const legComplete = (d: Dex) => orders.filter(v => v.o.dex === d).every(v => Boolean(v.status?.terminal || v.provenZeroRejected));
+  const allTerminal = dexes.every(legComplete);
   const proven = groups.length > 0 && dexes.every(ok) && !inconsistentPush && allTerminal;
   const flat = proven && dexes.every(d => net[d] === 0n);
   const toReduce = dexes.filter(d => ok(d) && net[d] !== 0n);
@@ -280,7 +397,7 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
     overCap: dexes.some(d => leg[d].entryValue > parseUnits(s.cap) * 100_000_000n),
     anchors: both(d => leg[d].anchor), received, allTerminal, unsafe,
     fills: fills.size, pushes: pushes.size, entryFills, exitFills,
-    evidence: { current, unsafe, orders: orders.map(({o, status, rows}) => ({dex:o.dex,cloid:o.cloid,status,rows})) },
+    evidence: { current, unsafe, orders: orders.map(({o, status, rows, provenZeroRejected}) => ({dex:o.dex,cloid:o.cloid,status,rows,provenZeroRejected})) },
     proven, flat, active, toReduce, allEntriesFull: dexes.every(d => leg[d].allEntriesFull), inconsistentPush,
     hardConflict, issue };
 }

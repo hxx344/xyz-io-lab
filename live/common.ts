@@ -75,10 +75,20 @@ export class Trace {
     if (!this.marks.some(m => m.name === name && m.seq === seq && m.dex === dex)) this.mark(name, seq, dex, source, stamp);
   }
 }
+export type TerminalOrderCache = {
+  oid: number;
+  terminal: true;
+  canceled: boolean;
+  qty: string;
+  at: number;
+  placed: number;
+};
 export type Intent = {
   version: 1; identity: string; markets: Pair<Market>; at: number; cap: string; estimatedLoss: string;
   groups: Group[]; attempts: Pair<number>; halt: boolean; done: boolean;
   observed: Pair<Record<string, string>>; conflicts: Pair<boolean>;
+  resolvedPartialSeqs?: number[];
+  terminalOrders?: Record<string, TerminalOrderCache>;
 };
 export type Info = (body: Record<string, unknown>) => Promise<unknown>;
 export type Exchange = (payload: object, seq: number) => Promise<unknown>;

@@ -8,12 +8,13 @@ import {
   carryV2BookMetrics, carryV2Config, createCarryV2Estimator, type Bands,
 } from '../src/reference-replay.ts';
 import type { CarryV2Config, CarryV2Decision, LiveBookTick, PairContext } from '../src/reference-types.ts';
-import { accountTotals, amounts, cash, settle, type Totals } from './accounting.ts';
+import { accountTotals, amounts, cash, settleDetailed, type DetailedSettlement, type Totals } from './accounting.ts';
 import {
-  decideCarryV2, eligibleTick, LADDER_CARRY_V2_CONFIG, levels, MAX_CYCLE_CAP_USD, orderBuyFirst, prepare, tickToBooks,
-  type Signal,
+  computeUnrealizedUsd, decideCarryV2, eligibleTick, IO_LIMIT_BPS, LADDER_CARRY_V2_CONFIG, levels,
+  MAX_CYCLE_CAP_USD, MAX_LAYER_NOTIONAL, MAX_RESCUES, opposite, orderBuyFirst, planImbalanceRescue, prepare,
+  reconcileLayersToHedgedQty, tickToBooks, XYZ_LIMIT_BPS, type Signal,
 } from './strategy.ts';
-import type { LayerMeta, State, WalEntry } from './store.ts';
+import { DEFAULT_CASH_STOP_UNITS, periodCash, type LayerMeta, type State, type WalEntry } from './store.ts';
 
 export interface Driver {
   user: string;
@@ -28,7 +29,11 @@ export interface Driver {
   preopenWal?: () => void;
   pause: () => boolean;
   valid: (tick: LiveBookTick) => boolean;
+  hasNewerTick?: (tick: LiveBookTick) => boolean;
   config?: Partial<CarryV2Config>;
+  cashStopUsd?: number;
+  mtmSoftStopUsd?: number;
+  mtmHardStopUsd?: number;
   background?: boolean;
   onFatal?: (err: Error) => void;
   log?: (line: string) => void;
@@ -44,7 +49,6 @@ export type PrepMetrics = {
   count: number;
 };
 
-const stopLine = -parseUnits('1');
 const MAX_CYCLE_CAP_UNITS = BigInt(MAX_CYCLE_CAP_USD) * 10n ** 16n;
 const HOUR = 3_600_000;
 const VERIFY_REFRESH_MS = 180_000;
@@ -62,7 +66,7 @@ const POS_BUDGET_RESERVE = 280;
 const ACCOUNT_DUE_MS = Math.floor(ACCOUNT_REFRESH_MS * 0.85);
 const RECONCILE_BACKOFF_MS = [1000, 2000, 4000, 8000] as const;
 const VERIFY_BACKOFF_MS = [1000, 2000, 4000, 8000, 15_000] as const;
-const RESCUE_BACKOFF_MS = [1000, 2000, 4000] as const;
+const RESCUE_BACKOFF_MS = [200, 500, 1000, 2000] as const;
 const CLOCK_ROLLBACK_GRACE_MS = 10_000;
 const LOGGED_REASONS = new Set(['blocked', 'network', 'unknown', 'external', 'settlement', 'authorization', 'quota', 'circuit', 'liqguard']);
 const STALE_ERROR_CODES = new Set(['STALE_BOOK', 'MOVED', 'INSUFFICIENT_DEPTH', 'BOOK_SKEW', 'UNMARKETABLE_LIMIT', 'INVALID_BOOK']);
@@ -116,14 +120,68 @@ function activeLifoNotional(groups: readonly Group[], evidenceOrders: Proof['evi
   return stack.reduce((acc, item) => ({ xyz: acc.xyz + item.xyz, io: acc.io + item.io }), { xyz: 0n, io: 0n });
 }
 
+// 从已核实成交明细计算精确成交 VWAP（避免 BigInt 截断与 Number 精度溢出）。
+function fillVwapOf(rows: Proof['evidence']['orders'][number]['rows']) {
+  let qtyUnits = 0n, valUnits = 0n;
+  for (const f of rows) {
+    const q = parseUnits(f.sz), p = parseUnits(f.px);
+    qtyUnits += q;
+    valUnits += q * p;
+  }
+  if (qtyUnits <= 0n) return null;
+  const whole = valUnits / qtyUnits;
+  const rem = valUnits % qtyUnits;
+  return { qtyUnits, px: (Number(whole) + Number(rem) / Number(qtyUnits)) / 1e8 };
+}
+
+// 用实际成交 VWAP 回填 layersMeta，消除发单前 BBO 参考价与真实成交价之间的滑点偏差。
+function reconcileLayersMetaFromProof(meta: LayerMeta[], orders: Proof['evidence']['orders']): boolean {
+  let changed = false;
+  for (const m of meta) {
+    if (m.filled || !m.cloids) continue;
+    const xyzOrd = orders.find(o => o.cloid === m.cloids!.xyz);
+    const ioOrd = orders.find(o => o.cloid === m.cloids!.io);
+    if (!xyzOrd?.rows.length || !ioOrd?.rows.length) continue;
+    const xVwap = fillVwapOf(xyzOrd.rows);
+    const iVwap = fillVwapOf(ioOrd.rows);
+    if (!xVwap || !iVwap) continue;
+    const filledQty = xVwap.qtyUnits < iVwap.qtyUnits ? xVwap.qtyUnits : iVwap.qtyUnits;
+    m.xyzEntryPx = xVwap.px;
+    m.ioEntryPx = iVwap.px;
+    m.qty = formatUnits(filledQty);
+    m.notionalUsd = (Number(filledQty) / 1e8) * Math.max(xVwap.px, iVwap.px);
+    m.openEdgeBp = m.side === 'buyXyz'
+      ? (iVwap.px / xVwap.px - 1) * 10_000
+      : (xVwap.px / iVwap.px - 1) * 10_000;
+    m.filled = true;
+    changed = true;
+  }
+  return changed;
+}
+
 export function engine(s: State, api: Driver) {
   const { venue: t, user } = api;
   const symbol = api.symbol ?? 'NVDA';
   const cfg = carryV2Config({ ...LADDER_CARRY_V2_CONFIG, ...api.config });
+  const cashStopUnits = api.cashStopUsd !== undefined && Number.isFinite(api.cashStopUsd) && api.cashStopUsd > 0
+    ? -parseUnits(String(api.cashStopUsd))
+    : DEFAULT_CASH_STOP_UNITS;
+  const mtmSoftStopUsd = api.mtmSoftStopUsd ?? (cfg.equityUsd * 0.008);
+  const mtmHardStopUsd = api.mtmHardStopUsd ?? (cfg.equityUsd * 0.015);
   const estimator = createCarryV2Estimator(symbol, cfg);
 
-  // 从账本恢复新帧水位与熔断冷却状态（纯内存导入，不写盘）。
-  if (s.lastFillBook || s.circuit) {
+  // 重启且未超断流重置窗时优先恢复持久化 EWMA 快照，否则仅恢复新帧水位与熔断冷却（纯内存导入，不写盘）。
+  const savedEst = s.estimatorState;
+  const initNow = Date.now();
+  if (savedEst && savedEst.lastAt !== null && initNow >= savedEst.lastAt && initNow - savedEst.lastAt <= cfg.resetGapMs) {
+    estimator.importState({
+      ...savedEst,
+      lastFillAAt: Math.max(savedEst.lastFillAAt, s.lastFillBook?.xyz ?? 0),
+      lastFillBAt: Math.max(savedEst.lastFillBAt, s.lastFillBook?.io ?? 0),
+      cbUntil: s.circuit?.until ? s.circuit.until : savedEst.cbUntil,
+      cbStage: Math.max(savedEst.cbStage, s.circuit?.level ?? 0),
+    });
+  } else if (s.lastFillBook || s.circuit) {
     estimator.importState({
       fairBasisBp: null,
       madBasisBp: 0,
@@ -139,6 +197,7 @@ export function engine(s: State, api: Driver) {
 
   let totals: Totals | null = null, proof: Proof | undefined, checked = 0, inspected = 0;
   let busy = false, lastFrame = 0, expiry = 0, pending = !!s.cycle, failures = 0;
+  let lastStepBookAt = { xyz: 0, io: 0 };
   let reason = 'checking', paused = false, external = false, snapshotAt = 0;
   let walPreopened = false;
   let awaitingFillCheck = false;
@@ -210,14 +269,15 @@ export function engine(s: State, api: Driver) {
   let cachedMarkets: Pair<Market> | null = null, marketsAt = 0;
   let cachedFunds: Awaited<ReturnType<typeof availability>> | null = null, fundsAt = 0;
   let cachedGuardAt = 0, guardOk = false;
-  let cachedContext: PairContext | null = null, contextAt = 0;
+  let cachedContext: PairContext | null = null, contextAt = 0, lastContextError = false;
   let lastQuietAt = 0;
   let marketsPending: Promise<void> | null = null, marketsSeq = 0;
   let fundsPending: Promise<void> | null = null, fundsSeq = 0;
   let contextPending: Promise<void> | null = null, contextSeq = 0;
-  let cachedSettlement: { key: string; funding: bigint } | null = null;
+  let cachedSettlement: { key: string; settlement: DetailedSettlement } | null = null;
   let cachedLiqDistPct: number | null = null, cachedIsolated = false;
-  const atMaxLayers = () => !!s.cycle && levels(s.cycle).layers >= cfg.maxLayers;
+  const activeLayerCount = () => !s.cycle ? 0 : (s.layersMeta?.length ? s.layersMeta.length : levels(s.cycle).layers);
+  const atMaxLayers = () => activeLayerCount() >= cfg.maxLayers;
 
   // 重启时从持久化定点字段（或已有层资金费之和）还原已归属资费，防止跨整点重启重复累加。
   let cycleFundingTracked = s.cycle
@@ -256,6 +316,11 @@ export function engine(s: State, api: Driver) {
   if (s.cycle?.intent.groups.some(uncertain) && !s.stop) { setStop('uncertain', 'INIT_UNCERTAIN_GROUP'); save(); }
 
   function save() {
+    // 仅在非停新写盘时顺带持久化 EWMA；停新/升级核账期绝不触发写盘以维持 state.json 零篡改。
+    if (!api.pause()) {
+      const snap = estimator.exportState();
+      if (snap.samples > 0) s.estimatorState = snap;
+    }
     // 写盘异常不可在内存状态上继续下单。
     try { api.save(s); } catch { throw Error('JOURNAL_FAILED'); }
   }
@@ -387,31 +452,48 @@ export function engine(s: State, api: Driver) {
       if (ctx) {
         cachedContext = ctx;
         contextAt = Date.now();
+        lastContextError = false;
         if (!s.cycle) cachedIsolated = Boolean(ctx.aIsolated || ctx.bIsolated);
+      } else {
+        lastContextError = true;
       }
     })();
     contextPending = job;
     try { await job; } finally { if (contextPending === job) contextPending = null; }
   }
 
-  function syncLayersFunding(fundingUnits: bigint) {
-    if (!s.layersMeta?.length) {
-      cycleFundingTracked = fundingUnits;
-      s.cycleFundingUnits = formatUnits(fundingUnits);
-      return;
+  function syncLayersFunding(settlement: DetailedSettlement): boolean {
+    let changed = false;
+    const applied = new Set<number>(s.appliedFundingHours ?? []);
+    if (s.layersMeta?.length) {
+      for (const [hourAt, { fundingUnits, hourPosQty }] of settlement.byHour) {
+        if (applied.has(hourAt)) continue;
+        if (hourPosQty > 0n) {
+          for (const l of s.layersMeta) {
+            // 仅按该整点前已入场且尚未计息的活跃层按真实持仓占比精确归层，绝不把已平层或整点后新开层混摊。
+            if (l.entryAt < hourAt && l.lastFundingHour < hourAt) {
+              const shareUnits = fundingUnits * parseUnits(l.qty) / hourPosQty;
+              l.fundingUsd += Number(shareUnits) / 1e8;
+              l.lastFundingHour = hourAt;
+              changed = true;
+            }
+          }
+        }
+        applied.add(hourAt);
+        changed = true;
+      }
+    } else {
+      for (const hourAt of settlement.byHour.keys()) {
+        if (!applied.has(hourAt)) { applied.add(hourAt); changed = true; }
+      }
     }
-    const deltaUnits = fundingUnits - cycleFundingTracked;
-    if (deltaUnits === 0n) return;
-    cycleFundingTracked = fundingUnits;
-    s.cycleFundingUnits = formatUnits(fundingUnits);
-    const deltaUsd = Number(deltaUnits) / 1e8;
-    const totalNotional = s.layersMeta.reduce((acc, l) => acc + Math.max(0, l.notionalUsd), 0);
-    if (totalNotional <= 0) return;
-    const curHour = Math.floor(Date.now() / HOUR) * HOUR;
-    for (const l of s.layersMeta) {
-      l.fundingUsd += deltaUsd * (l.notionalUsd / totalNotional);
-      l.lastFundingHour = Math.max(l.lastFundingHour, curHour);
+    if (settlement.total !== cycleFundingTracked || changed) {
+      cycleFundingTracked = settlement.total;
+      s.cycleFundingUnits = formatUnits(settlement.total);
+      s.appliedFundingHours = [...applied].sort((a, b) => a - b).slice(-256);
+      return true;
     }
+    return false;
   }
 
   // 所有 reconcile() 调用均必须在 busy === true 互斥锁下执行，绝不允许并发重入。
@@ -510,21 +592,23 @@ export function engine(s: State, api: Driver) {
 
       const activeGroups = intent.groups.filter(g => g.kind !== 'cancel' && !g.notSent);
       const last = activeGroups.at(-1)!;
-      const items = activeGroups.flatMap(g => g.orders.map((o, i) => ({ o, ack: g.ack?.[i] })));
-      // 明确拒绝可能没有订单号。按每张单证明缺失的都是零成交拒单，仅在归属已证实且失衡时只减。
+      const items = activeGroups.flatMap(g => g.orders.map((o, i) => ({ o, g, ack: g.ack?.[i] })));
+      // 明确拒绝可能没有订单号。按每张单证明缺失的都是零成交拒单，进入可恢复即时追平态（仅耗尽 MAX_RESCUES 才永久锁 partial）。
       const onlyRejectedMissing = !p.proven && !p.allTerminal && p.net.xyz !== -p.net.io && !p.active.size && !p.inconsistentPush &&
         snapshotAt >= last.nonce && dexes.every(d => !p.unsafe[d] && (p.net[d] === 0n || p.toReduce.includes(d))) &&
-        p.evidence.orders.every((o, i) => o.status?.terminal ||
+        p.evidence.orders.every((o, i) => o.status?.terminal || o.provenZeroRejected ||
           (!o.status && !o.rows.length && items[i].ack?.state === 'rejected'));
       if (!p.proven) {
         if (onlyRejectedMissing) {
-          setStop('partial', 'SINGLE_LEG_REJECTED');
           intent.halt = true;
-          pending = true;
+          pending = false;
           awaitingFillCheck = false;
           proof = p;
-          estimator.recordReject(Date.now(), 'singleLeg');
-          syncCircuitState();
+          if (cycle.rescues >= MAX_RESCUES) {
+            setStop('partial', 'SINGLE_LEG_RESCUE_EXHAUSTED');
+            estimator.recordReject(Date.now(), 'singleLeg');
+            syncCircuitState();
+          }
           checked = Date.now();
           resetReconcileBackoff();
           save();
@@ -547,49 +631,95 @@ export function engine(s: State, api: Driver) {
       }
       failures = 0;
       pending = false;
+      if (p.fills > 0) {
+        const maxFillTime = p.evidence.orders.flatMap(o => o.rows).reduce((m, f) => Math.max(m, f.time), 0);
+        if (maxFillTime > 0) s.lastFilledAt = Math.max(s.lastFilledAt ?? 0, maxFillTime);
+      }
       const lastSlice = p.evidence.orders.slice(-last.orders.length);
       let missedLast = false;
-      // 常规 IOC 双方零成交（含 iocCancelRejected）：不改变层级、不触发强平、绝不计入熔断。
-      if (p.fills && !intent.halt && lastSlice.every(o => o.status?.qty === 0n)) {
+      const lastIsZero = !intent.halt && lastSlice.length > 0 &&
+        lastSlice.every(o => (o.provenZeroRejected || o.status?.qty === 0n) && o.rows.length === 0);
+      // 仅当存在在先有效批次（activeGroups.length > 1）时弹出零成交尾批；首单双拒（length===1 && p.flat）禁止中间弹出/写盘空 groups，直接走下方原子清空 s.cycle！
+      if (lastIsZero && activeGroups.length > 1) {
         missedLast = true;
         const missed = intent.groups.pop();
         cycle.lastMiss = missed;
-        if (missed?.kind === 'entry' && s.layersMeta && s.layersMeta.length > levels(cycle).layers) {
+        if (missed?.kind === 'entry' && s.layersMeta && s.layersMeta.length > 0 && !s.layersMeta[s.layersMeta.length - 1].filled) {
           s.layersMeta.pop();
         }
         save();
       }
+      if (s.layersMeta?.length) {
+        reconcileLayersMetaFromProof(s.layersMeta, p.evidence.orders);
+      }
       const postGroups = intent.groups.filter(g => g.kind !== 'cancel' && !g.notSent);
+      const resolvedSet = new Set(intent.resolvedPartialSeqs ?? []);
+      const unresolvedPartialSeqs: number[] = [];
       const partial = p.evidence.orders.some((o, i) => {
-        const item = items[i].o;
+        const { o: item, g } = items[i];
+        if (resolvedSet.has(g.seq)) return false;
         if (cycle.lastMiss?.orders.some(x => x.cloid === item.cloid)) return false;
-        return o.status?.qty !== parseUnits(item.size) ||
-          (!item.reduceOnly && o.rows.reduce((v, f) => v + parseUnits(f.sz) * parseUnits(f.px), 0n) > 12n * 10n ** 16n);
+        if (o.provenZeroRejected) return false;
+        const qtyMismatch = o.status?.qty !== parseUnits(item.size);
+        // 仅买腿开仓校验实际成交额 <= 12 USDC；卖腿获得有利价格改善（fill.px >= lim）绝不误判为 partial！
+        const buyOverCap = item.buy && !item.reduceOnly &&
+          o.rows.reduce((v, f) => v + parseUnits(f.sz) * parseUnits(f.px), 0n) > MAX_LAYER_NOTIONAL;
+        if (qtyMismatch || buyOverCap) {
+          if (!unresolvedPartialSeqs.includes(g.seq)) unresolvedPartialSeqs.push(g.seq);
+          return true;
+        }
+        return false;
       });
-      // 用单笔 <= 12 USDC + 当前活跃 LIFO 在仓名义 <= 36 USDC & 活跃层数 <= maxLayers 校核，不拿累计开仓额误伤 LIFO 高抛低吸。
-      const activeCount = levels(cycle).layers;
+      const isBalanced = p.net.xyz === -p.net.io;
+      const hedgedUnits = isBalanced ? (p.net.xyz < 0n ? -p.net.xyz : p.net.xyz) : 0n;
+      const activeCount = activeLayerCount();
       const activeNotional = activeLifoNotional(postGroups, p.evidence.orders);
+      // 卖腿有利价格改善可能令实盘成交额略高出 36 USDC，给 +5% 宽容避免误杀正常盈利持仓。
+      const capLimitWithImprove = MAX_CYCLE_CAP_UNITS * 105n / 100n;
       const activeOverCap = activeCount > cfg.maxLayers
-        || activeNotional.xyz > MAX_CYCLE_CAP_UNITS
-        || activeNotional.io > MAX_CYCLE_CAP_UNITS;
+        || activeNotional.xyz > capLimitWithImprove
+        || activeNotional.io > capLimitWithImprove;
 
       const lastGroupFilled = !missedLast && lastSlice.length > 0 && lastSlice.every(o => o.status && o.status.qty > 0n);
-      if (p.fills && (partial || activeOverCap || p.net.xyz !== -p.net.io)) {
-        setStop('partial', partial ? 'PARTIAL_FILL' : activeOverCap ? 'OVER_CAP' : 'IMBALANCED_POSITION');
+      const wasHalted = intent.halt;
+
+      if (p.fills && (!isBalanced || activeOverCap)) {
         intent.halt = true;
-        estimator.recordReject(Date.now(), 'singleLeg');
-        syncCircuitState();
+        if (cycle.rescues >= MAX_RESCUES) {
+          setStop('partial', activeOverCap ? 'OVER_CAP' : 'RESCUE_EXHAUSTED');
+          estimator.recordReject(Date.now(), 'singleLeg');
+          syncCircuitState();
+        }
         save();
-      } else if (awaitingFillCheck && p.fills && lastGroupFilled) {
-        // 仅当本次发单真正产生干净双腿成交时清零熔断退避等级，防止持仓期 oracleRejected 或定期核账误清 cbStage。
-        estimator.recordCleanFill();
-        syncCircuitState();
+      } else if (p.fills && isBalanced && (partial || wasHalted)) {
+        // 单腿/部分成交恢复平衡（归零或恢复平衡底层）：同步裁剪 layersMeta 满足 sum(qty)===hedged、记入 resolvedPartialSeqs 防循环复触、计入熔断器并自动恢复！
+        const seqsToResolve = new Set<number>(intent.resolvedPartialSeqs ?? []);
+        for (const seq of unresolvedPartialSeqs) seqsToResolve.add(seq);
+        for (const g of postGroups) {
+          if (wasHalted || g.seq === last.seq) seqsToResolve.add(g.seq);
+        }
+        intent.resolvedPartialSeqs = [...seqsToResolve];
+        if (hedgedUnits > 0n && s.layersMeta?.length) {
+          s.layersMeta = reconcileLayersToHedgedQty(s.layersMeta, hedgedUnits);
+        }
+        intent.halt = false;
+        cycle.rescues = 0;
+        if (awaitingFillCheck || wasHalted || partial) {
+          estimator.recordReject(Date.now(), 'singleLeg');
+          syncCircuitState();
+        }
+        save();
+      } else {
+        if (isBalanced && hedgedUnits > 0n && s.layersMeta?.length) {
+          s.layersMeta = reconcileLayersToHedgedQty(s.layersMeta, hedgedUnits);
+        }
+        if (awaitingFillCheck && p.fills && lastGroupFilled && !wasHalted) {
+          // 仅当本次发单真正产生干净双腿成交时清零熔断退避等级，防止持仓期 oracleRejected 或定期核账误清 cbStage。
+          estimator.recordCleanFill();
+          syncCircuitState();
+        }
       }
       awaitingFillCheck = false;
-      // 确认平仓成交后同步弹出已平层元数据。
-      if (s.layersMeta && s.layersMeta.length > activeCount) {
-        s.layersMeta.length = activeCount;
-      }
       proof = p;
       const settleNow = Date.now();
       const fillsSig = p.evidence.orders
@@ -597,27 +727,28 @@ export function engine(s: State, api: Driver) {
         .map(f => `${f.coin}/${f.oid}/${f.tid}`)
         .join(',');
       const settleKey = `${intent.at}:${Math.floor(settleNow / HOUR)}:${p.fills}:${fillsSig}`;
-      let funding: bigint | null;
+      let settlement: DetailedSettlement | null;
       if (!p.flat && cachedSettlement?.key === settleKey) {
-        funding = cachedSettlement.funding;
+        settlement = cachedSettlement.settlement;
       } else {
-        funding = await settle(t.info, user, p, settleNow, symbol).catch(() => null);
-        cachedSettlement = !p.flat && funding !== null ? { key: settleKey, funding } : null;
+        settlement = await settleDetailed(t.info, user, p, settleNow, symbol).catch(() => null);
+        cachedSettlement = !p.flat && settlement !== null ? { key: settleKey, settlement } : null;
       }
-      if (funding !== null && (!p.flat || p.accounting)) {
-        if (!p.flat) syncLayersFunding(funding);
-        totals = accountTotals(s.total, p, funding);
-        if (cash(totals) <= stopLine && s.stop !== 'partial') setStop('loss', 'CASH_STOP_LINE');
+      if (settlement !== null && (!p.flat || p.accounting)) {
+        if (!p.flat) syncLayersFunding(settlement);
+        totals = accountTotals(s.total, p, settlement.total);
+        if (periodCash(s, totals) <= cashStopUnits && s.stop !== 'partial') setStop('loss', 'CASH_STOP_LINE');
         if (p.flat) {
-          if (p.fills) s.cycles++;
+          if (p.fills && !wasHalted && !partial) s.cycles++;
           s.total = totals;
           s.cycle = null;
           s.layersMeta = [];
+          s.appliedFundingHours = [];
           cachedSettlement = null;
           cycleFundingTracked = 0n;
           s.cycleFundingUnits = '0';
-          // 只有 100% 证明订单终态闭环、双腿归零、资金费与损益核账完成、无 halt/冲突且高于停开线时，才自动自愈 uncertain。
-          if (s.stop === 'uncertain' && p.proven && !intent.halt && cash(totals) > stopLine && !dexes.some(d => intent.conflicts[d])) {
+          // 只有 100% 证明订单终态闭环、双腿归零、资金费与损益核账完成、无 halt/冲突且高于当期停开线时，才自动自愈 uncertain。
+          if (s.stop === 'uncertain' && p.proven && !wasHalted && !intent.halt && periodCash(s, totals) > cashStopUnits && !dexes.some(d => intent.conflicts[d])) {
             setStop(null, 'UNCERTAIN_HEALED');
           }
         }
@@ -740,11 +871,116 @@ export function engine(s: State, api: Driver) {
           setReason(external ? 'external' : 'ready');
         }
       } else {
-        // 持仓态必须先同步获取 busy 互斥锁，杜绝与 step()/housekeep() 并发重入 reconcile()。
-        if (stopped || busy || pending) return;
+        // 持仓态常规核账：在锁外深拷贝 intent 并行完成只读 inspect + settleDetailed，短持 busy 临界区核验 fgEpoch/nonce/cycle 后原子合入（防 500ms 丢帧与原地改写竞态）。
+        const startCycle = s.cycle;
+        if (!startCycle || stopped || busy || pending) return;
+        if (startCycle.intent.halt) {
+          busy = true;
+          try {
+            if (!stopped && !pending && s.cycle === startCycle) await reconcile();
+          } catch (err) {
+            const code = codeOf(err);
+            if (code === 'JOURNAL_FAILED' || code === 'SIGNER_FATAL') {
+              triggerFatal(err instanceof Error ? err : Error(code));
+            }
+            throw err;
+          } finally {
+            busy = false;
+          }
+          return;
+        }
+        const clonedIntent = structuredClone(startCycle.intent);
+        let bgExternal = false;
+        const bgVenue = {
+          ...t,
+          info: async (q: Record<string, unknown>) => {
+            const data = await t.info(q);
+            if (q.type === 'clearinghouseState') {
+              for (const item of list(record(data).assetPositions)) {
+                const pos = record(record(item).position);
+                if (pos.coin !== coin(q.dex as Dex, symbol) && parseUnits(decimal(pos.szi)) !== 0n) bgExternal = true;
+              }
+            }
+            if (q.type === 'frontendOpenOrders' && list(data).length) bgExternal = true;
+            return data;
+          },
+        };
+        let bgProof: Proof;
+        try {
+          bgProof = await inspect(clonedIntent, bgVenue, user, new Trace());
+        } catch (err) {
+          const code = codeOf(err);
+          if (!stopped && !fatalError && !busy && !pending && s.cycle === startCycle && s.nonce === startNonce && fgEpoch === startEpoch) {
+            if (code === 'INFO_UNAVAILABLE' || code === 'POSITION_UNAVAILABLE' || code === 'OLD_POSITION') {
+              scheduleReconcileBackoff();
+              setReason('network', code);
+            }
+          }
+          return;
+        }
+        // 若检测到未证明、已归零、失衡或冲突，交给完整加锁 reconcile() 单一状态机处理，绝不复制复杂分支。
+        const bgSteady = bgProof.proven && !bgProof.flat && bgProof.net.xyz === -bgProof.net.io && !bgProof.hardConflict &&
+          !dexes.some(d => clonedIntent.conflicts[d]);
+        if (!bgSteady) {
+          if (stopped || busy || pending || s.cycle !== startCycle || s.nonce !== startNonce || fgEpoch !== startEpoch) return;
+          busy = true;
+          try {
+            if (!stopped && !pending && s.cycle === startCycle && s.nonce === startNonce && fgEpoch === startEpoch) await reconcile();
+          } catch (err) {
+            const code = codeOf(err);
+            if (code === 'JOURNAL_FAILED' || code === 'SIGNER_FATAL') {
+              triggerFatal(err instanceof Error ? err : Error(code));
+            }
+            throw err;
+          } finally {
+            busy = false;
+          }
+          return;
+        }
+        const bgSettleNow = Date.now();
+        const bgFillsSig = bgProof.evidence.orders.flatMap(o => o.rows).map(f => `${f.coin}/${f.oid}/${f.tid}`).join(',');
+        const bgSettleKey = `${clonedIntent.at}:${Math.floor(bgSettleNow / HOUR)}:${bgProof.fills}:${bgFillsSig}`;
+        let bgSettlement: DetailedSettlement | null;
+        if (cachedSettlement?.key === bgSettleKey) {
+          bgSettlement = cachedSettlement.settlement;
+        } else {
+          bgSettlement = await settleDetailed(t.info, user, bgProof, bgSettleNow, symbol).catch(() => null);
+        }
+        // 短持 busy 临界区复核无并发前台发单后再提交。
+        if (stopped || fatalError || busy || pending) return;
         busy = true;
         try {
-          if (!stopped && !pending && s.cycle) await reconcile();
+          const commitNow = Date.now();
+          if (stopped || fatalError || pending || s.cycle !== startCycle || s.nonce !== startNonce ||
+              fgEpoch !== startEpoch || !guardOk || expiry <= commitNow + 120_000 ||
+              commitNow < Math.max(s.nonce, checked, inspected)) {
+            return;
+          }
+          startCycle.intent.observed = clonedIntent.observed;
+          startCycle.intent.conflicts = clonedIntent.conflicts;
+          if (clonedIntent.terminalOrders) startCycle.intent.terminalOrders = clonedIntent.terminalOrders;
+          external = bgExternal;
+          snapshotAt = Math.min(bgProof.current.xyz.time, bgProof.current.io.time);
+          const isoLegs = dexes.filter(d => bgProof.current[d].leverageType === 'isolated');
+          cachedIsolated = isoLegs.length > 0 || Boolean(cachedContext?.aIsolated || cachedContext?.bIsolated);
+          const dists = isoLegs
+            .map(d => bgProof.current[d].liqDistPct)
+            .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+          cachedLiqDistPct = dists.length ? Math.min(...dists) : null;
+          proof = bgProof;
+          if (bgSettlement !== null) {
+            cachedSettlement = { key: bgSettleKey, settlement: bgSettlement };
+            syncLayersFunding(bgSettlement);
+            totals = accountTotals(s.total, bgProof, bgSettlement.total);
+            if (periodCash(s, totals) <= cashStopUnits && s.stop !== 'partial') setStop('loss', 'CASH_STOP_LINE');
+            resetReconcileBackoff();
+          } else {
+            totals = null;
+            scheduleReconcileBackoff();
+          }
+          checked = commitNow;
+          setReason(external ? 'external' : totals ? 'ready' : 'settlement', totals ? undefined : 'SETTLEMENT_PENDING');
+          save();
         } catch (err) {
           const code = codeOf(err);
           if (code === 'JOURNAL_FAILED' || code === 'SIGNER_FATAL') {
@@ -809,7 +1045,7 @@ export function engine(s: State, api: Driver) {
     }
   }
 
-  function cachesWarm(now: number, opening: boolean) {
+  function cachesWarm(now: number, opening: boolean, needsContext = false) {
     if (!cachedMarkets || now - marketsAt > MARKETS_STALE_MS) return false;
     if (s.cycle && !sameMarkets(s.cycle.intent.markets, cachedMarkets)) return false;
     if (!checked || now - checked > ACCOUNT_STALE_MS) return false;
@@ -817,16 +1053,20 @@ export function engine(s: State, api: Driver) {
     if (!guardOk || now - cachedGuardAt > ACCOUNT_STALE_MS) return false;
     if (expiry <= now + 60_000) return false;
     if (opening && (!cachedFunds || now - fundsAt > FUNDS_STALE_MS)) return false;
+    if (opening && needsContext && (!cachedContext || now - contextAt > CONTEXT_STALE_MS)) return false;
     return true;
   }
 
-  async function ensureCaches(opening: boolean) {
+  async function ensureCaches(opening: boolean, needsContext = false) {
     const now = Date.now();
     await verify();
     if (!guardOk || now - cachedGuardAt > ACCOUNT_STALE_MS) await runGuard();
     const tasks: Promise<unknown>[] = [];
     if (!cachedMarkets || now - marketsAt > MARKETS_STALE_MS) tasks.push(refreshMarkets(true));
     if (opening && (!cachedFunds || now - fundsAt > FUNDS_STALE_MS)) tasks.push(refreshFunds(true));
+    if (opening && needsContext && (!cachedContext || now - contextAt > CONTEXT_STALE_MS)) {
+      tasks.push(refreshContext(true).catch(() => {}));
+    }
     if (!s.cycle && opening && now - s.nonce > 5000) {
       const quietFrom = Math.max(s.nonce ? s.nonce + 4_500 : 0, now - 5000);
       tasks.push(quiet(t.info, user, quietFrom, symbol).then(() => {
@@ -840,7 +1080,7 @@ export function engine(s: State, api: Driver) {
     }
   }
 
-  async function sendHot(
+  async function dispatchBatch(
     orders: Planned[],
     m: Pair<Market>,
     signal: Signal | null,
@@ -857,7 +1097,7 @@ export function engine(s: State, api: Driver) {
       expiresAfter: nonce + 3000,
       orders: orders.map(o => ({ ...o, cloid: '0x' + randomBytes(16).toString('hex') })),
     };
-    check(nonce > s.nonce && (opening ? !s.stop && totals && cash(totals) > stopLine : !!s.cycle), 'BLOCKED');
+    check(nonce > s.nonce && (opening ? !s.stop && totals && periodCash(s, totals) > cashStopUnits : !!s.cycle), 'BLOCKED');
 
     const payload = await api.sign(g);
     const tSign = performance.now();
@@ -921,6 +1161,8 @@ export function engine(s: State, api: Driver) {
         ioEntryPx: ioPx,
         fundingUsd: 0,
         lastFundingHour: Math.floor(nonce / HOUR) * HOUR,
+        cloids: { xyz: xyzOrd.cloid, io: ioOrd.cloid },
+        filled: false,
       };
       s.layersMeta ??= [];
       s.layersMeta.push(layerMeta);
@@ -988,33 +1230,53 @@ export function engine(s: State, api: Driver) {
     if (!stopped && !paused && !s.stop) void refreshFunds(true).catch(() => {});
   }
 
-  async function actRescue() {
+  // 单次非递归追平执行：优先 <1000ms WS 盘口（零 REST），次选 REST snapshot，最终降级 fromEntryFill 兜底。
+  async function actRescueOnce(latestTick?: LiveBookTick | null): Promise<boolean> {
     const c = s.cycle;
-    if (!c?.intent.halt || !proof || proof.flat || c.rescues >= 3) return;
-    if (Date.now() < rescueRetryAt) return;
+    if (!c?.intent.halt || !proof || proof.flat || c.rescues >= MAX_RESCUES) return false;
+    if (Date.now() < rescueRetryAt) return false;
     try {
       await ensureCaches(false);
-      if (!checked || c !== s.cycle || !proof || proof.flat || !cachedMarkets) return;
-      const quotes = await Promise.all(proof.toReduce.map(d => t.snapshot(d)));
+      if (!checked || c !== s.cycle || !proof || proof.flat || !cachedMarkets) return false;
+      const nowPre = Date.now();
+      let rescueBooks: Partial<Pair<ReturnType<typeof tickToBooks>['xyz']>> = {};
+      if (latestTick && eligibleTick(latestTick, nowPre, symbol) && api.valid(latestTick) &&
+          nowPre - Math.min(latestTick.aAt, latestTick.bAt) <= 1_000) {
+        rescueBooks = tickToBooks(latestTick);
+      } else {
+        const fetched = await Promise.all(proof.toReduce.map(async d => {
+          try { return [d, (await t.snapshot(d)).data] as const; }
+          catch { return [d, undefined] as const; }
+        }));
+        for (const [d, b] of fetched) if (b) rescueBooks[d] = b;
+      }
       const now = Date.now();
       if (now <= s.nonce) {
         const retryMs = scheduleRescueBackoff();
         setReason('stale', 'RESCUE_NONCE_WAIT');
         emitLog('rescue', 'RESCUE_NONCE_WAIT', { retryMs, rescues: c.rescues });
-        return;
+        return false;
       }
-      const rawOrders = proof.toReduce.map((d, i) =>
-        planExit(d, cachedMarkets![d], quotes[i].data, now, formatUnits(proof!.net[d]), c.rescues));
-      check(rawOrders.length, 'NO_POSITION');
-      const orders = orderBuyFirst(rawOrders);
+      const topLayerQty = s.layersMeta?.length ? parseUnits(s.layersMeta[s.layersMeta.length - 1].qty) : 0n;
+      const orders = planImbalanceRescue({
+        net: proof.net,
+        markets: cachedMarkets,
+        books: rescueBooks,
+        anchors: proof.anchors,
+        now,
+        attempt: c.rescues,
+        topLayerQty,
+        allowedDexes: proof.toReduce,
+      });
       const t0 = performance.now();
-      await sendHot(orders, cachedMarkets, null, null, t0, t0);
-      if (!s.cycle || proof?.flat || reason === 'ready' || reason === 'settlement') {
+      await dispatchBatch(orders, cachedMarkets, null, null, t0, t0);
+      if (!s.cycle || !s.cycle.intent.halt || proof?.flat) {
         rescueRetryAt = 0;
         rescueBackoffIdx = 0;
-      } else if (reason === 'stale') {
-        scheduleRescueBackoff();
+        return false;
       }
+      scheduleRescueBackoff();
+      return false;
     } catch (err) {
       const code = codeOf(err);
       if (code === 'JOURNAL_FAILED' || code === 'SIGNER_FATAL') throw err;
@@ -1022,13 +1284,13 @@ export function engine(s: State, api: Driver) {
         const retryMs = scheduleRescueBackoff();
         setReason('stale', code);
         emitLog('rescue', code, { retryMs, rescues: c.rescues });
-        return;
+        return false;
       }
       if (NETWORK_ERROR_CODES.has(code)) {
         const retryMs = scheduleRescueBackoff();
         setReason('network', code);
         emitLog('rescue', code, { retryMs, rescues: c.rescues });
-        return;
+        return false;
       }
       throw err;
     }
@@ -1133,7 +1395,7 @@ export function engine(s: State, api: Driver) {
       }
       const needVerify = expiry - now < 120_000 || now - inspected >= VERIFY_REFRESH_MS;
       const needReconcile = !checked || !guardOk || reason === 'network' || reason === 'settlement' || now - checked >= 20000;
-      const needRescue = Boolean(s.cycle?.intent.halt && proof && !proof.flat && s.cycle.rescues < 3 && now >= rescueRetryAt);
+      const needRescue = Boolean(s.cycle?.intent.halt && proof && !proof.flat && s.cycle.rescues < MAX_RESCUES && now >= rescueRetryAt);
       if (((needVerify && now >= verifyRetryAt) || (needReconcile && now >= reconcileRetryAt) || needRescue) && t.budget?.waitFor(180)) {
         setReason('quota', 'LOW_BUDGET');
         return;
@@ -1148,7 +1410,9 @@ export function engine(s: State, api: Driver) {
         if (!checked || before !== s.cycle) return;
       }
       if (s.cycle?.intent.halt) {
-        if (proof && !proof.flat && s.cycle.rescues < 3) await actRescue();
+        while (!stopped && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
+          if (!(await actRescueOnce(lastTick))) break;
+        }
         return;
       }
       if (!stopped && !paused && !s.stop) {
@@ -1218,7 +1482,9 @@ export function engine(s: State, api: Driver) {
         if (!checked || before !== s.cycle) return;
       }
       if (s.cycle?.intent.halt) {
-        if (proof && !proof.flat && s.cycle.rescues < 3) await actRescue();
+        while (!stopped && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
+          if (!(await actRescueOnce(rawTick))) break;
+        }
         return;
       }
       if (!paused && !s.stop && !walPreopened) {
@@ -1229,13 +1495,27 @@ export function engine(s: State, api: Driver) {
       if (!tickValid) return;
       const tick = enrichTick(rawTick, now);
 
-      if (pending || (proof?.flat && s.cycle) || tick.observedAt <= lastFrame ||
+      if (pending || (proof?.flat && s.cycle) ||
+          tick.observedAt < lastFrame ||
+          (tick.observedAt === lastFrame && tick.aAt <= lastStepBookAt.xyz && tick.bAt <= lastStepBookAt.io) ||
           Math.min(tick.aAt, tick.bAt) <= s.nonce) {
         return;
       }
       lastFrame = tick.observedAt;
+      lastStepBookAt = { xyz: Math.max(lastStepBookAt.xyz, tick.aAt), io: Math.max(lastStepBookAt.io, tick.bAt) };
 
-      const allowOpen = !external && !paused && !s.stop && !!totals && !s.cycle?.intent.halt;
+      let allowOpen = !external && !paused && !s.stop && !!totals && !s.cycle?.intent.halt;
+      let mtmHardTriggered = false;
+      if (s.cycle && s.layersMeta?.length && !s.cycle.intent.halt && eligibleTick(tick, now, symbol)) {
+        const unrealizedUsd = computeUnrealizedUsd(s.layersMeta, tick);
+        const pCashUsd = totals ? Number(periodCash(s, totals)) / 1e8 : 0;
+        if (unrealizedUsd <= -mtmHardStopUsd) {
+          mtmHardTriggered = true;
+          allowOpen = false;
+        } else if (pCashUsd + unrealizedUsd <= -mtmSoftStopUsd) {
+          allowOpen = false;
+        }
+      }
       const equityUsd = cachedFunds ? Math.min(800, Number(cachedFunds.freeUsdc)) : cfg.equityUsd;
       const { decision, signal, bands } = decideCarryV2({
         estimator,
@@ -1270,35 +1550,69 @@ export function engine(s: State, api: Driver) {
         }
       }
 
-      if (!signal) return;
-      // 完整平仓进入空仓后等待 6s，确保新周期 inspect 的 s.at-3000 窗口绝不与上一轮平仓成交重叠。
-      if (signal.kind === 'open' && !s.cycle && now - s.nonce < 6000) return;
+      const activeSignal: Signal | null = mtmHardTriggered && s.cycle && signal?.kind !== 'close'
+        ? {
+            kind: 'close',
+            side: opposite(s.cycle.side),
+            level: Math.max(0, activeLayerCount() - 1),
+            threshold: 0,
+            bands: bands ?? s.cycle.bands,
+            decision,
+            urgent: true,
+          }
+        : signal;
 
-      if (signal.kind === 'open') {
+      if (!activeSignal) return;
+      // 真实成交归零后保留 6s 防串单窗口；首单零成交（未更新 lastFilledAt）不再盲锁 6s。
+      if (activeSignal.kind === 'open' && !s.cycle && s.lastFilledAt && now - s.lastFilledAt < 6000) return;
+
+      if (activeSignal.kind === 'open') {
         entry = true;
         counts.reached++;
       }
       if (t.budget?.waitFor(400)) { reason = 'quota'; return; }
 
-      const opening = signal.kind === 'open';
+      const opening = activeSignal.kind === 'open';
+      const needsContext = opening && tick.context === null;
       if (!api.background) await runGuard();
-      if (!cachesWarm(Date.now(), opening)) {
+      const cacheStartAt = Date.now();
+      const cacheStartMono = performance.now();
+      if (!cachesWarm(cacheStartAt, opening, needsContext)) {
         const beforeCycle = s.cycle;
-        await ensureCaches(opening);
+        await ensureCaches(opening, needsContext);
+        const afterEnsure = Date.now();
+        const ensureElapsedMs = Math.max(afterEnsure - cacheStartAt, performance.now() - cacheStartMono);
         if (!checked || beforeCycle !== s.cycle || !cachedMarkets ||
-            (opening && (external || !totals || paused || s.stop || !cachedFunds))) {
+            (opening && (external || !totals || paused || s.stop || !cachedFunds)) ||
+            ensureElapsedMs > 50 || afterEnsure - tick.observedAt > 250 ||
+            api.hasNewerTick?.(rawTick) === true) {
           if (entry && counts.submitted === submittedBefore) counts.moved++;
           reason = external ? 'external' : 'stale';
+          return;
+        }
+      }
+      if (opening) {
+        const effCtx = tick.context ?? (cachedContext && Date.now() - contextAt <= CONTEXT_STALE_MS ? cachedContext : null);
+        if (!effCtx) {
+          if (entry && counts.submitted === submittedBefore) counts.moved++;
+          setReason(lastContextError ? 'network' : 'stale', 'CONTEXT_MISSING');
+          return;
+        }
+        if ((effCtx.aGrowth === false || effCtx.bGrowth === false) && cfg.feeBps <= 1.5) {
+          counts.cost++;
+          setReason('cost', 'GROWTH_MODE_DISABLED');
           return;
         }
       }
 
       // 优先零 REST 直接使用新鲜 WS 双腿盘口下单；仅在 WS 盘口尺寸异常时退回 snapshot。
       const nowOrder = Date.now();
+      let usingWsTick = false;
       let booksPair: Pair<ReturnType<typeof tickToBooks>['xyz']>;
       if (eligibleTick(tick, nowOrder, symbol) && api.valid(rawTick) &&
           tick.aBid0Sz > 0 && tick.aAsk0Sz > 0 && tick.bBid0Sz > 0 && tick.bAsk0Sz > 0) {
         booksPair = tickToBooks(tick);
+        usingWsTick = true;
       } else {
         check(api.valid(rawTick), 'STALE_BOOK');
         const pair = await parallel(d => t.snapshot(d));
@@ -1306,18 +1620,35 @@ export function engine(s: State, api: Driver) {
         booksPair = books(pair);
       }
 
+      let depth1kOk = false;
+      if (!opening && usingWsTick) {
+        const xyzBuyClose = activeSignal.side === 'buyXyz';
+        const xyz1k = xyzBuyClose ? tick.aAsk1k : tick.aBid1k;
+        const io1k = !xyzBuyClose ? tick.bAsk1k : tick.bBid1k;
+        const xyzBbo = xyzBuyClose ? tick.aAsk0 : tick.aBid0;
+        const ioBbo = !xyzBuyClose ? tick.bAsk0 : tick.bBid0;
+        const xyzSlip = xyzBuyClose ? (xyz1k / xyzBbo - 1) * 10_000 : (1 - xyz1k / xyzBbo) * 10_000;
+        const ioSlip = !xyzBuyClose ? (io1k / ioBbo - 1) * 10_000 : (1 - io1k / ioBbo) * 10_000;
+        depth1kOk = xyz1k > 0 && io1k > 0 && xyzSlip <= Number(XYZ_LIMIT_BPS) && ioSlip <= Number(IO_LIMIT_BPS);
+      }
+
       const orders = prepare(
-        signal,
+        activeSignal,
         s.cycle,
         booksPair,
         cachedMarkets!,
         Date.now(),
         cachedFunds,
-        totals ? cash(totals) : 0n,
+        totals ? periodCash(s, totals) : 0n,
         cfg,
+        { layersMeta: s.layersMeta, net: proof?.net, cashStopUnits, depth1kOk },
       );
       const tDecision = performance.now();
-      await sendHot(orders, cachedMarkets!, signal, rawTick, t0, tDecision);
+      await dispatchBatch(orders, cachedMarkets!, activeSignal, rawTick, t0, tDecision);
+      // 单腿/部分成交在同一次 busy 内立刻非递归追平，消除等待下帧/housekeep 的 1–2s 裸敞口窗口。
+      while (!stopped && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
+        if (!(await actRescueOnce(rawTick))) break;
+      }
     } catch (err) {
       classifyEngineError(err, entry && counts.submitted === submittedBefore);
     } finally {
@@ -1416,7 +1747,7 @@ export function engine(s: State, api: Driver) {
         prepMs: prepStats(),
       },
       side: c?.side ?? null,
-      layers: known && !c?.intent.halt ? (c ? levels(c).layers : 0) : null,
+      layers: known && !c?.intent.halt ? activeLayerCount() : null,
       bands: activeBands,
       cycles: s.cycles,
       xyzQty: known ? (c ? Number(proof!.net.xyz) / 1e8 : 0) : null,

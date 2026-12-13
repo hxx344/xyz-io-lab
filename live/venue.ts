@@ -221,7 +221,7 @@ export async function pairContext(info: Info, symbol = 'NVDA', now: () => number
         mark: mark !== null && mark > 0 ? mark : null,
         oracle: oracle !== null && oracle > 0 ? oracle : null,
         fund,
-        isolated: u.onlyIsolated === true || u.marginMode === 'noCross',
+        isolated: u.onlyIsolated === true || u.marginMode === 'noCross' || u.marginMode === 'strictIsolated',
         growth: u.growthMode === 'enabled',
       };
     };
@@ -245,9 +245,9 @@ export function top(value: unknown, dex: Dex, at: number): Book {
     bidSize: decimal(bid.sz), askSize: decimal(ask.sz) };
 }
 
-export function fill(raw: unknown): Fill {
+export function fill(raw: unknown, symbol = 'NVDA'): Fill {
   const v = record(raw);
-  check((v.coin === 'io:NVDA' || v.coin === 'xyz:NVDA') && (v.side === 'B' || v.side === 'A')
+  check((v.coin === coin('io', symbol) || v.coin === coin('xyz', symbol)) && (v.side === 'B' || v.side === 'A')
     && v.feeToken === 'USDC' && !v.liquidation, 'INVALID_FILL');
   const result = {
     coin: v.coin, side: v.side, oid: integer(v.oid, 1), tid: integer(v.tid), time: integer(v.time, 1),

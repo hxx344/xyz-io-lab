@@ -1,5 +1,5 @@
-import { check, dexes, type Group, type Intent } from '../live/common.ts';
-import { formatUnits, parseUnits, type Book, type Dex, type Market, type Pair, type Planned } from '../live/sizing.ts';
+import { check, dexes, type Fill, type Group, type Intent } from '../live/common.ts';
+import { formatUnits, fromEntryFill, parseUnits, planExit, type Book, type Dex, type Market, type Pair, type Planned } from '../live/sizing.ts';
 import type { availability } from '../live/venue.ts';
 import {
   CARRY_V2_DEFAULT, carryV2BookMetrics, carryV2Config, carryV2Costs, carryV2FundingCushion,
@@ -25,13 +25,15 @@ export type Signal = {
 
 const SCALE = 100_000_000n;
 const BPS = 10_000n;
-const HEADROOM_BPS = 10n;
+const HEADROOM_BPS = 25n;
 const HOUR = 3_600_000;
 
 // 黄金 IOC 限价带宽：xyz +5bp / io +6bp（向内取整至 Hyperliquid 5 有效位与 6-szDecimals 精度）。
 export const XYZ_LIMIT_BPS = 5n;
 export const IO_LIMIT_BPS = 6n;
 export const URGENT_EXIT_BPS = 15n;
+export const RESCUE_EXIT_BPS = [5n, 15n, 30n, 60n, 120n] as const;
+export const MAX_RESCUES = RESCUE_EXIT_BPS.length;
 export const MAX_LAYER_NOTIONAL = 12n * 10n ** 16n;
 export const MAX_CYCLE_CAP_USD = 36;
 
@@ -159,13 +161,153 @@ export function eligibleTick(tick: LiveBookTick, now: number, symbol = 'NVDA') {
   return carryV2BookMetrics(tick) !== null;
 }
 
-// 将实盘账本层信息投影为 carry-v2 纯决策层数组；无 v2 元数据时自动从旧意图订单回退重建。
+// 按真实对冲实仓 hedgedUnits 从栈顶 LIFO 裁剪/对齐 layersMeta（同步按比例更新残层 notionalUsd），确保 sum(qty) === hedgedUnits。
+export function reconcileLayersToHedgedQty(meta: readonly LayerMeta[], hedgedUnits: bigint): LayerMeta[] {
+  if (hedgedUnits <= 0n || meta.length === 0) return [];
+  let remaining = hedgedUnits;
+  const out: LayerMeta[] = [];
+  for (const layer of meta) {
+    if (remaining <= 0n) break;
+    const q = parseUnits(layer.qty);
+    if (q <= 0n) continue;
+    if (q <= remaining) {
+      out.push({ ...layer });
+      remaining -= q;
+    } else {
+      const ratio = Number(remaining) / Number(q);
+      out.push({
+        ...layer,
+        qty: formatUnits(remaining),
+        notionalUsd: layer.notionalUsd * ratio,
+      });
+      remaining = 0n;
+    }
+  }
+  if (remaining > 0n && out.length > 0) {
+    const top = out[out.length - 1];
+    const oldQ = parseUnits(top.qty);
+    const newQ = oldQ + remaining;
+    const refPx = oldQ > 0n ? top.notionalUsd / (Number(oldQ) / 1e8) : Math.max(top.xyzEntryPx, top.ioEntryPx);
+    top.qty = formatUnits(newQ);
+    top.notionalUsd = (Number(newQ) / 1e8) * refPx;
+  }
+  return out;
+}
+
+// 实时计算活跃层按当前可平盘口估值的未实现 MTM 盈亏（USDC）。
+export function computeUnrealizedUsd(layersMeta: readonly LayerMeta[], tick: LiveBookTick): number {
+  if (!layersMeta.length) return 0;
+  let total = 0;
+  for (const l of layersMeta) {
+    const q = Number(l.qty);
+    if (!Number.isFinite(q) || q <= 0 || l.xyzEntryPx <= 0 || l.ioEntryPx <= 0) continue;
+    if (l.side === 'buyXyz') {
+      total += q * ((tick.aBid0 - l.xyzEntryPx) + (l.ioEntryPx - tick.bAsk0));
+    } else {
+      total += q * ((l.xyzEntryPx - tick.aAsk0) + (tick.bBid0 - l.ioEntryPx));
+    }
+  }
+  return total;
+}
+
+// 净差额精准平补规划：保留已对冲底层、兼容 Hyperliquid <$10 非全平减仓规则、5 档滑点梯度且支持 WS -> REST -> fromEntryFill 兜底。
+export function planImbalanceRescue(input: {
+  net: Pair<bigint>;
+  markets: Pair<Market>;
+  books: Partial<Pair<Book>>;
+  anchors: Pair<Fill | undefined>;
+  now: number;
+  attempt: number;
+  topLayerQty: bigint;
+  allowedDexes?: readonly Dex[];
+}): Planned[] {
+  const { net, markets, books, anchors, now, attempt, topLayerQty } = input;
+  const allowed = new Set<Dex>(input.allowedDexes ?? dexes);
+  const slipBps = RESCUE_EXIT_BPS[Math.min(Math.max(0, attempt), RESCUE_EXIT_BPS.length - 1)];
+  const xStep = lot(markets.xyz), iStep = lot(markets.io);
+  const commonStep = xStep > iStep ? xStep : iStep;
+
+  const refPxOf = (d: Dex): bigint => {
+    const b = books[d];
+    if (b) {
+      try {
+        const q = checkBook(b, now);
+        return (q.bid + q.ask) / 2n;
+      } catch {}
+    }
+    const anchor = anchors[d];
+    return anchor ? parseUnits(anchor.px) : 0n;
+  };
+
+  const buildLeg = (d: Dex, signedQty: bigint): Planned => {
+    const b = books[d];
+    if (b) {
+      try {
+        return planExit(d, markets[d], b, now, formatUnits(signedQty), 0, slipBps);
+      } catch (err) {
+        if (!anchors[d]) throw err;
+      }
+    }
+    const anchor = anchors[d];
+    check(anchor, 'STALE_BOOK');
+    return fromEntryFill(d, markets[d], anchor.px, formatUnits(signedQty), 0, slipBps);
+  };
+
+  const targets: Array<{ dex: Dex; signedQty: bigint }> = [];
+  if (net.xyz * net.io < 0n && allowed.has('xyz') && allowed.has('io')) {
+    const absX = net.xyz < 0n ? -net.xyz : net.xyz;
+    const absI = net.io < 0n ? -net.io : net.io;
+    const hedged = absX < absI ? absX : absI;
+    const excessDex: Dex = absX > absI ? 'xyz' : 'io';
+    const otherDex: Dex = excessDex === 'xyz' ? 'io' : 'xyz';
+    const delta = absX > absI ? absX - absI : absI - absX;
+    if (delta === 0n) {
+      targets.push(
+        { dex: 'xyz', signedQty: net.xyz },
+        { dex: 'io', signedQty: net.io },
+      );
+    } else {
+      const excessSign = net[excessDex] > 0n ? 1n : -1n;
+      const otherSign = net[otherDex] > 0n ? 1n : -1n;
+      const refPx = refPxOf(excessDex);
+      const effPx = refPx > 0n ? refPx * (BPS - slipBps) / BPS : 0n;
+      const deltaNotional = effPx > 0n ? delta * effPx : 0n;
+
+      if (hedged === 0n || deltaNotional >= 10n * SCALE * SCALE) {
+        // Branch A：全平单腿或净差额 >= $10，仅平失衡净差额，完整保住已对冲底层！
+        targets.push({ dex: excessDex, signedQty: excessSign * delta });
+      } else {
+        // Branch B：失衡差额 < $10 且存在已对冲底层；按 HL <$10 非全平减仓规则，尝试配对减顶层+差额保住其余底层，否则全平双腿。
+        const min10Qty = effPx > 0n ? ceilDiv(10n * SCALE * SCALE, effPx * commonStep) * commonStep : hedged;
+        const k = topLayerQty >= min10Qty ? topLayerQty : min10Qty;
+        if (k > 0n && k < hedged) {
+          targets.push(
+            { dex: excessDex, signedQty: excessSign * (delta + k) },
+            { dex: otherDex, signedQty: otherSign * k },
+          );
+        } else {
+          targets.push(
+            { dex: 'xyz', signedQty: net.xyz },
+            { dex: 'io', signedQty: net.io },
+          );
+        }
+      }
+    }
+  } else {
+    for (const d of dexes) {
+      if (allowed.has(d) && net[d] !== 0n) targets.push({ dex: d, signedQty: net[d] });
+    }
+  }
+  const rawOrders = targets.map(t => buildLeg(t.dex, t.signedQty));
+  check(rawOrders.length > 0, 'NO_POSITION');
+  return orderBuyFirst(rawOrders);
+}
+
+// 将实盘账本层信息投影为 carry-v2 纯决策层数组；优先以权威 layersMeta 为准，无 v2 元数据时回退旧意图订单重建。
 export function cycleToCarryLayers(c: Cycle | null, meta: readonly LayerMeta[] | undefined): CarryV2Layer[] {
   if (!c) return [];
-  const activeCount = levels(c).layers;
-  if (activeCount <= 0) return [];
-  if (meta && meta.length >= activeCount) {
-    return meta.slice(0, activeCount).map((m, i) => ({
+  if (meta && meta.length > 0) {
+    return meta.map((m, i) => ({
       id: i + 1,
       side: m.side,
       entryAt: m.entryAt,
@@ -178,6 +320,8 @@ export function cycleToCarryLayers(c: Cycle | null, meta: readonly LayerMeta[] |
       lastFundingHour: m.lastFundingHour,
     }));
   }
+  const activeCount = levels(c).layers;
+  if (activeCount <= 0) return [];
   const activeGroups: Group[] = [];
   for (const g of c.intent.groups) {
     if (g.notSent) continue;
@@ -313,6 +457,13 @@ export function coversFees(openBp: number, exitBp: number) {
   return openBp + exitBp >= costs.rtNetBp;
 }
 
+export type PrepareOptions = {
+  layersMeta?: readonly LayerMeta[];
+  net?: Pair<bigint>;
+  cashStopUnits?: bigint;
+  depth1kOk?: boolean;
+};
+
 export function prepare(
   signal: Signal,
   current: Cycle | null,
@@ -322,6 +473,7 @@ export function prepare(
   funds: Awaited<ReturnType<typeof availability>> | null,
   cashUnits: bigint,
   cfg: CarryV2Config = LADDER_CARRY_V2_CONFIG,
+  opts?: PrepareOptions,
 ): Planned[] {
   const xQuote = checkBook(books.xyz, now);
   const iQuote = checkBook(books.io, now);
@@ -358,7 +510,7 @@ export function prepare(
     let cap = pctCap < maxLayerCap ? pctCap : maxLayerCap;
 
     // 单轮总名义硬上限 <= 36 USDC（3 档 × 12 USDC）。
-    const activeLayers = current ? levels(current).layers : 0;
+    const activeLayers = opts?.layersMeta?.length ? opts.layersMeta.length : (current ? levels(current).layers : 0);
     const usedEst = BigInt(activeLayers) * maxLayerCap;
     const cycleRemain = BigInt(MAX_CYCLE_CAP_USD) * SCALE - usedEst;
     if (cycleRemain < cap) cap = cycleRemain;
@@ -387,9 +539,10 @@ export function prepare(
     }
     if (qty <= 0n) throw new Error('NOTIONAL_TOO_SMALL');
 
-    // 按真实手续费（~3.456bp 现金往返 + 黄金限价带宽）预估最坏单次现金损耗，保护 -1 USDC 现金硬停开线，消除 30bp 虚高阻塞。
+    // 按真实手续费（~3.456bp 现金往返 + 黄金限价带宽）预估最坏单次现金损耗，保护当期现金停开线，消除 30bp 虚高阻塞。
+    const cashStopUnits = opts?.cashStopUnits ?? -parseUnits('1');
     const worstLoss = ceilDiv(qty * (xyzLim + ioLim) * 20n, SCALE * BPS);
-    check(cashUnits - worstLoss > -parseUnits('1'), 'LOSS_LIMIT');
+    check(cashUnits - worstLoss > cashStopUnits, 'LOSS_LIMIT');
 
     const size = formatUnits(qty);
     const legOrder = (dex: Dex, buy: boolean, quote: { bid: bigint; ask: bigint }, lim: bigint): Planned => {
@@ -413,15 +566,27 @@ export function prepare(
   }
 
   check(current && signal.side === opposite(current.side), 'NO_POSITION');
-  const { sizes, layers } = levels(current);
-  check(layers > 0, 'NO_POSITION');
-  const qty = parseUnits(sizes[layers - 1]);
+  let qty: bigint;
+  if (opts?.layersMeta?.length) {
+    qty = parseUnits(opts.layersMeta[opts.layersMeta.length - 1].qty);
+  } else {
+    const { sizes, layers } = levels(current);
+    check(layers > 0, 'NO_POSITION');
+    qty = parseUnits(sizes[layers - 1]);
+  }
+  if (opts?.net && opts.net.xyz * opts.net.io < 0n) {
+    const absX = opts.net.xyz < 0n ? -opts.net.xyz : opts.net.xyz;
+    const absI = opts.net.io < 0n ? -opts.net.io : opts.net.io;
+    const hedged = absX < absI ? absX : absI;
+    if (hedged > 0n && qty > hedged) qty = hedged;
+  }
   check(qty > 0n, 'NO_POSITION');
   const size = formatUnits(qty);
   const rawOrders = dexes.map((d): Planned => {
     const buy = (d === 'xyz') === xyzBuy;
     const q = d === 'xyz' ? xQuote : iQuote;
-    if (!signal.urgent && parseUnits(buy ? books[d].askSize : books[d].bidSize) < qty) {
+    // 正常平仓在存在 1k 深度（L0+L1 足以覆盖且限价内可吃）时不再被 L0 碎单误拒。
+    if (!signal.urgent && !opts?.depth1kOk && parseUnits(buy ? books[d].askSize : books[d].bidSize) < qty) {
       throw new Error('INSUFFICIENT_DEPTH');
     }
     const slipBps = signal.urgent ? URGENT_EXIT_BPS : dexLimitBps(d);
