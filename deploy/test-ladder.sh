@@ -391,7 +391,7 @@ sudo rm -- "$conf/flatten"
 wait_for '"state":"holding"'
 # 5b) 持仓期间 WAL 非空 -> 拒绝带仓切换
 sudo systemd-run --quiet --wait --collect -p User=xyz-io-ladder -p Group=xyz-io-ladder \
-  -p StateDirectory=xyz-io-ladder -p WorkingDirectory=/var/lib/xyz-io-ladder \
+  -p StateDirectory=xyz-io-ladder -p StateDirectoryMode=0700 -p WorkingDirectory=/var/lib/xyz-io-ladder \
   /bin/sh -c 'printf "pending\n" > intent.wal'
 if sudo bash dist/mock20.sh --upgrade-v2 2>/dev/null; then exit 1; fi
 [[ ! -e $conf/paused && ! -e $app.r20 ]]
@@ -649,7 +649,7 @@ set_stop_state partial
 if sudo bash dist/isolated.sh --recover-uncertain 2>/dev/null; then exit 1; fi
 set_stop_state uncertain
 sudo systemd-run --quiet --wait --collect -p User=xyz-io-ladder -p Group=xyz-io-ladder \
-  -p StateDirectory=xyz-io-ladder -p WorkingDirectory=/var/lib/xyz-io-ladder \
+  -p StateDirectory=xyz-io-ladder -p StateDirectoryMode=0700 -p WorkingDirectory=/var/lib/xyz-io-ladder \
   /bin/sh -c 'printf "bad\n" > intent.wal'
 if sudo bash dist/isolated.sh --recover-uncertain 2>/dev/null; then exit 1; fi
 sudo rm -f /var/lib/xyz-io-ladder/intent.wal

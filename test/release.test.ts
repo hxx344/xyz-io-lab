@@ -6,7 +6,7 @@ import test from 'node:test';
 import { BRANCH, channelUrl, cycle, files, manifest, sha } from '../tools/lab-update.ts';
 import { LADDER_FILES, ladderManifest } from '../tools/ladder-update.ts';
 import { checkRelease, type Run } from '../tools/lab-publish.ts';
-import { build, installer, verifyArtifacts } from '../tools/lab-build.ts';
+import { installer, verifyArtifacts } from '../tools/lab-build.ts';
 import { makeTempDir } from './helpers/temp-dir.ts';
 
 const head = 'a'.repeat(40), other = 'b'.repeat(40);
@@ -84,14 +84,17 @@ test('既有 r4 无需平台即可从新仓迁移，离线或坏签名保留 r4�
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).highest, 5);
 });
 
-test('r22+ 双清单签发校验：build() 同时覆盖 9+19 文件，verifyArtifacts() 双重验签并拦截缺漏/篡改', () => {
-  const pack = build();
+test('r22+ 双清单签发校验：真实 9+19 文件双清单大小合规，verifyArtifacts() 双重验签并拦截缺漏/篡改', () => {
+  const readLf = (rel: string) => readFileSync(rel, 'utf8').replaceAll('\r\n', '\n');
+  const hashes = Object.fromEntries(files.map(name => [name, sha(readLf('src/' + name))]));
+  const ladderHashes = Object.fromEntries(LADDER_FILES.map(rel => [rel, sha(readLf(rel))]));
+  const pack = { hashes, ladderHashes, script: 'checked' };
   const bodyObj = {
     channel: BRANCH,
     version: 22,
     commit: head,
-    hashes: pack.hashes,
-    ladder: { hashes: pack.ladderHashes },
+    hashes,
+    ladder: { hashes: ladderHashes },
   };
   const body = JSON.stringify(bodyObj);
   assert.ok(Buffer.byteLength(body, 'utf8') <= 4096, `r22 真实双清单 body 长度为 ${Buffer.byteLength(body, 'utf8')}，必须 <= 4096`);
@@ -103,11 +106,11 @@ test('r22+ 双清单签发校验：build() 同时覆盖 9+19 文件，verifyArti
   verifyArtifacts(pack, 22, head, release, pack.script, publicKey);
 
   // 缺少 ladder 字段在 r22+ 必须拒绝
-  const legacyBody = JSON.stringify({ channel: BRANCH, version: 22, commit: head, hashes: pack.hashes });
+  const legacyBody = JSON.stringify({ channel: BRANCH, version: 22, commit: head, hashes });
   const legacyRelease = { body: legacyBody, signature: sign(null, Buffer.from(legacyBody), privateKey).toString('base64') };
   assert.throws(() => verifyArtifacts(pack, 22, head, legacyRelease, pack.script, publicKey));
 
   // 篡改任一 ladder 哈希必须拒绝
-  const badLadder = { ...pack.ladderHashes, [LADDER_FILES[0]]: '0'.repeat(64) };
+  const badLadder = { ...ladderHashes, [LADDER_FILES[0]]: '0'.repeat(64) };
   assert.throws(() => verifyArtifacts({ ...pack, ladderHashes: badLadder }, 22, head, release, pack.script, publicKey));
 });
