@@ -15,7 +15,9 @@ import { addressOf, signedOrders } from '../live/sign.ts';
 import { formatUnits, parseUnits, topLimit, type Dex } from '../live/sizing.ts';
 import { agentExpiry, pairContext } from '../live/venue.ts';
 import { publicExecution } from '../src/reference-capture.ts';
-import { rollingBands } from '../src/reference-replay.ts';
+import {
+  CARRY_ALGO_VERSION, carryV2DynamicLimitBps, rollingBands,
+} from '../src/reference-replay.ts';
 import type { CarryV2Config, LiveBookTick, PairContext } from '../src/reference-types.ts';
 import { amounts, settle, settleDetailed } from '../ladder/accounting.ts';
 import { engine, type Driver } from '../ladder/engine.ts';
@@ -220,13 +222,27 @@ function setup(t: TestContext, opts: { config?: Partial<CarryV2Config>; startTim
   });
   let instance = wrapInstance(engine(log.read(), api));
 
-  async function tick(basisBp: number, dt = 1500, extra?: Parameters<typeof makeBookTick>[2]) {
+  async function tick(
+    basisBp: number,
+    dt = 1500,
+    extra?: Parameters<typeof makeBookTick>[2] | (() => Parameters<typeof makeBookTick>[2]),
+  ) {
     now += dt;
-    const tk = makeBookTick(now, basisBp, extra);
+    const resolvedExtra = typeof extra === 'function' ? extra() : extra;
+    const tk = makeBookTick(now, basisBp, resolvedExtra);
     if (flags.stale) tk.aAt = now - 2500;
     lastTick = tk;
     await instance.step(tk);
     return instance.view();
+  }
+
+  async function open(
+    basisBp: number,
+    dt = 2500,
+    extra?: Parameters<typeof makeBookTick>[2] | (() => Parameters<typeof makeBookTick>[2]),
+  ) {
+    await tick(basisBp, dt, extra);
+    return tick(basisBp, 600, extra);
   }
 
   async function warm(steps = 32, dt = 10_000, context?: PairContext | null, basisBp = 0) {
@@ -238,7 +254,7 @@ function setup(t: TestContext, opts: { config?: Partial<CarryV2Config>; startTim
   }
 
   return {
-    sim, tick, warm, log, api, flags,
+    sim, tick, open, warm, log, api, flags,
     now: () => now,
     setNow: (tMs: number) => { now = tMs; },
     delay: (ms: number) => { now += ms; },
@@ -248,28 +264,28 @@ function setup(t: TestContext, opts: { config?: Partial<CarryV2Config>; startTim
 }
 
 test('carry-v2 因果预热、三档加仓、Buy优先排序、黄金限价带宽、重启恢复、LIFO减仓与publicExecution校验', async t => {
-  const { tick, warm, sim, restart, log } = setup(t);
+  const { tick, open, warm, sim, restart, log } = setup(t);
   const warmed = await warm();
   assert.equal(warmed.rolling.policy, 'carry-v2');
   assert.equal(warmed.rolling.samples, 32);
   assert.ok(warmed.bands !== null);
 
-  // 未达门槛不发单
+  // 未达门槛不发单；单帧信号仅进入确认态（废除 1 帧 fastConfirm），满 2 帧 >=500ms 后逐档开至 3 档并封顶
   assert.equal((await tick(2.0)).layers, 0);
-  // 强信号（>= threshold + 2bp 快速确认，无人工延时）逐档开至 3 档并封顶
-  const l1 = await tick(18);
+  assert.equal((await tick(18, 2500)).layers, 0);
+  const l1 = await tick(18, 600);
   assert.equal(l1.layers, 1);
   assert.equal(l1.side, 'buyXyz');
   assert.ok(l1.rolling.prepMs && l1.rolling.prepMs.last !== null);
-  assert.equal((await tick(18)).layers, 2);
-  assert.equal((await tick(18)).layers, 3);
-  assert.equal((await tick(35)).layers, 3);
+  assert.equal((await open(18)).layers, 2);
+  assert.equal((await open(18)).layers, 3);
+  assert.equal((await open(35)).layers, 3);
 
   // 重启恢复 3 档持仓与 layersMeta，反向回归逐档 LIFO 平仓并完整核账
   restart();
-  assert.equal((await tick(0, 1500)).layers, 2);
-  assert.equal((await tick(0, 1500)).layers, 1);
-  const close = await tick(0, 1500);
+  assert.equal((await tick(0, 2500)).layers, 2);
+  assert.equal((await tick(0, 2500)).layers, 1);
+  const close = await tick(0, 2500);
   assert.equal(close.layers, 0);
   assert.equal(close.cycles, 1);
   assert.equal(close.feeUsdc, 0.024);
@@ -294,7 +310,7 @@ test('carry-v2 因果预热、三档加仓、Buy优先排序、黄金限价带�
   assert.equal(publicExecution({ ...close, account: sim.user }, Date.now()), null);
   assert.equal(publicExecution(close, Date.now() + 5001), null);
 
-  // 验证全部 6 笔委托：[Buy 腿先, Sell 腿后]、等量反向、IOC、单腿 <= 12 USDC、黄金限价带宽（xyz +5bp / io +6bp）
+  // 验证全部 6 笔委托：[Buy 腿先, Sell 腿后]、等量反向、IOC、单腿 <= 12 USDC、Fix-02 动态限价基线（11bp）
   assert.equal(sim.orders().length, 6);
   for (const [i, orders] of sim.orders().entries()) {
     assert.equal(orders.length, 2);
@@ -305,16 +321,16 @@ test('carry-v2 因果预热、三档加仓、Buy优先排序、黄金限价带�
     if (i < 3) assert.ok(orders.every(o => Number(o.s) * Number(o.p) <= 12));
   }
 
-  // 验证黄金限价带宽精度（xyz +5bp / io +6bp 向内取整）
+  // 验证 Fix-02 动态限价基线精度（11bp 向内取整）
   const mkt = { asset: 130001, szDecimals: 3 };
-  assert.equal(formatUnits(limitUnits(parseUnits('120.01'), mkt, true, XYZ_LIMIT_BPS)), '120.07');
-  assert.equal(formatUnits(limitUnits(parseUnits('120.06'), mkt, false, IO_LIMIT_BPS)), '119.99');
+  assert.equal(formatUnits(limitUnits(parseUnits('120.01'), mkt, true, XYZ_LIMIT_BPS)), '120.14');
+  assert.equal(formatUnits(limitUnits(parseUnits('120.06'), mkt, false, IO_LIMIT_BPS)), '119.93');
   assert.deepEqual(orderBuyFirst([{ buy: false, id: 'sell' }, { buy: true, id: 'buy' }]).map(x => x.id), ['buy', 'sell']);
 
   // 下一轮可反向开空 XYZ / 多 IO（且 Buy 腿 IO 排第一！）
   restart();
   await warm();
-  const rev = await tick(-10, 7000);
+  const rev = await open(-10, 7000);
   assert.equal(rev.side, 'sellXyz');
   assert.equal(rev.layers, 1);
   const lastBatch = sim.orders().at(-1)!;
@@ -325,144 +341,140 @@ test('carry-v2 因果预热、三档加仓、Buy优先排序、黄金限价带�
   assert.equal(sim.changes.length, 0);
 });
 
-test('移除旧 4bp 与 30bp 阻塞：中低边际正套息可顺利开仓；深度限流 <= 0.7*io_BBO 且 slip1k > 4bp 拒开', async t => {
-  const { tick, warm, sim } = setup(t);
+test('移除旧 4bp 与 30bp 阻塞：中低边际可顺利开仓；双腿深度限流 <= 0.42*min(xyz,io) 且 slip1k > 4.5bp 拒开', async t => {
+  const { open, warm, sim, now } = setup(t);
   assert.equal(coversFees(1.0, 0.3), true);
   assert.equal(coversFees(0.5, 0.5), false);
-  const posCarryCtx: PairContext = {
-    at: Date.now(), aMark: 120, bMark: 120, aOracle: 120, bOracle: 120,
+  const mkCtx = (at: () => number): PairContext => ({
+    at: at(), aMark: 120, bMark: 120, aOracle: 120, bOracle: 120,
     aFund: 0, bFund: 0.0001, aIsolated: false, bIsolated: false, aGrowth: true, bGrowth: true,
-  };
-  await warm(32, 10_000, posCarryCtx);
-  posCarryCtx.at = Date.now();
+  });
+  await warm(32, 10_000, mkCtx(now));
 
-  // io slip1k = 5bp (> 4bp) 阻断开仓
-  const slipBlocked = await tick(8, 1500, { ioSlip1kBp: 5.0, context: { ...posCarryCtx, at: Date.now() + 1500 } });
+  // io slip1k = 5bp (> 4.5bp) 阻断开仓
+  const slipBlocked = await open(8, 2500, () => ({ ioSlip1kBp: 5.0, context: mkCtx(now) }));
   assert.equal(slipBlocked.layers, 0);
   assert.equal(sim.calls.length, 0);
 
-  // io BBO 深度仅 0.1 股 (~12 USDC)，0.7 * 12 = 8.4 < 10 USDC -> 深度不足不发单
-  const thin = await tick(8, 1500, { bSz: 0.1, context: { ...posCarryCtx, at: Date.now() + 1500 } });
+  // io BBO 深度 0.18 股 (~21.6 USDC)，0.42 * 21.6 = 9.07 < 10 USDC -> 深度不足不发单
+  const thin = await open(8, 2500, () => ({ bSz: 0.18, context: mkCtx(now) }));
   assert.equal(thin.layers, 0);
-  assert.equal(thin.rolling.moved, 1);
   assert.equal(sim.calls.length, 0);
 
-  // 正常中低价差（basis = 3.5bp，execOpen ~2.7bp < 旧 4bp 死门槛，配合 +1bp/h 套息）通过 2 帧确认后顺利开仓！
-  const c1 = await tick(3.5, 1500, { bSz: 0.13, context: { ...posCarryCtx, at: Date.now() + 1500 } });
+  // 独立干净基线（fair === 0）：中低价差 basis = 4.5bp（execOpen = 3.33bp < 旧 4bp 死门槛）配合充足深度经 2 帧>=500ms 确认后顺利开仓！
+  const lowCtx = setup(t);
+  await lowCtx.warm(32, 10_000, mkCtx(lowCtx.now));
+  const c1 = await lowCtx.tick(4.5, 2500, () => ({ bSz: 0.215, context: mkCtx(lowCtx.now) }));
   assert.equal(c1.layers, 0);
-  const opened = await tick(3.5, 1500, { bSz: 0.13, context: { ...posCarryCtx, at: Date.now() + 1500 } });
+  const opened = await lowCtx.tick(4.5, 600, () => ({ bSz: 0.215, context: mkCtx(lowCtx.now) }));
   assert.equal(opened.layers, 1);
-  // bSz=0.13 => ioDepth ≈ 15.6 USD => 0.7 * 15.6 ≈ 10.92 USD（<= 10.92 USD 截断）
-  const qty = Number(sim.orders()[0][0].s);
+  // bSz=0.215 => ioDepth ≈ 25.8 USD => 0.42 * 25.8 ≈ 10.84 USD（<= 11.2 USD 截断）
+  const qty = Number(lowCtx.sim.orders()[0][0].s);
   assert.ok(qty * 120 <= 11.2 && qty * 120 >= 10, `depth-sliced notional ${qty * 120} should be in [10, 11.2]`);
 });
 
-test('临近资费结算安全垫（T-15m）：正套息开仓加分且持仓临近整点暂留收资费，过整点后正常平仓', async t => {
-  // 设在整点前 10 分钟（minsToSettle = 10 min，wSettle = 1.0）
+test('carry-v3.5 整点保护：T-6m 禁开新仓（高正套息例外）、废除 holding_for_funding、负套息 T-15m 让利提早平仓', async t => {
   const baseHour = 1_800_000_000_000;
-  const settleHour = baseHour + 3_600_000;
-  const start = baseHour + 44 * 60_000;
-  const { tick, api, now, setNow, sim } = setup(t, { startTime: start });
-  const origInfo = api.venue.info;
-  let settledQty = { xyz: 0n, io: 0n };
-  api.venue.info = async q => {
-    if (sim.positions.xyz !== 0n) settledQty = { xyz: sim.positions.xyz, io: sim.positions.io };
-    if (q.type === 'userFunding' && settledQty.xyz !== 0n) {
-      return [
-        { time: settleHour + 100, delta: { type: 'funding', coin: 'xyz:NVDA', szi: formatUnits(settledQty.xyz), usdc: '0.0012' } },
-        { time: settleHour + 100, delta: { type: 'funding', coin: 'io:NVDA', szi: formatUnits(settledQty.io), usdc: '0.0012' } },
-      ];
-    }
-    return origInfo(q);
-  };
-  const ctx = (): PairContext => ({
-    at: now(), aMark: 120, bMark: 120, aOracle: 120, bOracle: 120,
-    aFund: -0.0001, bFund: 0.0001, // buyXyz carry = +2.0 bp/h
+  const start = baseHour + 50 * 60_000;
+  const { tick, open, now, sim } = setup(t, { startTime: start });
+  const mkNeutral = (at: () => number): PairContext => ({
+    at: at(), aMark: 120, bMark: 120, aOracle: 120, bOracle: 120,
+    aFund: 0, bFund: 0, aIsolated: false, bIsolated: false, aGrowth: true, bGrowth: true,
+  });
+  const mkPos = (at: () => number): PairContext => ({
+    at: at(), aMark: 120, bMark: 120, aOracle: 120, bOracle: 120,
+    aFund: -0.0001, bFund: 0.0001, // buyXyz carry = +2.0 bp/h >= 1.0
     aIsolated: false, bIsolated: false, aGrowth: true, bGrowth: true,
   });
-  // 预热 32 帧 × 10s = 5m20s -> now ≈ baseHour + 49m20s（距整点约 10.7 分钟！）
-  for (let i = 0; i < 32; i++) await tick(0, 10_000, { context: ctx() });
+  const mkNeg = (at: () => number): PairContext => ({
+    at: at(), aMark: 120, bMark: 120, aOracle: 120, bOracle: 120,
+    aFund: 0.00015, bFund: 0, // buyXyz carry = -1.5 bp/h
+    aIsolated: false, bIsolated: false, aGrowth: true, bGrowth: true,
+  });
+  // 预热 32 帧 × 10s = 5m20s -> now ≈ :55:20（距整点 ~4.7 分钟 <= 6m！）
+  for (let i = 0; i < 32; i++) await tick(0, 10_000, () => ({ context: mkNeutral(now) }));
 
-  // 在距整点 ~10.6 分钟处开第 1 档 buyXyz（execOpenBp ≈ 5.2bp）
-  const opened = await tick(6.0, 1500, { context: ctx() });
+  // 1) T-4.7m 中性套息被 preHourNoOpenMin=6 禁开
+  assert.equal((await open(8, 2500, () => ({ context: mkNeutral(now) }))).layers, 0);
+  assert.equal(sim.calls.length, 0);
+
+  // 2) 高正套息（+2bp/h >= 1.0）允许在 T-4.5m 开仓，且回落至目标毛利即直接平仓（不再锁死 holding_for_funding）
+  const opened = await open(8, 2500, () => ({ context: mkPos(now) }));
   assert.equal(opened.layers, 1);
-  assert.ok(opened.rolling.settleCushionBp >= 1.9, `expected settleCushionBp ~2.0, got ${opened.rolling.settleCushionBp}`);
+  const closedPos = await tick(0, 2500, () => ({ context: mkPos(now) }));
+  assert.equal(closedPos.layers, 0);
+  assert.equal(closedPos.rolling.holdingForFunding, false);
+  assert.deepEqual(publicExecution(closedPos, now()), closedPos);
 
-  // basis 回落至 0.8bp -> edgeNetBp ≈ 5.2 - 1.6 - 1.21 ≈ 2.4bp：
-  // 超过常规平仓目标 (2.0bp) 但低于 2.0 + imminentFundingBp (4.0bp) -> 触发 holding_for_funding 暂留收资费！
-  const held = await tick(0.8, 1500, { context: ctx() });
-  assert.equal(held.layers, 1);
-  assert.equal(held.reason, 'holding_for_funding');
-  assert.equal(held.rolling.holdingForFunding, true);
-  assert.deepEqual(publicExecution(held, now()), held);
-
-  // 跨过整点（minsToSettle = 58 min，imminentFundingBp = 0）结算资费后，同价差经确认直接自然平仓！
-  setNow(baseHour + 62 * 60_000);
-  await tick(0.8, 1500, { context: ctx() }); // 先完成整点核账 + 第 1 帧确认
-  const closed = await tick(0.8, 1500, { context: ctx() });
-  assert.equal(closed.layers, 0);
-  assert.equal(closed.cycles, 1);
+  // 3) 负套息（-1.5bp/h）在 T-12.7m（6m < minsToSettle <= 15m）触发 1.5bp 让利（tgtGross 从 4.8bp 降至 3.3bp），提前平仓免扣大额负资费
+  const negCtx = setup(t, { startTime: baseHour + 42 * 60_000 });
+  for (let i = 0; i < 32; i++) await negCtx.tick(0, 10_000, () => ({ context: mkNeutral(negCtx.now) })); // 落于 :47:20 (T-12.7m)
+  assert.equal((await negCtx.open(10, 2500, () => ({ context: mkNeutral(negCtx.now) }))).layers, 1);
+  // basis=10 开（120.01/120.12），basis=4.5 平（120.00/120.06）-> grossNowBp ≈ +4.17bp：低于常规 4.8bp 但高于负套息让利后 3.3bp
+  assert.equal((await negCtx.tick(4.5, 2500, () => ({ context: mkNeutral(negCtx.now) }))).layers, 1);
+  const earlyExit = await negCtx.tick(4.5, 2500, () => ({ context: mkNeg(negCtx.now) }));
+  assert.equal(earlyExit.layers, 0, '负套息临近整点应凭让利提前平仓');
 });
 
 test('新帧刷新门控：必须双腿源时间均严格推进后才触发下一笔下单', async t => {
-  const { tick, warm, now } = setup(t);
+  const { tick, open, warm, now } = setup(t);
   await warm();
-  const l1 = await tick(10, 1500);
+  const l1 = await open(10);
   assert.equal(l1.layers, 1);
   const fillA = now() - 30, fillB = now() - 25;
 
   // 仅 aAt 推进而 bAt 未变 -> refresh_wait，绝不重复加仓
-  const waitOnlyA = await tick(18, 1500, { aAt: fillA + 500, bAt: fillB });
+  const waitOnlyA = await open(18, 2500, () => ({ aAt: fillA + 500, bAt: fillB }));
   assert.equal(waitOnlyA.layers, 1);
 
-  // 双腿源时间均严格晚于上次下单 -> 立即允许加仓第 2 档
-  const l2 = await tick(18, 1500, { aAt: fillA + 1500, bAt: fillB + 1500 });
+  // 双腿源时间均严格晚于上次下单 -> 经 2 帧确认后允许加仓第 2 档
+  const l2 = await open(18, 2500, () => ({ aAt: now() - 30, bAt: now() - 25 }));
   assert.equal(l2.layers, 2);
 });
 
-test('熔断器：常规 iocCancelRejected 零成交绝不误触；60s 内 4 次 oracleRejected 触发 15s 退避并自动恢复', async t => {
-  const { tick, warm, flags, delay, sim } = setup(t);
+test('熔断器：常规 iocCancelRejected 零成交绝不误触；60s 内 3 次 oracleRejected 触发 30s 退避并自动恢复', async t => {
+  const { tick, open, warm, flags, delay, sim } = setup(t);
   await warm();
 
   // 连续 6 次常规 iocCancelRejected 零成交 -> 绝不触发熔断
   flags.rejectError = 'iocCancelRejected';
   for (let i = 0; i < 6; i++) {
-    const r = await tick(12, 6500);
+    const r = await open(12, 6500);
     assert.equal(r.layers, 0);
     assert.notEqual(r.reason, 'circuit');
     assert.equal(r.rolling.cbUntil, null);
   }
 
-  // 恢复正常立刻能成交
+  // 恢复正常立刻能成交并平仓
   flags.rejectError = null;
-  assert.equal((await tick(12, 6500)).layers, 1);
+  assert.equal((await open(12, 6500)).layers, 1);
   assert.equal((await tick(0, 2500)).layers, 0);
 
-  // 60s 内连续 4 次 oracleRejected（间隔 6.5s，总计 26s < 60s）-> 触发 15s 熔断退避
+  // 60s 内连续 3 次 oracleRejected（cbThreshold=3）-> 触发 30s 熔断退避
   flags.rejectError = 'oracleRejected';
-  for (let i = 0; i < 4; i++) {
-    await tick(12, 6500);
+  for (let i = 0; i < 3; i++) {
+    await open(12, 6500);
   }
   flags.rejectError = null;
   const callsBeforeCooldown = sim.calls.length;
-  const tripped = await tick(12, 6500);
+  const tripped = await open(12, 6500);
   assert.equal(tripped.reason, 'circuit');
   assert.ok(tripped.rolling.cbUntil !== null && tripped.rolling.cbUntil > Date.now());
   assert.equal(sim.calls.length, callsBeforeCooldown);
   assert.deepEqual(publicExecution(tripped, Date.now()), tripped);
 
-  // 冷却 15s 后自动恢复交易
-  delay(16_000);
-  const recovered = await tick(12, 1500);
+  // 冷却 30s 后自动恢复交易
+  delay(31_000);
+  const recovered = await open(12, 2500);
   assert.equal(recovered.layers, 1);
 });
 
 test('逐仓 noCross 强平守卫：<12% 停开、<8% 紧急原子只减；cross 全仓腿零误伤', async t => {
-  const { tick, warm, flags, sim } = setup(t);
+  const { tick, open, warm, flags, sim } = setup(t);
   await warm();
 
   // 先开第 1 档（默认 cross 全仓，liqDistPct 为 null，零误伤）
-  const l1 = await tick(10, 1500);
+  const l1 = await open(10);
   assert.equal(l1.layers, 1);
   assert.equal(l1.rolling.liqDistPct, null);
 
@@ -470,17 +482,17 @@ test('逐仓 noCross 强平守卫：<12% 停开、<8% 紧急原子只减；cross
   flags.isolatedLeg = { dex: 'xyz', liqPx: '108', posVal: '12' };
   const guarded = await tick(16, 21_000); // 触发 reconcile 刷新 isolated liqDistPct，不平仓
   assert.equal(guarded.layers, 1);
-  const blockedAdd = await tick(20, 1500);
+  const blockedAdd = await open(20);
   assert.equal(blockedAdd.layers, 1, '逐仓距强平 < 12% 必须禁止加仓');
   assert.equal(blockedAdd.reason, 'liqguard');
   assert.ok(blockedAdd.rolling.liqDistPct !== null && blockedAdd.rolling.liqDistPct < 12);
   assert.deepEqual(publicExecution(blockedAdd, Date.now()), blockedAdd);
 
-  // 逐仓距强平恶化至 6%（112.8 / 120 -> 6% < 8%）-> 立即触发原子只减平仓！
+  // 逐仓距强平恶化至 6%（112.8 / 120 -> 6% < 8%）-> 立即触发原子只减平仓（20bp 紧急限价）！
   flags.isolatedLeg = { dex: 'xyz', liqPx: '112.8', posVal: '12' };
   const callsBeforeEmergency = sim.calls.length;
   await tick(16, 21_000); // 刷新强平距离至 6%
-  const reduced = await tick(16, 1500);
+  const reduced = await tick(16, 2500);
   assert.equal(reduced.layers, 0, '逐仓距强平 < 8% 必须立即原子只减');
   assert.equal(sim.calls.length, callsBeforeEmergency + 1);
   const rescueBatch = sim.orders().at(-1)!;
@@ -566,36 +578,36 @@ test('v1 账本停新升级零写盘不篡改 state.json，且 WAL 崩溃恢复�
 });
 
 test('l2_conflict 冲突重预热期间，持仓仍可平仓，绝不加仓；签名期间行情失效应中止写意图', async t => {
-  const { tick, warm, log, api, sim, flags } = setup(t);
+  const { tick, open, warm, log, api, sim, flags } = setup(t);
   await warm();
-  assert.equal((await tick(10, 1500)).layers, 1);
+  assert.equal((await open(10)).layers, 1);
 
   // 用独立 estimator 验证冷启动态：允许平仓，拒绝加仓
   const est = createLadderEstimator('NVDA');
   const now = Date.now(), c = log.read().cycle!;
   const coldTick = makeBookTick(now, 15);
   assert.equal(decideCarryV2({ estimator: est, tick: coldTick, current: c, layersMeta: log.read().layersMeta, now, allowOpen: true }).signal, null);
-  const closeTick = makeBookTick(now + 1000, 0);
-  const closeDec = decideCarryV2({ estimator: est, tick: closeTick, current: c, layersMeta: log.read().layersMeta, now: now + 1000, allowOpen: false });
+  const closeTick = makeBookTick(now + 2500, 0);
+  const closeDec = decideCarryV2({ estimator: est, tick: closeTick, current: c, layersMeta: log.read().layersMeta, now: now + 2500, allowOpen: false });
   assert.equal(closeDec.signal?.kind, 'close');
 
   // 签名期间行情失效 -> 不发单、不增加 cycle group
   const callsBefore = sim.calls.length;
   const origSign = api.sign;
   api.sign = g => { flags.valid = false; return origSign(g); };
-  const aborted = await tick(0, 1500);
+  const aborted = await tick(0, 2500);
   assert.equal(sim.calls.length, callsBefore);
   assert.equal(aborted.layers, 1);
 });
 
 for (const mode of ['one', 'partial'] as const) test(mode + ' 只减已证实敞口，单次失衡自动追平恢复且不永久锁 partial', async t => {
-  const { sim, tick, warm, restart, log } = setup(t);
+  const { sim, tick, open, warm, restart, log } = setup(t);
   await warm();
   sim.state.mode = mode;
-  assert.equal((await tick(12, 1500)).state, 'attention');
+  assert.equal((await open(12)).state, 'attention');
   assert.equal(log.read().stop, null);
   restart();
-  const final = await tick(0, 1500);
+  const final = await tick(0, 2500);
   assert.equal(final.xyzQty, 0);
   assert.equal(final.ioQty, 0);
   assert.equal(log.read().stop, null);
@@ -603,43 +615,43 @@ for (const mode of ['one', 'partial'] as const) test(mode + ' 只减已证实敞
   assert.ok(sim.orders()[1].every(o => o.r));
   assert.equal(sim.orders()[1].length, mode === 'one' ? 1 : 2);
   sim.state.mode = 'both';
-  const reopened = await tick(15, 8000);
+  const reopened = await open(15, 8000);
   assert.equal(reopened.layers, 1);
   assert.equal(sim.calls.length, 3);
 });
 
 test('未知响应重启不重发，缺证时不接管，后续只允许已确认的正常减仓', async t => {
-  const { sim, tick, warm, restart } = setup(t);
+  const { sim, tick, open, warm, restart } = setup(t);
   await warm();
   sim.state.loseAck = sim.state.unknown = true;
-  assert.equal((await tick(12, 1500)).xyzQty, null);
+  assert.equal((await open(12)).xyzQty, null);
   restart();
-  await tick(0, 1500);
+  await tick(0, 2500);
   assert.equal(sim.calls.length, 1);
   sim.state.loseAck = sim.state.unknown = false;
-  assert.equal((await tick(15, 1500)).layers, 1);
-  assert.equal((await tick(0, 1500)).layers, 0);
+  assert.equal((await tick(15, 2500)).layers, 1);
+  assert.equal((await tick(0, 2500)).layers, 0);
   assert.equal(sim.calls.length, 2);
 });
 
 test('手动停新、过期、非独占、累计现金越线 -1 USDC 和损坏账本均不允许加仓', async t => {
-  const { sim, tick, warm, flags, restart, log } = setup(t);
+  const { sim, tick, open, warm, flags, restart, log } = setup(t);
   await warm();
-  flags.paused = true; await tick(12, 1500); flags.paused = false;
-  flags.stopped = false; await tick(12, 1500); flags.stopped = true;
-  flags.stale = true; await tick(12, 1500); flags.stale = false;
-  sim.state.leverage = 2; await tick(12, 21_000); sim.state.leverage = 1;
+  flags.paused = true; await open(12); flags.paused = false;
+  flags.stopped = false; await open(12); flags.stopped = true;
+  flags.stale = true; await open(12); flags.stale = false;
+  sim.state.leverage = 2; await open(12, 21_000); sim.state.leverage = 1;
   assert.equal(sim.calls.length, 0);
 
   sim.state.loss = true;
-  const r = await tick(12, 21_000);
+  const r = await open(12, 21_000);
   assert.equal(r.cashUsdc, -1.2);
   assert.equal(r.reason, 'loss');
   restart();
   await warm(32, 10_000, null, 8);
-  await tick(20, 1500);
+  await open(20);
   assert.equal(sim.calls.length, 1);
-  await tick(0, 1500);
+  await tick(0, 2500);
   assert.ok(sim.orders()[1].every(o => o.r));
   assert.throws(() => journal(sim.dir, 'new-account').read());
   assert.throws(log.init);
@@ -668,31 +680,31 @@ test('跨整点核实两盘资金费，不猜测缺失的结算，返还仅为�
 });
 
 test('同一轮加仓或平仓双腿均零成交不触发强平，不计档，重启延续原仓', async t => {
-  const { sim, tick, warm, restart } = setup(t);
+  const { sim, tick, open, warm, restart } = setup(t);
   await warm();
-  assert.equal((await tick(14, 1500)).layers, 1);
+  assert.equal((await open(14)).layers, 1);
   sim.state.mode = 'miss';
-  assert.equal((await tick(14, 1500)).layers, 1);
+  assert.equal((await open(14)).layers, 1);
   restart();
   sim.state.mode = 'rejectExit';
-  assert.equal((await tick(0, 1500)).layers, 1);
+  assert.equal((await tick(0, 2500)).layers, 1);
   sim.state.mode = 'both';
   // Fix-09 重启后保留持久化 EWMA，无需重新 30 帧预热即可延续原仓直接加仓与平仓
-  assert.equal((await tick(14, 1500)).layers, 2);
-  assert.equal((await tick(0, 1500)).layers, 1);
-  assert.equal((await tick(0, 1500)).cycles, 1);
+  assert.equal((await open(14)).layers, 2);
+  assert.equal((await tick(0, 2500)).layers, 1);
+  assert.equal((await tick(0, 2500)).cycles, 1);
 });
 
 test('拒单腿从未建单（unknownOid）且盘口缺失：先减已证实另一腿，过 expiresAfter+5s 后自动证明归零恢复', async t => {
-  const { sim, tick, warm, api, log } = setup(t);
+  const { sim, tick, open, warm, api, log } = setup(t);
   await warm();
   sim.state.mode = 'one';
   const { info, snapshot } = api.venue;
   api.venue.info = async q => q.type === 'orderStatus' && sim.statuses.get(String(q.oid))?.order.coin === 'io:NVDA'
     ? { status: 'unknownOid' } : info(q);
-  await tick(10, 1500);
+  await open(10);
   api.venue.snapshot = async d => { assert.equal(d, 'xyz'); return snapshot(d); };
-  const r = await tick(0, 1500);
+  const r = await tick(0, 2500);
   assert.equal(sim.orders().length, 2);
   assert.equal(sim.orders()[1].length, 1);
   assert.ok(sim.orders()[1][0].r);
@@ -711,20 +723,20 @@ test('拒单腿从未建单（unknownOid）且盘口缺失：先减已证实另�
 });
 
 test('持久意图丢回执时不再加仓，仍能核实后平仓', async t => {
-  const { sim, tick, warm, log, restart } = setup(t);
+  const { sim, tick, open, warm, log, restart } = setup(t);
   await warm();
-  assert.equal((await tick(10, 1500)).layers, 1);
+  assert.equal((await open(10)).layers, 1);
   const s = log.read();
   delete s.cycle!.intent.groups[0].ack;
   log.save(s);
   restart();
   await warm(32, 10_000, null, 7);
-  assert.equal((await tick(17, 1500)).reason, 'uncertain');
+  assert.equal((await open(17)).reason, 'uncertain');
   assert.equal(sim.calls.length, 1);
-  assert.equal((await tick(0, 1500)).layers, 0);
+  assert.equal((await tick(0, 2500)).layers, 0);
 });
 
-test('单独发行，不包含旧导入、旧账本、自动更新和实测入口，且包含四基线升级与诊断恢复入口', () => {
+test('单独发行，不包含旧导入、旧账本、自动更新和实测入口，且包含五基线升级（含 r20）与诊断恢复入口', () => {
   const { script } = ladderPackage();
   assert.doesNotMatch(script, /live-keys\.json|openImport\(|nvda-one\.sh|lab-update\.ts|--capture/);
   assert.match(script, /--activate-nvda-12x3/);
@@ -736,6 +748,7 @@ test('单独发行，不包含旧导入、旧账本、自动更新和实测入�
   assert.match(script, /72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5/);
   assert.match(script, /c04ab22f9bd507a5a66b486548feaa8565d0d0d41ecfec572926d73ea7ea671e/);
   assert.match(script, /82ff1d5c3b80f00300a95f68a3dcc45ad504191e334011901a3f7d66d0e270f9/);
+  assert.match(script, /fd964e5ecd1ae60c506a2fa72815835bbce06548ac17c3e4d5ac7e8e5c315ef8/);
 });
 
 test('端到端热路径实测（真实 --serve 隔离签名子进程 + 真实 intent.wal）：P50 < 2.0ms 且 P95 < 3.0ms', async t => {
@@ -873,9 +886,12 @@ test('端到端热路径实测（真实 --serve 隔离签名子进程 + 真实 i
     benchApp.estimator.importState(app.estimator.exportState());
     await benchApp.refresh(true);
     const liveNow = Date.now();
-    const tk = makeBookTick(liveNow, 12, { aAt: liveNow - 15, bAt: liveNow - 10 });
+    // 先注入 600ms 前的首确认帧（仅推进 confirmCount=1 不发单），再对第 2 帧实测真实签名+WAL 热路径耗时
+    const tk1 = makeBookTick(liveNow - 600, 12, { aAt: liveNow - 615, bAt: liveNow - 610 });
+    await benchApp.step(tk1);
+    const tk2 = makeBookTick(liveNow, 12, { aAt: liveNow - 15, bAt: liveNow - 10 });
     tickStartAt = performance.now();
-    await benchApp.step(tk);
+    await benchApp.step(tk2);
     lastView = benchApp.view();
   }
 
@@ -889,9 +905,9 @@ test('端到端热路径实测（真实 --serve 隔离签名子进程 + 真实 i
 });
 
 test('R3 P0 #1 回归：后台 backgroundTick 与 step 平仓/开仓重叠绝不并发重入 reconcile 或双倍记账', async t => {
-  const { tick, warm, api, log, instance, delay } = setup(t);
+  const { tick, open, warm, api, log, instance, delay } = setup(t);
   await warm();
-  assert.equal((await tick(14, 1500)).layers, 1);
+  assert.equal((await open(14)).layers, 1);
 
   // 让 backgroundTick 挂起在 guard()，同时 step() 触发平仓完成整轮核账
   let releaseGuard!: () => void;
@@ -912,7 +928,7 @@ test('R3 P0 #1 回归：后台 backgroundTick 与 step 平仓/开仓重叠绝不
   await guardReached;
 
   // 在后台挂起期间完成平仓并核账（cycles 应严格为 1，feeUsdc 为单轮 0.008）
-  const closed = await tick(0, 1500);
+  const closed = await tick(0, 2500);
   assert.equal(closed.layers, 0);
   assert.equal(closed.cycles, 1);
   assert.equal(closed.feeUsdc, 0.008);
@@ -927,19 +943,19 @@ test('R3 P0 #1 回归：后台 backgroundTick 与 step 平仓/开仓重叠绝不
 });
 
 test('R3 P0 #2 回归：carry-v2 LIFO [1, 2, 1, 2, 3] 高抛低吸不误触累计 p.overCap 强平停机', async t => {
-  const { tick, warm, log } = setup(t);
+  const { tick, open, warm, log } = setup(t);
   await warm();
   const progression: (number | null)[] = [];
   // L1 开仓（basis=18）
-  progression.push((await tick(18, 1500)).layers);
+  progression.push((await open(18)).layers);
   // L2 开仓（basis=18）
-  progression.push((await tick(18, 1500)).layers);
+  progression.push((await open(18)).layers);
   // L2 平仓（basis=0，保留 L1）
-  progression.push((await tick(0, 1500)).layers);
+  progression.push((await tick(0, 2500)).layers);
   // 重开 L2（累计第 3 笔开仓，在仓 2 层）
-  progression.push((await tick(18, 1500)).layers);
+  progression.push((await open(18)).layers);
   // 再开 L3（累计第 4 笔开仓 ~$47.5 > $36，但活跃在仓仅 3 层 <= $36！）
-  const at3 = await tick(18, 1500);
+  const at3 = await open(18);
   progression.push(at3.layers);
   assert.deepEqual(progression, [1, 2, 1, 2, 3]);
   assert.equal(at3.state, 'holding');
@@ -947,9 +963,9 @@ test('R3 P0 #2 回归：carry-v2 LIFO [1, 2, 1, 2, 3] 高抛低吸不误触累�
   assert.equal(log.read().stop, null);
 
   // 全部 3 层平仓归零并完成核算
-  assert.equal((await tick(0, 1500)).layers, 2);
-  assert.equal((await tick(0, 1500)).layers, 1);
-  const flat = await tick(0, 1500);
+  assert.equal((await tick(0, 2500)).layers, 2);
+  assert.equal((await tick(0, 2500)).layers, 1);
+  const flat = await tick(0, 2500);
   assert.equal(flat.layers, 0);
   assert.equal(flat.cycles, 1);
   assert.equal(log.read().stop, null);
@@ -1008,16 +1024,16 @@ test('R3 P1 #3 回归：--serve 签名子进程崩溃自动退避重建并继续
   await assert.rejects(() => deadSup.sign(makeGroup(3)), /SIGNER_FATAL/);
   assert.equal(fatalCalled, true);
 
-  const { tick, warm, api } = setup(t);
+  const { open, warm, api } = setup(t);
   await warm();
   api.sign = async () => { throw Error('SIGNER_FATAL'); };
-  await assert.rejects(() => tick(14, 1500), /SIGNER_FATAL/);
+  await assert.rejects(() => open(14), /SIGNER_FATAL/);
 });
 
 test('R3 P1 #4 回归：持仓跨整点结算资费后多次重启，layersMeta[*].fundingUsd 不重复累加', async t => {
   const baseHour = 1_800_000_000_000;
   const settleHour = baseHour + 3_600_000;
-  const { tick, warm, api, sim, log, setNow, restart, instance } = setup(t, { startTime: baseHour + 45 * 60_000 });
+  const { open, warm, api, sim, log, setNow, restart, instance } = setup(t, { startTime: baseHour + 45 * 60_000 });
   let entryQty = { xyz: 0n, io: 0n };
   const origInfo = api.venue.info;
   api.venue.info = async q => {
@@ -1031,7 +1047,7 @@ test('R3 P1 #4 回归：持仓跨整点结算资费后多次重启，layersMeta[
     return origInfo(q);
   };
   await warm();
-  assert.equal((await tick(14, 1500)).layers, 1);
+  assert.equal((await open(14)).layers, 1);
 
   // 跨过整点并完成核账（累计实结资金费 +$0.002 ≈ +1.68bp，持仓保持开启）
   setNow(settleHour + 5 * 60_000);
@@ -1109,34 +1125,33 @@ test('R3 P1 #5 回归：WAL 持久化真实 bands、严校验损坏行且与异�
   assert.equal(recovered.nonce, crashNonce);
 });
 
-test('R3 P2 回归：持仓期 oracleRejected 不清零 cbStage（正常升级至 60s）；卖腿最小名义按限价 lim 校验', async t => {
-  const { tick, warm, flags, delay } = setup(t);
+test('R3 P2 回归：持仓期 oracleRejected 不清零 cbStage（正常升级至 120s）；卖腿最小名义按限价 lim 校验', async t => {
+  const { open, warm, flags, delay } = setup(t);
   await warm();
-  assert.equal((await tick(14, 1500)).layers, 1);
+  assert.equal((await open(14)).layers, 1);
 
-  // 持仓期连续 4 次 oracleRejected 加仓 -> 触发第 1 档 15s 退避（lastMiss 不应清零 cbStage）
+  // 持仓期连续 3 次 oracleRejected 加仓（cbThreshold=3）-> 触发第 1 档 30s 退避（lastMiss 不应清零 cbStage）
   flags.rejectError = 'oracleRejected';
-  for (let i = 0; i < 4; i++) await tick(16, 1500);
-  const stage0 = await tick(16, 1500);
+  for (let i = 0; i < 3; i++) await open(16, 2500);
+  const stage0 = await open(16, 2500);
   assert.equal(stage0.reason, 'circuit');
-  assert.ok(stage0.rolling.cbUntil !== null && stage0.rolling.cbUntil - Date.now() <= 15_000);
+  assert.ok(stage0.rolling.cbUntil !== null && stage0.rolling.cbUntil - Date.now() <= 30_000);
 
-  // 冷却 16s 后再连续 4 次 oracleRejected -> cbStage 必须升级到第 2 档 60s（> 15s）！
-  delay(16_000);
-  for (let i = 0; i < 4; i++) await tick(16, 1500);
-  const stage1 = await tick(16, 1500);
+  // 冷却 31s 后再连续 3 次 oracleRejected -> cbStage 必须升级到第 2 档 120s（> 90s）！
+  delay(31_000);
+  for (let i = 0; i < 3; i++) await open(16, 2500);
+  const stage1 = await open(16, 2500);
   assert.equal(stage1.reason, 'circuit');
-  assert.ok(stage1.rolling.cbUntil !== null && stage1.rolling.cbUntil - Date.now() > 45_000,
-    `expected stage-1 60s cooldown, got ${(stage1.rolling.cbUntil ?? 0) - Date.now()}ms`);
+  assert.ok(stage1.rolling.cbUntil !== null && stage1.rolling.cbUntil - Date.now() > 90_000,
+    `expected stage-1 120s cooldown, got ${(stage1.rolling.cbUntil ?? 0) - Date.now()}ms`);
 
-  // 卖腿按实际限价 lim 校验 10 USDC 最小名义：bid=100.01, qty=0.100 -> qty*bid=10.001 >= 10，但卖限价 -6bp (99.95) * 0.1 = 9.995 < 10 -> 拒单！
+  // 卖腿按实际动态限价 lim 校验 10 USDC 最小名义：bid=100.01, bboDepthFraction=0.42 => bidSize=0.240 -> cap=10.081 -> qty=0.100 -> 卖限价 -11bp (99.90) * 0.1 = 9.99 < 10 -> 拒单！
   const now = Date.now();
   const mkts = { xyz: { asset: 130001, szDecimals: 3 }, io: { asset: 120001, szDecimals: 3 } };
   const books = {
     xyz: { time: now - 10, at: now, bid: '99.98', ask: '100.00', bidSize: '10', askSize: '10' },
-    io: { time: now - 10, at: now, bid: '100.01', ask: '100.02', bidSize: '0.143', askSize: '10' },
+    io: { time: now - 10, at: now, bid: '100.01', ask: '100.02', bidSize: '0.240', askSize: '10' },
   };
-  // bboDepthFraction=0.70 => ioDepthCap = 0.143 * 100.01 * 0.7 = 10.011 -> qty 向下对齐至 0.100 -> 卖腿限价 99.95 * 0.100 = 9.995 < 10
   const funds = {
     freeUsdc: '800',
     capacity: {
@@ -1151,7 +1166,7 @@ test('R3 P2 回归：持仓期 oracleRejected 不清零 cbStage（正常升级�
 });
 
 test('R3 二轮 P1 #1 回归：空仓偶发 external=true 后，后续 backgroundTick 确认无外部活动自动自愈恢复交易', async t => {
-  const { tick, warm, api, instance, delay, now } = setup(t);
+  const { open, warm, api, instance, delay, now } = setup(t);
   await warm();
   let recentExternalFill = true;
   const origInfo = api.venue.info;
@@ -1172,15 +1187,15 @@ test('R3 二轮 P1 #1 回归：空仓偶发 external=true 后，后续 backgroun
   delay(17_000);
   await instance().backgroundTick();
   assert.equal(instance().view().reason, 'ready');
-  assert.equal((await tick(14, 1500)).layers, 1);
+  assert.equal((await open(14)).layers, 1);
 });
 
 test('R3 二轮 P1 #2 回归：后台 backgroundTick 持仓核账触发 JOURNAL_FAILED 绝不静默吞掉，立即触发 onFatal 且后续 housekeep/step 抛错', async t => {
-  const { tick, warm, api, instance, delay } = setup(t);
+  const { tick, open, warm, api, instance, delay } = setup(t);
   let fatalSeen: Error | null = null;
   api.onFatal = err => { fatalSeen = err; };
   await warm();
-  assert.equal((await tick(14, 1500)).layers, 1);
+  assert.equal((await open(14)).layers, 1);
 
   // 模拟磁盘满导致持仓后台核账 save() 抛 JOURNAL_FAILED
   api.save = () => { throw Error('ENOSPC'); };
@@ -1514,11 +1529,12 @@ test('r19 P0 #1 回归：真实 WeakMap api.valid + cachedContext 浅拷贝注�
   assert.ok(view.bands !== null);
 
   // 强信号开仓 + 回归平仓（依次穿过 step() 入口/盘口与 sendHot() 全部 api.valid(rawTick) 校验）。
-  const opened = await feedTick(14, 1500);
+  await feedTick(14, 2500);
+  const opened = await feedTick(14, 600);
   assert.equal(opened.layers, 1);
   assert.equal(sim.orders().length, 1);
 
-  const closed = await feedTick(0, 1500);
+  const closed = await feedTick(0, 2500);
   assert.equal(closed.layers, 0);
   assert.equal(closed.cycles, 1);
   assert.equal(sim.orders().length, 2);
@@ -1534,12 +1550,13 @@ test('r19 P0 #1 回归：真实 WeakMap api.valid + cachedContext 浅拷贝注�
   assert.equal(sim.orders().length, 2);
 
   // 2) 签名期间发生世代轮换：sendHot(rawTick) 内 api.valid(rawTick) 必须拦截发单。
+  await feedTick(16, 2500); // 首帧进入确认态
   const origSign = api.sign;
   api.sign = g => {
     streamEpoch = {};
     return origSign(g);
   };
-  const aborted = await feedTick(16, 1500);
+  const aborted = await feedTick(16, 600);
   assert.equal(aborted.layers, 0);
   assert.equal(aborted.reason, 'stale');
   assert.equal(sim.orders().length, 2);
@@ -1645,14 +1662,14 @@ test('r19 P0 #2 回归：360 秒真实 requestBudget()（含主钱包 webData2=1
   // 3. 360 秒跨 UTC 整点三层持仓稳态压测（主钱包 webData2=160 + ceil(rows/20) 附权 + 整点 settle 缓存 + 满仓跳过 refreshFunds）
   const baseHour = 1_800_000_000_000;
   const settleHour = baseHour + 3_600_000;
-  const holdCtx = setup(t, { startTime: baseHour + 52 * 60_000 });
+  const holdCtx = setup(t, { startTime: baseHour + 47 * 60_000 });
   const { budget: holdBudget, counts: holdCounts } = wireBudget(holdCtx, { primaryWallet: true, fundingAt: settleHour });
   await holdCtx.warm();
-  assert.equal((await holdCtx.tick(18, 1500)).layers, 1);
-  assert.equal((await holdCtx.tick(18, 1500)).layers, 2);
-  assert.equal((await holdCtx.tick(18, 1500)).layers, 3);
-  // 跳过开仓突发 65s 窗口进入 :58:30，随后 360s 跨过 UTC 整点至 +1:04:30。
-  holdCtx.delay(65_000);
+  assert.equal((await holdCtx.open(18)).layers, 1);
+  assert.equal((await holdCtx.open(18)).layers, 2);
+  assert.equal((await holdCtx.open(18)).layers, 3);
+  // 推进至 :58:30（跳过开仓突发 65s 窗口），随后 360s 跨过 UTC 整点至 +1:04:30。
+  holdCtx.setNow(settleHour - 90_000);
   const holdApp = holdCtx.instance();
   const startHold = holdCtx.now();
   const fundsBeforeHold = holdCounts.get('userAbstraction') ?? 0;
@@ -1750,7 +1767,7 @@ test('r19 复审 P1 #2 & P2 回归：150ms 网络 RTT 下后台 16s 零漏刷不
   assert.equal(fundsCalls, 1, 'fundsPending 在途期间不得发起重复非 force availability 请求');
 
   // 触发真实第 1 档开仓：sendHot 递增 fundsSeq++ 并在成交后立刻触发 refreshFunds(true)（fundsCalls -> 2，写入 945 USDC）
-  const l1 = await raceCtx.tick(18, 1500);
+  const l1 = await raceCtx.open(18);
   assert.equal(l1.layers, 1);
   assert.ok(fundsCalls >= 2, '发单后 force=true refreshFunds 不得被旧 fundsPending 短路');
 
@@ -1759,7 +1776,7 @@ test('r19 复审 P1 #2 & P2 回归：150ms 网络 RTT 下后台 16s 零漏刷不
   await bgPromise;
 
   // 验证 cachedFunds 仍为 945 USDC（第 2 档正常开仓成功，未被 5 USDC 阻断为 limit）
-  const l2 = await raceCtx.tick(18, 1500);
+  const l2 = await raceCtx.open(18);
   assert.equal(l2.layers, 2, '发单前慢速旧 refreshFunds 响应绝不可覆写发单后新余额');
 });
 
@@ -1784,7 +1801,7 @@ test('r20 #1 回归：reconcile() 瞬时缺数冷却退避且不锁死 uncertain
     return origInfo(q);
   };
 
-  assert.equal((await ctx.tick(14, 1500)).layers, 1);
+  assert.equal((await ctx.open(14)).layers, 1);
 
   // 推进 21s 使常规周期核账触发，此时双腿均瞬时缺数；已终态订单命中 Fix-10 terminalOrders 缓存（零新增 orderStatus），posQueries 体现 1s/2s/4s 退避
   orderStatusNull = true;
@@ -1828,7 +1845,7 @@ test('r20 #1 回归：reconcile() 瞬时缺数冷却退避且不锁死 uncertain
   await hardCtx.warm();
   let polluted = false;
   hardCtx.api.venue.feed.polluted = () => polluted;
-  assert.equal((await hardCtx.tick(14, 1500)).layers, 1);
+  assert.equal((await hardCtx.open(14)).layers, 1);
 
   polluted = true;
   hardCtx.delay(21_000);
@@ -1844,14 +1861,14 @@ test('r20 #2 回归：uncertain 证明终态闭环归零与结算后自愈清除
   await zeroCtx.warm();
   zeroCtx.sim.state.mode = 'miss';
   zeroCtx.sim.state.loseAck = true;
-  const afterZero = await zeroCtx.tick(14, 1500);
+  const afterZero = await zeroCtx.open(14);
   assert.equal(afterZero.layers, 0);
   assert.equal(zeroCtx.log.read().stop, null, '零成交丢回执证明终态闭环后必须自动解除 uncertain');
 
   // 2. 丢回执 + 成交持仓跨整点，未取得整点资费（FUNDING_PENDING）时不清除，资费到齐平仓后自动自愈
   const baseHour = 1_800_000_000_000;
   const settleHour = baseHour + 3_600_000;
-  const healCtx = setup(t, { startTime: baseHour + 50 * 60_000 });
+  const healCtx = setup(t, { startTime: baseHour + 47 * 60_000 });
   let allowFunding = false;
   let entryQty = { xyz: 0n, io: 0n };
   const origInfo = healCtx.api.venue.info;
@@ -1870,29 +1887,29 @@ test('r20 #2 回归：uncertain 证明终态闭环归零与结算后自愈清除
   };
   await healCtx.warm(32, 10_000);
   healCtx.sim.state.loseAck = true;
-  assert.equal((await healCtx.tick(14, 1500)).reason, 'uncertain');
+  assert.equal((await healCtx.open(14)).reason, 'uncertain');
   assert.equal(healCtx.log.read().stop, 'uncertain');
   healCtx.sim.state.loseAck = false;
 
   // 跨整点先平仓：此时资金费未落地（FUNDING_PENDING），必须保持 stop='uncertain' 且 state='attention'
   healCtx.setNow(settleHour + 2 * 60_000);
-  const pendingSettle = await healCtx.tick(0, 1500);
+  const pendingSettle = await healCtx.tick(0, 2500);
   assert.equal(pendingSettle.reason, 'uncertain');
   assert.equal(healCtx.log.read().stop, 'uncertain', '未结清整点资金费时绝不能提前解除 uncertain');
 
   // 资金费落地后下一次核账自动自愈并允许新轮开仓
   allowFunding = true;
-  await healCtx.tick(0, 2000);
+  await healCtx.tick(0, 2500);
   assert.equal(healCtx.log.read().stop, null);
   assert.equal(healCtx.instance().view().reason, 'ready');
   await healCtx.warm(32, 10_000);
-  assert.equal((await healCtx.tick(16, 1500)).layers, 1, '自愈后必须允许正常开仓');
+  assert.equal((await healCtx.open(16)).layers, 1, '自愈后必须允许正常开仓');
 
   // 3. 耗尽 MAX_RESCUES 锁定的 partial 与 loss 永久停新绝不因后续核账或归零而解除
   const partialCtx = setup(t);
   await partialCtx.warm();
   partialCtx.sim.state.mode = 'one';
-  await partialCtx.tick(12, 1500);
+  await partialCtx.open(12);
   partialCtx.sim.state.mode = 'rejectExit';
   for (let i = 0; i < 5; i++) await partialCtx.tick(0, 2500);
   assert.equal(partialCtx.log.read().stop, 'partial');
@@ -1903,8 +1920,8 @@ test('r20 #2 回归：uncertain 证明终态闭环归零与结算后自愈清除
   const lossCtx = setup(t);
   await lossCtx.warm();
   lossCtx.sim.state.loss = true;
-  await lossCtx.tick(12, 1500);
-  await lossCtx.tick(0, 1500);
+  await lossCtx.open(12);
+  await lossCtx.tick(0, 2500);
   assert.equal(lossCtx.log.read().stop, 'loss');
   lossCtx.delay(25_000);
   await lossCtx.instance().housekeep();
@@ -2150,7 +2167,9 @@ test('r20 #5 回归：WS onStuck 进程内重建、SIGN_TIMEOUT 存活不误杀�
     await rApp.step(makeBookTick(rCtx.now(), 0));
   }
   rCtx.sim.state.mode = 'one';
-  rCtx.delay(1500);
+  rCtx.delay(2500);
+  await rApp.step(makeBookTick(rCtx.now(), 12));
+  rCtx.delay(600);
   await rApp.step(makeBookTick(rCtx.now(), 12));
   assert.equal(rCtx.log.read().stop, null);
   assert.equal(rCtx.log.read().cycle?.intent.halt, true);
@@ -2246,7 +2265,7 @@ test('r20 审查回归：SETTLEMENT_PENDING 退避递增、ACK_FILL_MISMATCH 分
   // 1. P1: SETTLEMENT_PENDING（userFunding 缺失）在 p.proven 后仍按 1s -> 2s -> 4s 退避，绝不每秒打满
   const baseNow = 1_800_000_000_000;
   const nearHourStart = Math.ceil(baseNow / 3_600_000) * 3_600_000 - 33 * 10_000; // 使 warm(32) 恰好停在 :59:50
-  const settleCtx = setup(t, { startTime: nearHourStart });
+  const settleCtx = setup(t, { startTime: nearHourStart, config: { preHourNoOpenMin: 0 } });
   await settleCtx.warm();
   let fundingFail = true;
   let infoCalls = 0;
@@ -2264,12 +2283,12 @@ test('r20 审查回归：SETTLEMENT_PENDING 退避递增、ACK_FILL_MISMATCH 分
     }
     return origInfo(q);
   };
-  await settleCtx.tick(12, 1500); // 在 :59:51.5 开仓并更新 checked
+  await settleCtx.open(12, 2500); // 在 :59:53.1 开仓并更新 checked
   entryQty = { xyz: settleCtx.sim.positions.xyz, io: settleCtx.sim.positions.io };
   settleHour = Math.ceil(settleCtx.now() / 3_600_000) * 3_600_000;
   const afterHour = settleHour + 500;
-  settleCtx.delay(afterHour - settleCtx.now()); // 仅跨 9s (< 20s) 进入整点后 :00:00.5
-  await settleCtx.tick(0, 1500); // 在 :00:02 平仓并触发 1 次 post-trade reconcile -> 进入 1s 退避
+  settleCtx.delay(afterHour - settleCtx.now()); // 仅跨 ~7.5s (< 20s) 进入整点后 :00:00.5
+  await settleCtx.tick(0, 2500); // 在 :00:03 平仓并触发 1 次 post-trade reconcile -> 进入 1s 退避
   assert.equal(settleCtx.instance().view().reason, 'settlement');
   const callsAfter1st = infoCalls;
   // 1s 退避内连续收帧不得重入 reconcile
@@ -2423,20 +2442,24 @@ test('r20 审查回归：SETTLEMENT_PENDING 退避递增、ACK_FILL_MISMATCH 分
 });
 
 test('Fix-01 回归：layersMeta 按实盘成交 VWAP 回填，防止滑点后误以为盈利提前止损平仓', async t => {
-  const { sim, tick, warm, log } = setup(t);
+  const { sim, tick, open, warm, log } = setup(t);
   await warm();
-  // 模拟开仓双腿成交在最差限价（+5bp / -6bp，真实入场 edge 跌至 ~-2bp），远低于信号帧 BBO +10bp
+  // 模拟开仓双腿成交在最差限价（+11bp / -11bp，真实入场 edge 跌至 ~-12bp），远低于信号帧 BBO +10bp
   sim.state.fillPx = (_d, _buy, lim) => lim;
-  const opened = await tick(10, 1500);
+  const opened = await open(10);
   assert.equal(opened.layers, 1);
   const meta = log.read().layersMeta![0];
   assert.equal(meta.filled, true);
   assert.ok(meta.openEdgeBp < 0, `expected slipped openEdgeBp < 0, got ${meta.openEdgeBp}`);
   // 价差回到 0bp 时真实仍亏钱，绝不提前平仓锁亏
-  const holdAtZero = await tick(0, 1500);
+  const holdAtZero = await tick(0, 2500);
   assert.equal(holdAtZero.layers, 1);
-  // 价差反超至 -10bp（真正覆盖入场滑点与费率）才平仓
-  const closedAtProfit = await tick(-10, 1500);
+  // 价差反超至 -20bp（真正覆盖入场滑点与费率）才平仓
+  sim.state.fillPx = (d, buy, lim) => {
+    const bbo = d === 'xyz' ? (buy ? 120.01 : 120.00) : (buy ? 119.77 : 119.76);
+    return String(buy ? Math.min(bbo, Number(lim)) : Math.max(bbo, Number(lim)));
+  };
+  const closedAtProfit = await tick(-20, 2500);
   assert.equal(closedAtProfit.layers, 0);
   assert.equal(closedAtProfit.cycles, 1);
 });
@@ -2445,23 +2468,23 @@ test('Fix-03 回归：卖腿有利价格改善超 $12 与三层超 $36 (+5%内) 
   // 1) 单层卖腿有利改善超 $12 完整开平仓闭环（layers 0 -> 1 -> 0, cycles=1）
   const singleCtx = setup(t);
   await singleCtx.warm();
-  singleCtx.sim.state.fillPx = (_d, buy, lim) => (!buy ? String(Math.round(Number(lim) * 1.012 * 100) / 100) : String(Math.min(120.01, Number(lim))));
-  assert.equal((await singleCtx.tick(18, 1500)).layers, 1);
+  singleCtx.sim.state.fillPx = (_d, buy, lim) => (!buy ? String(Math.round(Number(lim) * 1.015 * 100) / 100) : String(Math.min(120.01, Number(lim))));
+  assert.equal((await singleCtx.open(18)).layers, 1);
   const s1 = singleCtx.sim.fills.find(f => f.side === 'A')!;
   assert.ok(Number(s1.sz) * Number(s1.px) > 12, '单层卖腿成交名义应 > $12');
   assert.equal(singleCtx.log.read().stop, null);
   assert.equal(singleCtx.log.read().cycle?.intent.halt, false);
-  const closed1 = await singleCtx.tick(0, 1500);
+  const closed1 = await singleCtx.tick(0, 2500);
   assert.equal(closed1.layers, 0);
   assert.equal(closed1.cycles, 1);
 
   // 2) 三层卖腿累计超 $36 (+5%内) 绝不触发 OVER_CAP/partial，且可正常 LIFO 减仓
-  const { sim, tick, warm, log } = setup(t);
+  const { sim, tick, open, warm, log } = setup(t);
   await warm();
-  sim.state.fillPx = (_d, buy, lim) => (!buy ? String(Math.round(Number(lim) * 1.012 * 100) / 100) : String(Math.min(120.01, Number(lim))));
-  assert.equal((await tick(18, 1500)).layers, 1);
-  assert.equal((await tick(160, 1500)).layers, 2);
-  assert.equal((await tick(300, 1500)).layers, 3);
+  sim.state.fillPx = (_d, buy, lim) => (!buy ? String(Math.round(Number(lim) * 1.015 * 100) / 100) : String(Math.min(120.01, Number(lim))));
+  assert.equal((await open(18)).layers, 1);
+  assert.equal((await open(180)).layers, 2);
+  assert.equal((await open(340)).layers, 3);
   const sellFills = sim.fills.filter(f => f.side === 'A');
   assert.equal(sellFills.length, 3);
   assert.ok(sellFills.every(f => Number(f.sz) * Number(f.px) > 12), '每层卖腿成交名义应 > $12');
@@ -2470,18 +2493,18 @@ test('Fix-03 回归：卖腿有利价格改善超 $12 与三层超 $36 (+5%内) 
   const st = log.read();
   assert.equal(st.stop, null);
   assert.equal(st.cycle?.intent.halt, false);
-  assert.equal((await tick(0, 1500)).layers, 2);
-  assert.equal((await tick(0, 1500)).layers, 1);
+  assert.equal((await tick(0, 2500)).layers, 2);
+  assert.equal((await tick(0, 2500)).layers, 1);
 
   // 3) 反向验证：买腿成交价越过买单限价（名义超 $12）仍触发 FILL_PRICE 硬冲突并锁 stop='uncertain'
   const badCtx = setup(t);
   await badCtx.warm();
   badCtx.sim.state.fillPx = (_d, buy, lim) => (buy ? '140' : lim);
-  await badCtx.tick(18, 1500);
+  await badCtx.open(18);
   assert.equal(badCtx.log.read().stop, 'uncertain');
 });
 
-test('Fix-04 回归：单步 0ms 即时净差额追平（Branch A/B）、等比缩放 notionalUsd、fromEntryFill 60/120bp 与 4 次单腿熔断', async t => {
+test('Fix-04 回归：单步 0ms 即时净差额追平（Branch A/B）、等比缩放 notionalUsd、fromEntryFill 60/120bp 与 3 次单腿熔断', async t => {
   // 1) 单次 step() 内即刻追平（模拟真实 200ms 下单 RTT 使 Date.now() > s.nonce），Branch A 仅平失衡净差额完整保住底层 L1
   const ctx = setup(t);
   const origEx = ctx.api.venue.exchange;
@@ -2491,12 +2514,12 @@ test('Fix-04 回归：单步 0ms 即时净差额追平（Branch A/B）、等比�
     return res;
   };
   await ctx.warm();
-  assert.equal((await ctx.tick(18, 1500)).layers, 1);
+  assert.equal((await ctx.open(18)).layers, 1);
   const l1Qty = ctx.sim.positions.xyz;
   assert.ok(l1Qty > 0n);
 
   ctx.sim.state.mode = 'one';
-  const afterSingleLeg = await ctx.tick(18, 1500);
+  const afterSingleLeg = await ctx.open(18);
   // 同一 tick 内直接完成 0ms 追平：L1 开仓 + L2 单腿 + 仅平 xyz 净差额（1 笔 reduceOnly）= 3 批
   assert.equal(ctx.sim.orders().length, 3);
   assert.equal(ctx.sim.orders()[2].length, 1);
@@ -2557,7 +2580,7 @@ test('Fix-04 回归：单步 0ms 即时净差额追平（Branch A/B）、等比�
   assert.equal(trimmed[1].qty, '0.045');
   assert.ok(Math.abs(trimmed[1].notionalUsd - 5.4) < 1e-6, `expected proportional notionalUsd 5.4, got ${trimmed[1].notionalUsd}`);
 
-  // 4) 60s 内连续 4 次单腿追平 -> 触发 cbUntil 熔断器，但不永久锁死 partial
+  // 4) 60s 内连续 3 次单腿追平（cbThreshold=3）-> 触发 cbUntil 熔断器，但不永久锁死 partial
   const cbCtx = setup(t);
   const origCbEx = cbCtx.api.venue.exchange;
   cbCtx.api.venue.exchange = async (payload, seq) => {
@@ -2567,11 +2590,11 @@ test('Fix-04 回归：单步 0ms 即时净差额追平（Branch A/B）、等比�
   };
   await cbCtx.warm();
   cbCtx.sim.state.mode = 'one';
-  for (let i = 0; i < 4; i++) {
-    await cbCtx.tick(18, 7000);
+  for (let i = 0; i < 3; i++) {
+    await cbCtx.open(18, 7000);
   }
   cbCtx.sim.state.mode = 'both';
-  const afterCb = await cbCtx.tick(18, 7000);
+  const afterCb = await cbCtx.open(18, 7000);
   assert.equal(afterCb.reason, 'circuit');
   assert.ok(afterCb.rolling.cbUntil !== null && afterCb.rolling.cbUntil > cbCtx.now());
   assert.equal(cbCtx.log.read().stop, null);
@@ -2585,7 +2608,7 @@ test('Fix-05 回归：首单双拒 unknownOid 崩溃不留空 groups（无 NO_GR
   const origInfo = ctx.api.venue.info;
   let forceUnknownOid = true;
   ctx.api.venue.info = async q => (q.type === 'orderStatus' && forceUnknownOid ? { status: 'unknownOid' } : origInfo(q));
-  await ctx.tick(14, 1500);
+  await ctx.open(14);
   const mid = ctx.log.read();
   assert.ok(mid.cycle !== null && mid.cycle.intent.groups.length === 1, '首单双拒未证明前严禁清空 groups 落盘');
   assert.equal(mid.stop, null);
@@ -2602,10 +2625,10 @@ test('Fix-05 回归：首单双拒 unknownOid 崩溃不留空 groups（无 NO_GR
   // 2) 持仓加仓双拒 unknownOid：过 expiresAfter+5s 后安全弹出至 lastMiss，不污染 terminalOrders
   forceUnknownOid = false;
   ctx.sim.state.mode = 'both';
-  assert.equal((await ctx.tick(14, 1500)).layers, 1);
+  assert.equal((await ctx.open(14)).layers, 1);
   ctx.sim.state.mode = 'miss';
   forceUnknownOid = true;
-  await ctx.tick(18, 1500);
+  await ctx.open(18);
   ctx.delay(8500);
   await ctx.instance().housekeep();
   const afterL2Miss = ctx.instance().view();
@@ -2622,7 +2645,7 @@ test('Fix-05 回归：首单双拒 unknownOid 崩溃不留空 groups（无 NO_GR
   netCtx.sim.state.mode = 'miss';
   const origNetInfo = netCtx.api.venue.info;
   netCtx.api.venue.info = async q => (q.type === 'orderStatus' ? Promise.reject(Error('INFO_UNAVAILABLE')) : origNetInfo(q));
-  await netCtx.tick(14, 1500);
+  await netCtx.open(14);
   const stillUnproven = await netCtx.tick(0, 12_000);
   assert.notEqual(netCtx.log.read().cycle, null, '网络异常 raw===null 绝不可伪证 provenZeroRejected');
   assert.equal(stillUnproven.reason, 'unknown');
@@ -2636,7 +2659,7 @@ test('Fix-06 回归：ensureCaches 超时/新帧作废旧帧、同毫秒第二�
   c1.api.hasNewerTick = () => newer;
   c1.delay(135_000); // 使 fundsAt 过期从而进入 ensureCaches
   newer = true;
-  const skipped = await c1.tick(18, 1500);
+  const skipped = await c1.open(18);
   assert.equal(skipped.layers, 0);
   assert.equal(skipped.reason, 'stale');
   assert.equal(skipped.rolling.moved, 1);
@@ -2645,19 +2668,20 @@ test('Fix-06 回归：ensureCaches 超时/新帧作废旧帧、同毫秒第二�
   // 2) 同毫秒 observedAt 但另一腿 bAt 推进时绝不丢帧
   const c2 = setup(t);
   await c2.warm();
-  const baseT = c2.now() + 1500;
+  const baseT = c2.now() + 2500;
   c2.setNow(baseT);
   const t1 = makeBookTick(baseT, 1.0, { aAt: baseT - 20, bAt: baseT - 30 });
   await c2.instance().step(t1);
-  assert.equal(c2.instance().view().layers, 0);
+  assert.equal(c2.instance().view().rolling.confirmCount, 0);
   const t2 = makeBookTick(baseT, 18.0, { aAt: baseT - 20, bAt: baseT - 5 }); // 同 observedAt，仅 bAt 推进
   await c2.instance().step(t2);
-  assert.equal(c2.instance().view().layers, 1, '同毫秒 observedAt 且单腿源时间推进必须放行');
+  assert.equal(c2.instance().view().rolling.confirmCount, 1, '同毫秒 observedAt 且单腿源时间推进必须放行进入确认态');
+  assert.equal((await c2.tick(18, 600)).layers, 1);
 
   // 3) 持仓态无锁 backgroundTick（structuredClone）不阻塞并发 step() 平仓，且返回后丢弃过期提交不双倍记账
   const c3 = setup(t);
   await c3.warm();
-  assert.equal((await c3.tick(14, 1500)).layers, 1);
+  assert.equal((await c3.open(14)).layers, 1);
   c3.delay(15_000); // 越过 ACCOUNT_DUE_MS，使 backgroundTick 进入持仓态 inspect
   let releaseBg!: () => void;
   const bgEntered = new Promise<void>(resolve => {
@@ -2675,7 +2699,7 @@ test('Fix-06 回归：ensureCaches 超时/新帧作废旧帧、同毫秒第二�
   const bgPromise = c3.instance().backgroundTick();
   await bgEntered;
   // backgroundTick 正在锁外等待 REST 返回期间，step() 立刻拿到 busy 完成平仓！
-  const closed = await c3.tick(0, 1500);
+  const closed = await c3.tick(0, 2500);
   assert.equal(closed.layers, 0);
   assert.equal(closed.cycles, 1);
   releaseBg();
@@ -2684,25 +2708,25 @@ test('Fix-06 回归：ensureCaches 超时/新帧作废旧帧、同毫秒第二�
   assert.equal(c3.instance().view().cycles, 1);
 });
 
-test('Fix-07 & Fix-08 回归：零成交 miss 不锁 6s 冷却（真平仓保留 6s）；常规平仓 L0 碎单借 1k 深度放行且穿档超限拒平', async t => {
-  const { sim, tick, warm } = setup(t);
+test('Fix-07 & Fix-08 回归：零成交 miss 不锁 6s 冷却（真平仓保留 6s）；常规平仓 L0 碎单借 1k 深度放行且穿档超动态带宽拒平', async t => {
+  const { sim, tick, open, warm } = setup(t);
   await warm();
-  // Fix-07: 首单 miss（0 成交）不更新 lastFilledAt -> 500ms 后即可重试开仓
+  // Fix-07: 首单 miss（0 成交）不更新 lastFilledAt -> 越过 2s 动作节流即刻可重试开仓（无需等 6s）
   sim.state.mode = 'miss';
-  assert.equal((await tick(14, 1500)).layers, 0);
+  assert.equal((await open(14)).layers, 0);
   sim.state.mode = 'both';
-  assert.equal((await tick(14, 500)).layers, 1, '零成交 miss 不应锁 6s 冷却');
+  assert.equal((await open(14, 2500)).layers, 1, '零成交 miss 不应锁 6s 冷却');
 
-  // Fix-08: L0 碎单（0.01 < 0.09）但 ioSlip1k=10bp 超限 -> 常规平仓拒平
-  assert.equal((await tick(0, 1500, { aSz: 0.01, bSz: 0.01, ioSlip1kBp: 10 })).layers, 1);
-  // L0 碎单（0.01 < 0.09）但 1k 穿档在限价带宽内 -> 常规平仓放行成功！
-  const closed = await tick(0, 1500, { aSz: 0.01, bSz: 0.01, ioSlip1kBp: 0 });
+  // Fix-08 + Fix-02: L0 碎单（0.01 < 0.09）且 ioSlip1k=15bp (> 11bp 动态带宽) -> 常规平仓拒平
+  assert.equal((await tick(0, 2500, { aSz: 0.01, bSz: 0.01, ioSlip1kBp: 15 })).layers, 1);
+  // L0 碎单（0.01 < 0.09）但 ioSlip1k=8bp (<= 11bp 动态带宽) -> 常规平仓放行成功！
+  const closed = await tick(0, 2500, { aSz: 0.01, bSz: 0.01, ioSlip1kBp: 8 });
   assert.equal(closed.layers, 0);
   assert.equal(closed.cycles, 1);
 
-  // Fix-07: 真实平仓成交后保留 6s 防串单冷却
-  assert.equal((await tick(14, 1500)).layers, 0, '真实成交归零后 6s 内应保持防串单冷却');
-  assert.equal((await tick(14, 5000)).layers, 1, '超过 6s 后正常允许开新轮');
+  // Fix-07: 真实平仓成交后保留 6s 防串单冷却（3.1s < 6s 被拒，越过 6s 后正常允许）
+  assert.equal((await open(14, 2500)).layers, 0, '真实成交归零后 6s 内应保持防串单冷却');
+  assert.equal((await open(14, 4000)).layers, 1, '超过 6s 后正常允许开新轮');
 });
 
 test('Fix-09 回归：growthMode fail-closed、CONTEXT_MISSING 归因、strictIsolated、逐整点精准归层资费与停新零写盘 EWMA', async t => {
@@ -2716,23 +2740,23 @@ test('Fix-09 回归：growthMode fail-closed、CONTEXT_MISSING 归因、strictIs
 
   // 2) growthMode=disabled 禁开（归因 cost）但允许平仓
   await ctx.warm();
-  assert.equal((await ctx.tick(14, 1500)).layers, 1);
+  assert.equal((await ctx.open(14)).layers, 1);
   ctx.sim.state.growth.io = false;
   ctx.delay(66_000);
   await ctx.instance().refresh(true);
-  const blockedAdd = await ctx.tick(18, 1500);
+  const blockedAdd = await ctx.open(18);
   assert.equal(blockedAdd.layers, 1);
   assert.equal(blockedAdd.reason, 'cost');
   assert.ok(blockedAdd.rolling.cost >= 1);
   // 仍允许正常平仓
-  assert.equal((await ctx.tick(0, 1500)).layers, 0);
+  assert.equal((await ctx.tick(0, 2500)).layers, 0);
 
   // 3) CONTEXT_MISSING：contextFetch 失败时禁开且归因 network（不计入 cost，计入 moved）
   ctx.sim.state.contextFail = true;
   ctx.delay(305_000); // 使 cachedContext 过期
   const costBefore = ctx.instance().view().rolling.cost;
   const movedBefore = ctx.instance().view().rolling.moved;
-  const missingRes = await ctx.tick(18, 1500);
+  const missingRes = await ctx.open(18);
   assert.equal(missingRes.layers, 0);
   assert.equal(missingRes.reason, 'network');
   assert.equal(missingRes.rolling.cost, costBefore, 'CONTEXT_MISSING 不得误计 cost');
@@ -2756,12 +2780,12 @@ test('Fix-09 回归：growthMode fail-closed、CONTEXT_MISSING 归因、strictIs
     return origFInfo(q);
   };
   await fCtx.warm(32, 10_000);
-  assert.equal((await fCtx.tick(18, 1500)).layers, 1);
-  assert.equal((await fCtx.tick(18, 1500)).layers, 2);
+  assert.equal((await fCtx.open(18)).layers, 1);
+  assert.equal((await fCtx.open(18)).layers, 2);
   crossQty = { xyz: fCtx.sim.positions.xyz, io: fCtx.sim.positions.io };
   // 跨整点先平 L2（资费尚未落地），再让资费落地并经 housekeep 结清（不触发 L1 止盈平仓）
   fCtx.setNow(settleH + 60_000);
-  await fCtx.tick(0, 1500);
+  await fCtx.tick(0, 2500);
   releaseFund = true;
   fCtx.delay(2500);
   await fCtx.instance().housekeep();
@@ -2769,7 +2793,7 @@ test('Fix-09 回归：growthMode fail-closed、CONTEXT_MISSING 归因、strictIs
   assert.equal(metas.length, 1);
   assert.ok(Math.abs(metas[0].fundingUsd - 0.01) < 1e-6, `L1 应精确分摊 50% ($0.01) 而非 100% ($0.02)，实际 ${metas[0].fundingUsd}`);
   // 整点后新开 L2（高基差 35bp 避免带资费 L1 触发止盈），再次核账绝不分摊旧整点资费
-  await fCtx.tick(35, 1500);
+  await fCtx.open(35);
   assert.equal(fCtx.log.read().layersMeta!.length, 2);
   assert.equal(fCtx.log.read().layersMeta![1].fundingUsd, 0);
 
@@ -2796,7 +2820,7 @@ test('Fix-10 回归：terminalOrders 缓存零重复 orderStatus、fill 滞后�
     if (q.type === 'userFillsByTime' && hideFills) return [];
     return origInfo(q);
   };
-  assert.equal((await ctx.tick(14, 1500)).layers, 1);
+  assert.equal((await ctx.open(14)).layers, 1);
   const callsAfterOpen = statusCalls;
   assert.equal(Object.keys(ctx.log.read().cycle!.intent.terminalOrders ?? {}).length, 2);
   // 再次核账直接命中缓存，orderStatus 增量必须为 0
@@ -2995,16 +3019,18 @@ test('Fix-12 回归：可配置 cashStopUsd、periodCash/resetLossEpoch 保留 l
     await mtmApp.step(mtmTick);
   };
   for (let i = 0; i < 32; i++) await stepMtm(0, 10_000);
-  await stepMtm(12, 1500); // L1 开仓（~0.09 股，buyXyz）
+  await stepMtm(12, 2500);
+  await stepMtm(12, 600); // L1 开仓（~0.09 股，buyXyz）
   assert.equal(mtmApp.view().layers, 1);
 
   // 价差进一步走阔至 +35bp（buyXyz 浮亏约 -$0.025 > mtmSoftStopUsd $0.02 且 < mtmHardStopUsd $0.05）-> 软止损拦截加仓
-  await stepMtm(35, 1500);
+  await stepMtm(35, 2500);
+  await stepMtm(35, 600);
   assert.equal(mtmApp.view().layers, 1, 'MTM 软止损应禁止继续加仓');
   assert.equal(ctx.log.read().stop, null);
 
   // 价差极端走阔至 +75bp（buyXyz 浮亏约 -$0.07 > mtmHardStopUsd $0.05）-> 硬止损立刻触发 urgent 平仓且不永久锁 stop='loss'
-  await stepMtm(75, 1500);
+  await stepMtm(75, 2500);
   assert.equal(mtmApp.view().layers, 0, 'MTM 硬止损必须触发 urgent 强制平仓');
   assert.equal(ctx.log.read().stop, null, 'MTM 硬止损绝不可锁死永久 stop=loss');
 });
@@ -3054,11 +3080,11 @@ test('R3 审查回归：Branch B 追平后补满 3 层不触发幽灵 OVER_CAP�
     return res;
   };
   await bCtx.warm();
-  assert.equal((await bCtx.tick(18, 1500)).layers, 1);
-  assert.equal((await bCtx.tick(18, 1500)).layers, 2);
+  assert.equal((await bCtx.open(18)).layers, 1);
+  assert.equal((await bCtx.open(18)).layers, 2);
   const l1Qty = bCtx.sim.positions.xyz / 2n;
   partialL3 = true;
-  const afterBranchB = await bCtx.tick(18, 1500);
+  const afterBranchB = await bCtx.open(18);
   // Branch B 单批双腿 exit 同平 delta+L2，实仓回落至 1 层 L1
   assert.equal(afterBranchB.layers, 1);
   assert.equal(bCtx.sim.positions.xyz, l1Qty);
@@ -3066,8 +3092,8 @@ test('R3 审查回归：Branch B 追平后补满 3 层不触发幽灵 OVER_CAP�
   assert.equal(bCtx.log.read().stop, null);
   assert.equal(bCtx.log.read().cycle?.intent.halt, false);
   // 继续合法加仓新 L2、新 L3（此时 groups 中 entry-exit=4 > 3，但真实对冲层数=3）：绝不误触 OVER_CAP 强平！
-  assert.equal((await bCtx.tick(18, 1500)).layers, 2);
-  const full3 = await bCtx.tick(18, 1500);
+  assert.equal((await bCtx.open(18)).layers, 2);
+  const full3 = await bCtx.open(18);
   assert.equal(full3.layers, 3, 'Branch B 追平后补满 3 层绝不可因幽灵栈层误触 OVER_CAP 强平');
   assert.equal(bCtx.sim.positions.xyz, l1Qty * 3n);
   assert.equal(bCtx.log.read().stop, null);
@@ -3076,7 +3102,7 @@ test('R3 审查回归：Branch B 追平后补满 3 层不触发幽灵 OVER_CAP�
   // 2) P1 #2：L1 在 13:40 开仓，L2 在 nonce=13:59:59.800 发单、f.time=14:00:00.300 成交 -> 14:00 资费仅 100% 归 L1，L2 归 0%
   const h13 = 1_800_000_000_000;
   const h14 = h13 + 3_600_000;
-  const fCtx = setup(t, { startTime: h13 + 35 * 60_000 });
+  const fCtx = setup(t, { startTime: h13 + 35 * 60_000, config: { preHourNoOpenMin: 0 } });
   let l1Pos = { xyz: 0n, io: 0n };
   let shiftFillAcrossHour = false;
   const origFInfo = fCtx.api.venue.info;
@@ -3104,12 +3130,12 @@ test('R3 审查回归：Branch B 追平后补满 3 层不触发幽灵 OVER_CAP�
     return origFEx(payload, seq);
   };
   await fCtx.warm(32, 10_000);
-  assert.equal((await fCtx.tick(18, 1500)).layers, 1);
+  assert.equal((await fCtx.open(18)).layers, 1);
   l1Pos = { xyz: fCtx.sim.positions.xyz, io: fCtx.sim.positions.io };
-  // 推进至 13:59:58.300，再 tick(+1500ms) -> nonce = 13:59:59.800，fill.time = 14:00:00.300；再推进至 14:00:02 结算 14:00 整点资费
-  fCtx.setNow(h14 - 1700);
+  // 推进至 13:59:56.700，再 open(+2500ms/+600ms) -> nonce = 13:59:59.800，fill.time = 14:00:00.300；再推进至 14:00:02 结算 14:00 整点资费
+  fCtx.setNow(h14 - 3300);
   shiftFillAcrossHour = true;
-  await fCtx.tick(18, 1500);
+  await fCtx.open(18, 2500);
   fCtx.delay(2000);
   await fCtx.instance().housekeep();
   const fMetas = fCtx.log.read().layersMeta!;
@@ -3138,7 +3164,7 @@ test('R3 审查回归：Branch B 追平后补满 3 层不触发幽灵 OVER_CAP�
     }
     return out;
   };
-  assert.equal((await cCtx.tick(14, 1500)).layers, 1);
+  assert.equal((await cCtx.open(14)).layers, 1);
   assert.ok((cCtx.log.read().lastFilledAt ?? 0) <= cCtx.now(), 's.lastFilledAt 写入侧必须钳位 <= Date.now()');
   cCtx.restart(); // 立即重启绝不抛 WRONG_STATE
 
@@ -3155,4 +3181,177 @@ test('R3 审查回归：Branch B 追平后补满 3 层不触发幽灵 OVER_CAP�
   const badData = JSON.stringify(badSt);
   writeFileSync(join(dirBad, 'state.json'), JSON.stringify({ data: badData, checksum: digest(badData) }));
   assert.throws(() => journal(dirBad, 'synthetic').read(), /WRONG_STATE/);
+});
+
+test('Phase B Fix-02 回归：动态 IOC 限价（11–18bp 自适应 + 20bp 紧急）、双腿 0.42 深度准入与 mtm_stop/time_stop 透传 urgent', async t => {
+  // 1) 动态带宽纯函数 + prepare() 限价映射
+  assert.equal(carryV2DynamicLimitBps(2, LADDER_CARRY_V2_CONFIG, false), 11);
+  assert.equal(carryV2DynamicLimitBps(10, LADDER_CARRY_V2_CONFIG, false), 12.5);
+  assert.equal(carryV2DynamicLimitBps(20, LADDER_CARRY_V2_CONFIG, false), 18);
+  assert.equal(carryV2DynamicLimitBps(2, LADDER_CARRY_V2_CONFIG, true), 20);
+
+  const now = Date.now();
+  const mkts = { xyz: { asset: 130001, szDecimals: 3 }, io: { asset: 120001, szDecimals: 3 } };
+  const funds = {
+    freeUsdc: '800',
+    capacity: {
+      xyz: { mode: 'cross' as const, leverage: 1, markPx: '120', availableToTrade: ['800', '800'] as [string, string], maxTradeSzs: ['5', '5'] as [string, string] },
+      io: { mode: 'cross' as const, leverage: 1, markPx: '120', availableToTrade: ['800', '800'] as [string, string], maxTradeSzs: ['5', '5'] as [string, string] },
+    },
+  };
+  // 宽点差 baRt ≈ 11.66bp (5.00bp + 6.66bp) -> 14.16bp -> 四舍五入 14bp
+  const wideBooks = {
+    xyz: { time: now - 10, at: now, bid: '119.97', ask: '120.03', bidSize: '10', askSize: '10' }, // 5.00bp
+    io: { time: now - 10, at: now, bid: '120.16', ask: '120.24', bidSize: '10', askSize: '10' },  // 6.66bp
+  };
+  const wideOrders = prepare(
+    { kind: 'open', side: 'buyXyz', level: 0, threshold: 3, bands: { open: [3], close: [4.8] } },
+    null, wideBooks, mkts, now, funds, 0n, LADDER_CARRY_V2_CONFIG,
+  );
+  const buyXyzOrd = wideOrders.find(o => o.dex === 'xyz')!;
+  const sellIoOrd = wideOrders.find(o => o.dex === 'io')!;
+  assert.equal(buyXyzOrd.price, formatUnits(limitUnits(parseUnits('120.03'), mkts.xyz, true, 14n)));
+  assert.equal(sellIoOrd.price, formatUnits(limitUnits(parseUnits('120.16'), mkts.io, false, 14n)));
+
+  // 2) 双腿 min(xyzBboUsd, ioBboUsd) * 0.42：io 很厚但 xyz 顶档仅 0.15 股（$18 * 0.42 = $7.56 < $10）必须拒单
+  const thinXyzBooks = {
+    xyz: { time: now - 10, at: now, bid: '119.99', ask: '120.01', bidSize: '10', askSize: '0.15' },
+    io: { time: now - 10, at: now, bid: '120.20', ask: '120.22', bidSize: '50', askSize: '50' },
+  };
+  assert.throws(() => prepare(
+    { kind: 'open', side: 'buyXyz', level: 0, threshold: 3, bands: { open: [3], close: [4.8] } },
+    null, thinXyzBooks, mkts, now, funds, 0n, LADDER_CARRY_V2_CONFIG,
+  ), /INSUFFICIENT_DEPTH/);
+
+  // 3) 策略层 mtm_stop（3 帧 / >=2000ms）透传 urgent: true -> 20bp 紧急限价平仓
+  const mtmCtx = setup(t);
+  await mtmCtx.warm();
+  assert.equal((await mtmCtx.open(12)).layers, 1);
+  // 推进 10 分钟（> stopMinAgeHours=9m），单帧大逆向不误触发，持续 3 帧 >= 2000ms 触发 mtm_stop（urgent=true, 20bp 限价）
+  mtmCtx.delay(10 * 60_000);
+  assert.equal((await mtmCtx.tick(35, 2500)).layers, 1);
+  assert.equal((await mtmCtx.tick(35, 1100)).layers, 1);
+  const stoppedOut = await mtmCtx.tick(35, 1100);
+  assert.equal(stoppedOut.layers, 0, '3 帧 >=2000ms 持续逆向应触发 carry-v3.5 mtm_stop 平仓');
+  const exitOrder = mtmCtx.sim.orders().at(-1)!.find(o => o.a === 130001)!;
+  // 20bp 紧急卖单限价：aBid0(120) * (1 - 20bp) = 119.76（显著宽于常规 11bp 119.87）
+  assert.ok(Number(exitOrder.p) <= 119.80, `expected 20bp urgent sell limit <= 119.80, got ${exitOrder.p}`);
+});
+
+test('Phase B 成交后净逆向滑点保护（#45/#46）：平行跳价零误杀、单笔开/平 >10bp 熔断、3 笔均值 >6bp 熔断、追平绝不双罚', async t => {
+  // 1) 底层平行跳涨 +10bp（buyXyz 时 xyz 买贵 +10bp、io 卖贵 +10bp -> totalAdverseSlipBp = 0bp）：零误熔断
+  const pCtx = setup(t);
+  await pCtx.warm();
+  pCtx.sim.state.fillPx = (_d, buy, lim) => {
+    const base = buy ? 120.01 : 120.14;
+    const shifted = Math.round(base * 1.0010 * 100) / 100;
+    return String(buy ? Math.min(shifted, Number(lim)) : Math.max(shifted, Number(lim)));
+  };
+  assert.equal((await pCtx.open(12)).layers, 1);
+  assert.notEqual(pCtx.instance().view().reason, 'circuit');
+  assert.equal(pCtx.instance().view().rolling.cbUntil, null);
+
+  // 2) 开仓单笔净逆向 > 10bp（双腿各吃满 11bp 限价 = +22bp 净逆向）：立刻触发 30s 熔断且 cbStage 不被 recordCleanFill 清零
+  const sCtx = setup(t);
+  await sCtx.warm();
+  sCtx.sim.state.fillPx = (_d, _buy, lim) => lim;
+  assert.equal((await sCtx.open(14)).layers, 1);
+  const afterOpenSlip = sCtx.instance().view();
+  assert.ok(afterOpenSlip.rolling.cbUntil !== null && afterOpenSlip.rolling.cbUntil > sCtx.now(), '开仓 +22bp 净逆向必须立刻触发滑点熔断');
+  assert.equal(sCtx.instance().estimator.snapshot().cbStage, 1, '触发滑点熔断当笔绝不可被 recordCleanFill 清零 cbStage');
+
+  // 3) 平仓单笔净逆向 > 10bp 触发熔断，且 pendingExitRef 消费后清空、后续周期核账绝不重复计入
+  const eCtx = setup(t);
+  await eCtx.warm();
+  assert.equal((await eCtx.open(14)).layers, 1);
+  eCtx.sim.state.fillPx = (_d, _buy, lim) => lim; // 平仓吃满 +22bp 净逆向
+  assert.equal((await eCtx.tick(0, 2500)).layers, 0);
+  const cb1 = eCtx.instance().view().rolling.cbUntil;
+  assert.ok(cb1 !== null && cb1 > eCtx.now(), '平仓 +22bp 净逆向必须触发滑点熔断');
+  const stageAfterExit = eCtx.instance().estimator.snapshot().cbStage;
+  eCtx.delay(25_000);
+  await eCtx.instance().housekeep();
+  assert.equal(eCtx.instance().estimator.snapshot().cbStage, stageAfterExit, 'pendingExitRef 消费后后续核账不得重复计入');
+
+  // 4) 滚动 3 笔均值 > 6bp（每笔干净成交双腿各逆向 0.04 ≈ +3.33bp、合计 +6.66bp <= 10bp，验证 recordCleanFill 不清空 recentFillSlips）：第 3 笔精确熔断
+  const rCtx = setup(t);
+  await rCtx.warm();
+  let rBasis = 14;
+  rCtx.sim.state.fillPx = (d, buy, lim) => {
+    const tk = makeBookTick(rCtx.now(), rBasis);
+    const base = d === 'xyz' ? (buy ? tk.aAsk0 : tk.aBid0) : (buy ? tk.bAsk0 : tk.bBid0);
+    const slipped = Math.round((base + (buy ? 0.04 : -0.04)) * 100) / 100;
+    return String(buy ? Math.min(slipped, Number(lim)) : Math.max(slipped, Number(lim)));
+  };
+  rBasis = 14;
+  assert.equal((await rCtx.open(14)).layers, 1); // 第 1 笔 +6.66bp -> 不熔断
+  assert.equal(rCtx.instance().view().rolling.cbUntil, null);
+  rBasis = 18;
+  assert.equal((await rCtx.open(18)).layers, 2); // 第 2 笔 +6.66bp -> 不熔断
+  assert.equal(rCtx.instance().view().rolling.cbUntil, null);
+  rBasis = 22;
+  assert.equal((await rCtx.open(22)).layers, 3); // 第 3 笔 +6.66bp -> 3 笔均值 6.66bp > 6bp 精确熔断！
+  assert.ok(rCtx.instance().view().rolling.cbUntil !== null && rCtx.instance().view().rolling.cbUntil! > rCtx.now(), '连续 3 笔各 ~6.66bp 逆向滑点必须触发滚动均值熔断');
+
+  // 5) actRescueOnce 追平吃大滑点（+15bp）绝不计入 recordFillSlippage（只记 1 次 singleLeg，单次不触发熔断）
+  const qCtx = setup(t);
+  const origQEx = qCtx.api.venue.exchange;
+  qCtx.api.venue.exchange = async (payload, seq) => {
+    const res = await origQEx(payload, seq);
+    qCtx.delay(200);
+    return res;
+  };
+  await qCtx.warm();
+  qCtx.sim.state.mode = 'one';
+  qCtx.sim.state.fillPx = (_d, _buy, lim) => lim; // 追平吃满限价大滑点
+  await qCtx.open(14);
+  assert.equal(qCtx.sim.positions.xyz, 0n);
+  assert.equal(qCtx.instance().view().rolling.cbUntil, null, '单次 actRescueOnce 追平吃大滑点绝不可误触滑点熔断');
+});
+
+test('Phase B 升级兼容回归：旧 carry-v2 state.json 冷预热且停新零写盘；carry-v3.5 持久化恢复与 store.ts 白名单校验', async t => {
+  const ctx = setup(t);
+  await ctx.warm();
+  assert.equal((await ctx.open(14)).layers, 1);
+  assert.equal((await ctx.tick(0, 2500)).layers, 0);
+  const v35Saved = ctx.log.read();
+  assert.equal(v35Saved.estimatorState?.algoVersion, CARRY_ALGO_VERSION);
+  assert.ok((v35Saved.estimatorState?.fairDen ?? 0) > 0);
+
+  // 1) 模拟旧版 carry-v2 state.json（无 algoVersion 的 240m EWMA）：重启绝不复用旧 240m 均值（samples 归 0 冷预热），保留水位与熔断，停新零写盘
+  const legacyDir = mkdtempSync(join(tmpdir(), 'ladder-v2-to-v35-'));
+  t.after(() => rmSync(legacyDir, { recursive: true, force: true }));
+  const legacySt = structuredClone(v35Saved);
+  legacySt.estimatorState = {
+    fairBasisBp: 15, madBasisBp: 2, samples: 80,
+    firstAt: ctx.now() - 600_000, lastAt: ctx.now() - 10_000,
+    lastFillAAt: ctx.now() - 5_000, lastFillBAt: ctx.now() - 5_000,
+    cbUntil: ctx.now() + 20_000, cbStage: 1,
+  };
+  const legacyData = JSON.stringify(legacySt);
+  const legacyPath = join(legacyDir, 'state.json');
+  writeFileSync(legacyPath, JSON.stringify({ data: legacyData, checksum: digest(legacyData) }));
+  const legacyBytes = readFileSync(legacyPath);
+  const legacyStore = journal(legacyDir, 'synthetic');
+  t.after(() => legacyStore.close());
+  const legacyApp = engine(legacyStore.read(), { ...ctx.api, save: legacyStore.save, pause: () => true });
+  await legacyApp.housekeep();
+  assert.equal(legacyApp.estimator.snapshot().samples, 0, '旧 carry-v2 240m EWMA 不得混入 carry-v3.5 60m 估计器');
+  assert.equal(legacyApp.estimator.snapshot().cbStage, 1, '旧熔断阶梯与冷却必须承接');
+  assert.deepEqual(readFileSync(legacyPath), legacyBytes, '升级停新核账期 state.json 必须零写盘');
+
+  // 2) store.ts 白名单强校验拒绝非法 carry-v3.5 estimatorState 字段
+  const badEsts = [
+    { ...v35Saved.estimatorState!, algoVersion: 'carry-v99' },
+    { ...v35Saved.estimatorState!, fairDen: -1 },
+    { ...v35Saved.estimatorState!, stopCooldownSide: 'invalid' },
+  ];
+  for (const badEst of badEsts) {
+    const dir = mkdtempSync(join(tmpdir(), 'ladder-est-bad-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const mutated = { ...structuredClone(v35Saved), estimatorState: badEst };
+    const data = JSON.stringify(mutated);
+    writeFileSync(join(dir, 'state.json'), JSON.stringify({ data, checksum: digest(data) }));
+    assert.throws(() => journal(dir, 'synthetic').read(), /WRONG_STATE/);
+  }
 });

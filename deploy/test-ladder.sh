@@ -91,6 +91,7 @@ grep -Fq 'now - checked >= 1000)' dist/mock.sh
 grep -Fq 'const ACCOUNT_REFRESH_MS = 1_000;' "$app/ladder/engine.ts"
 grep -Fq 'c04ab22f9bd507a5a66b486548feaa8565d0d0d41ecfec572926d73ea7ea671e' dist/nvda-ladder.sh
 grep -Fq '82ff1d5c3b80f00300a95f68a3dcc45ad504191e334011901a3f7d66d0e270f9' dist/nvda-ladder.sh
+grep -Fq 'fd964e5ecd1ae60c506a2fa72815835bbce06548ac17c3e4d5ac7e8e5c315ef8' dist/nvda-ladder.sh
 prior=$(cd "$app" && LC_ALL=C sha256sum ladder/*.ts live/*.ts src/*.ts | sha256sum)
 sed -i "s/72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5/${prior%% *}/" dist/mock.sh
 sed "s/policy: 'carry-v2' as const/policy: 'rejected-v2' as const/" dist/mock.sh >dist/fail-upgrade.sh
@@ -252,6 +253,34 @@ grep -Fxq 'StartLimitBurst=10' "/etc/systemd/system/$unit"
 [[ ! -e $conf/paused && -d $app.r11 && -d $app.r17 && -d $app.r18 && -d $app.r19 ]]
 grep -Fq '// r19-fixture' "$app.r19/ladder/run.ts"
 ! grep -Fq '// r19-fixture' "$app/ladder/run.ts"
+[[ $(sudo sha256sum /etc/xyz-io-ladder/agent /var/lib/xyz-io-ladder/state.json) == "$before" ]]
+
+# 夹具 5：模拟线上运行 r20 (carry-v2 + StartLimitBurst=10) -> 升级 r21 与失败回滚。
+sudo systemctl reset-failed "$unit"
+sudo systemctl stop "$unit"
+[[ -d $app.r11 && -d $app.r17 && -d $app.r18 && -d $app.r19 && ! -e $app.r20 ]]
+sed -n '/^cat >"\$work\/ladder\/run.ts" /,/^LADDER_CODE$/p' dist/mock.sh | sed '1d;$d' |
+  sed '/^    const result = app.view();/i\    // r20-fixture' |
+  sudo tee "$app/ladder/run.ts" >/dev/null
+prior20=$(cd "$app" && LC_ALL=C sha256sum ladder/*.ts live/*.ts src/*.ts | sha256sum)
+sed "s/fd964e5ecd1ae60c506a2fa72815835bbce06548ac17c3e4d5ac7e8e5c315ef8/${prior20%% *}/" dist/mock.sh >dist/mock20.sh
+sed "s/policy: 'carry-v2' as const/policy: 'rejected-v2' as const/" dist/mock20.sh >dist/fail20.sh
+sudo systemctl start "$unit"
+wait_for '"policy":"carry-v2"'
+wait_for '"reason":"ready"'
+if sudo bash dist/fail20.sh --upgrade-v2; then exit 1; fi
+wait_for '"policy":"carry-v2"'
+wait_for '"reason":"paused"'
+[[ -f $conf/paused && -d $app.r11 && -d $app.r17 && -d $app.r18 && -d $app.r19 && ! -e $app.r20 ]]
+sudo rm -- "$conf/paused"
+wait_for '"reason":"ready"'
+sudo systemctl reset-failed "$unit"
+sudo bash dist/mock20.sh --upgrade-v2
+wait_for '"policy":"carry-v2"'
+wait_for '"reason":"ready"'
+[[ ! -e $conf/paused && -d $app.r11 && -d $app.r17 && -d $app.r18 && -d $app.r19 && -d $app.r20 ]]
+grep -Fq '// r20-fixture' "$app.r20/ladder/run.ts"
+! grep -Fq '// r20-fixture' "$app/ladder/run.ts"
 [[ $(sudo sha256sum /etc/xyz-io-ladder/agent /var/lib/xyz-io-ladder/state.json) == "$before" ]]
 
 # 验证在线 --diagnose 与停机 --recover-uncertain（以及运行中、非空 WAL、partial 拦截）

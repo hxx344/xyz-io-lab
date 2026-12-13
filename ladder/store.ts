@@ -5,7 +5,7 @@ import {
 import { join } from 'node:path';
 import { check, integer, type Group, type Intent, type TerminalOrderCache } from '../live/common.ts';
 import { parseUnits } from '../live/sizing.ts';
-import type { Bands, CarryV2EstimatorPersisted } from '../src/reference-replay.ts';
+import { CARRY_ALGO_VERSION, type Bands, type CarryV2EstimatorPersisted } from '../src/reference-replay.ts';
 import { cash, empty, type Totals } from './accounting.ts';
 import type { Cycle } from './strategy.ts';
 
@@ -166,6 +166,7 @@ function validEstimatorState(raw: unknown): raw is CarryV2EstimatorPersisted {
   const o = raw as Record<string, unknown>;
   const fin = (v: unknown, lo: number, hi: number) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi;
   const ts = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+  if (o.algoVersion !== undefined && o.algoVersion !== CARRY_ALGO_VERSION) return false;
   if (o.fairBasisBp !== null && !fin(o.fairBasisBp, -1000, 1000)) return false;
   if (!fin(o.madBasisBp, 0, 1000)) return false;
   if (typeof o.samples !== 'number' || !Number.isSafeInteger(o.samples) || o.samples < 0 || o.samples > 1e12) return false;
@@ -176,6 +177,13 @@ function validEstimatorState(raw: unknown): raw is CarryV2EstimatorPersisted {
   if (!ts(o.lastFillAAt) || !ts(o.lastFillBAt)) return false;
   if (o.cbUntil !== null && !ts(o.cbUntil)) return false;
   if (typeof o.cbStage !== 'number' || !Number.isSafeInteger(o.cbStage) || o.cbStage < 0 || o.cbStage > 10) return false;
+  if (o.fairDen !== undefined && !fin(o.fairDen, 0, 1e6)) return false;
+  if (o.madDen !== undefined && !fin(o.madDen, 0, 1e6)) return false;
+  if (o.baNum !== undefined && !fin(o.baNum, 0, 1e9)) return false;
+  if (o.baDen !== undefined && !fin(o.baDen, 0, 1e6)) return false;
+  if (o.lastActionAt !== undefined && !ts(o.lastActionAt)) return false;
+  if (o.stopCooldownUntil !== undefined && !ts(o.stopCooldownUntil)) return false;
+  if (o.stopCooldownSide !== undefined && o.stopCooldownSide !== null && o.stopCooldownSide !== 'buyXyz' && o.stopCooldownSide !== 'sellXyz') return false;
   return true;
 }
 

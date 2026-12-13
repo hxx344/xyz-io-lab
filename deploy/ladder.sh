@@ -305,6 +305,7 @@ if $upgrade; then
   r17_hash=2c484bddc5523c327aec81be9cb8e8451132d3ab6fd518ddddd9c61588ce953c
   r18_hash=c04ab22f9bd507a5a66b486548feaa8565d0d0d41ecfec572926d73ea7ea671e
   r19_hash=82ff1d5c3b80f00300a95f68a3dcc45ad504191e334011901a3f7d66d0e270f9
+  r20_hash=fd964e5ecd1ae60c506a2fa72815835bbce06548ac17c3e4d5ac7e8e5c315ef8
   paused=$conf/paused
   state=/var/lib/xyz-io-ladder
   [[ ! -e $conf/installing && ! -L $conf/installing && $(stat -c %u:%a "$service") == 0:644 &&
@@ -335,8 +336,11 @@ if $upgrade; then
   elif [[ $prior == "$r19_hash" ]]; then
     backup=$app.r19
     prior_policy=carry-v2
+  elif [[ $prior == "$r20_hash" ]]; then
+    backup=$app.r20
+    prior_policy=carry-v2
   else
-    fail '仅支持从正式 r11、r13–r17、r18 或 r19 升级，原程序和备份保留'
+    fail '仅支持从正式 r11、r13–r17、r18、r19 或 r20 升级，原程序和备份保留'
   fi
   [[ ! -e $backup && ! -L $backup ]] || fail '已有对应版本备份，原程序和备份保留'
   baseline=$(flat_report before 0 "$prior_policy") || fail '当前未核实双腿空仓无单或仍有在途，原执行器保持运行'
@@ -383,9 +387,9 @@ if $upgrade; then
   trap - EXIT HUP INT TERM
   rm -- "$app/.upgrading"
   if [[ ! -e $paused && ! -L $paused ]]; then
-    printf 'carry-v2 已生效，恢复原有运行状态。先积累至少 30 组、跨 5 分钟的新行情。\n'
+    printf 'carry-v2（carry-v3.5）已生效，恢复原有运行状态。先积累至少 30 组、跨 3 分钟的新行情。\n'
   else
-    printf 'carry-v2 已生效，保留管理员停新状态。\n'
+    printf 'carry-v2（carry-v3.5）已生效，保留管理员停新状态。\n'
   fi
   exit 0
 fi

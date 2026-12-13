@@ -5,14 +5,14 @@ import { inspect, receipts, type Proof } from '../live/reconcile.ts';
 import { formatUnits, parseUnits, planExit, type Dex, type Market, type Pair, type Planned } from '../live/sizing.ts';
 import { availability, markets, pairContext, positions, quiet, sameMarkets } from '../live/venue.ts';
 import {
-  carryV2BookMetrics, carryV2Config, createCarryV2Estimator, type Bands,
+  CARRY_ALGO_VERSION, carryV2BookMetrics, carryV2Config, carryV2DynamicLimitBps, createCarryV2Estimator, type Bands,
 } from '../src/reference-replay.ts';
 import type { CarryV2Config, CarryV2Decision, LiveBookTick, PairContext } from '../src/reference-types.ts';
 import { accountTotals, amounts, cash, settleDetailed, type DetailedSettlement, type Totals } from './accounting.ts';
 import {
-  computeUnrealizedUsd, decideCarryV2, eligibleTick, IO_LIMIT_BPS, LADDER_CARRY_V2_CONFIG, levels,
+  computeUnrealizedUsd, decideCarryV2, eligibleTick, LADDER_CARRY_V2_CONFIG, levels,
   MAX_CYCLE_CAP_USD, MAX_LAYER_NOTIONAL, MAX_RESCUES, opposite, orderBuyFirst, planImbalanceRescue, prepare,
-  reconcileLayersToHedgedQty, tickToBooks, XYZ_LIMIT_BPS, type Signal,
+  reconcileLayersToHedgedQty, tickToBooks, type Signal,
 } from './strategy.ts';
 import { DEFAULT_CASH_STOP_UNITS, periodCash, type LayerMeta, type State, type WalEntry } from './store.ts';
 
@@ -145,9 +145,25 @@ function fillVwapOf(rows: Proof['evidence']['orders'][number]['rows']) {
   return { qtyUnits, px: (Number(whole) + Number(rem) / Number(qtyUnits)) / 1e8 };
 }
 
-// 用实际成交 VWAP 回填 layersMeta，消除发单前 BBO 参考价与真实成交价之间的滑点偏差。
-function reconcileLayersMetaFromProof(meta: LayerMeta[], orders: Proof['evidence']['orders']): boolean {
+// 计算双腿净逆向价差滑点（bp，正值=真实价差恶化，底层平行跳价两腿正负自抵消为 0bp）。
+function calcAdverseSlipBp(
+  xyzBuy: boolean,
+  xyzRefPx: number,
+  ioRefPx: number,
+  xyzFillPx: number,
+  ioFillPx: number,
+): number | null {
+  if (!(xyzRefPx > 0 && ioRefPx > 0 && xyzFillPx > 0 && ioFillPx > 0)) return null;
+  const xyzSlipBp = (xyzBuy ? (xyzFillPx - xyzRefPx) : (xyzRefPx - xyzFillPx)) / xyzRefPx * 10_000;
+  const ioSlipBp = (!xyzBuy ? (ioFillPx - ioRefPx) : (ioRefPx - ioFillPx)) / ioRefPx * 10_000;
+  const total = xyzSlipBp + ioSlipBp;
+  return Number.isFinite(total) ? total : null;
+}
+
+// 用实际成交 VWAP 回填 layersMeta，消除发单前 BBO 参考价与真实成交价之间的滑点偏差；仅在首次 filled:false->true 跃迁时返回开仓净逆向滑点。
+function reconcileLayersMetaFromProof(meta: LayerMeta[], orders: Proof['evidence']['orders']): { changed: boolean; adverseSlipBp: number | null } {
   let changed = false;
+  let adverseSlipBp: number | null = null;
   for (const m of meta) {
     if (m.filled || !m.cloids) continue;
     const xyzOrd = orders.find(o => o.cloid === m.cloids!.xyz);
@@ -156,6 +172,8 @@ function reconcileLayersMetaFromProof(meta: LayerMeta[], orders: Proof['evidence
     const xVwap = fillVwapOf(xyzOrd.rows);
     const iVwap = fillVwapOf(ioOrd.rows);
     if (!xVwap || !iVwap) continue;
+    const slip = calcAdverseSlipBp(m.side === 'buyXyz', m.xyzEntryPx, m.ioEntryPx, xVwap.px, iVwap.px);
+    if (slip !== null) adverseSlipBp = slip;
     const filledQty = xVwap.qtyUnits < iVwap.qtyUnits ? xVwap.qtyUnits : iVwap.qtyUnits;
     const firstFillTime = Math.min(
       ...xyzOrd.rows.map(f => f.time),
@@ -175,7 +193,7 @@ function reconcileLayersMetaFromProof(meta: LayerMeta[], orders: Proof['evidence
     m.filled = true;
     changed = true;
   }
-  return changed;
+  return { changed, adverseSlipBp };
 }
 
 export function engine(s: State, api: Driver) {
@@ -189,10 +207,12 @@ export function engine(s: State, api: Driver) {
   const mtmHardStopUsd = api.mtmHardStopUsd ?? (cfg.equityUsd * 0.015);
   const estimator = createCarryV2Estimator(symbol, cfg);
 
-  // 重启且未超断流重置窗时优先恢复持久化 EWMA 快照，否则仅恢复新帧水位与熔断冷却（纯内存导入，不写盘）。
+  // 重启且算法版本匹配 carry-v3.5、未超断流重置窗时优先恢复持久化 EWMA 快照；
+  // 遇旧 carry-v2（240m 无权 EWMA）或超期快照绝不混入均值，仅承接水位与熔断状态冷预热 3m（停新核账期零写盘）。
   const savedEst = s.estimatorState;
   const initNow = Date.now();
-  if (savedEst && savedEst.lastAt !== null && initNow >= savedEst.lastAt && initNow - savedEst.lastAt <= cfg.resetGapMs) {
+  if (savedEst && savedEst.algoVersion === CARRY_ALGO_VERSION && savedEst.lastAt !== null &&
+      initNow >= savedEst.lastAt && initNow - savedEst.lastAt <= cfg.resetGapMs) {
     estimator.importState({
       ...savedEst,
       lastFillAAt: Math.max(savedEst.lastFillAAt, s.lastFillBook?.xyz ?? 0),
@@ -200,17 +220,18 @@ export function engine(s: State, api: Driver) {
       cbUntil: s.circuit?.until ? s.circuit.until : savedEst.cbUntil,
       cbStage: Math.max(savedEst.cbStage, s.circuit?.level ?? 0),
     });
-  } else if (s.lastFillBook || s.circuit) {
+  } else if (savedEst || s.lastFillBook || s.circuit) {
     estimator.importState({
+      algoVersion: CARRY_ALGO_VERSION,
       fairBasisBp: null,
       madBasisBp: 0,
       samples: 0,
       firstAt: null,
       lastAt: null,
-      lastFillAAt: s.lastFillBook?.xyz ?? 0,
-      lastFillBAt: s.lastFillBook?.io ?? 0,
-      cbUntil: s.circuit?.until ? s.circuit.until : null,
-      cbStage: s.circuit?.level ?? 0,
+      lastFillAAt: Math.max(savedEst?.lastFillAAt ?? 0, s.lastFillBook?.xyz ?? 0),
+      lastFillBAt: Math.max(savedEst?.lastFillBAt ?? 0, s.lastFillBook?.io ?? 0),
+      cbUntil: s.circuit?.until ? s.circuit.until : (savedEst?.cbUntil ?? null),
+      cbStage: Math.max(savedEst?.cbStage ?? 0, s.circuit?.level ?? 0),
     });
   }
 
@@ -220,6 +241,7 @@ export function engine(s: State, api: Driver) {
   let reason = 'checking', paused = false, external = false, snapshotAt = 0;
   let walPreopened = false;
   let awaitingFillCheck = false;
+  let pendingExitRef: { seq: number; xyzBuy: boolean; xyzRefPx: number; ioRefPx: number } | null = null;
   let fgEpoch = 0;
   let fatalError: Error | null = null;
   let reconcileRetryAt = 0, reconcileBackoffIdx = 0;
@@ -672,9 +694,11 @@ export function engine(s: State, api: Driver) {
         }
         save();
       }
-      if (s.layersMeta?.length) {
-        reconcileLayersMetaFromProof(s.layersMeta, p.evidence.orders);
-      }
+      const openReconcile = s.layersMeta?.length
+        ? reconcileLayersMetaFromProof(s.layersMeta, p.evidence.orders)
+        : { changed: false, adverseSlipBp: null };
+      const exitRef = pendingExitRef && last.seq === pendingExitRef.seq ? pendingExitRef : null;
+      if (exitRef) pendingExitRef = null;
       const postGroups = intent.groups.filter(g => g.kind !== 'cancel' && !g.notSent);
       const resolvedSet = new Set(intent.resolvedPartialSeqs ?? []);
       const unresolvedPartialSeqs: number[] = [];
@@ -738,9 +762,30 @@ export function engine(s: State, api: Driver) {
       } else {
         if (alignedMeta !== null) s.layersMeta = alignedMeta;
         if (awaitingFillCheck && p.fills && lastGroupFilled && !wasHalted) {
-          // 仅当本次发单真正产生干净双腿成交时清零熔断退避等级，防止持仓期 oracleRejected 或定期核账误清 cbStage。
-          estimator.recordCleanFill();
-          syncCircuitState();
+          // 仅对常规干净双腿成交计算净逆向价差滑点并先经 recordFillSlippage 护栏；未触发熔断时再调 recordCleanFill（绝不对追平/部分成交计入）。
+          let fillAdverseSlipBp: number | null = null;
+          if (last.kind === 'entry') {
+            fillAdverseSlipBp = openReconcile.adverseSlipBp;
+          } else if (last.kind === 'exit' && exitRef) {
+            const xEv = lastSlice.find(o => o.dex === 'xyz');
+            const iEv = lastSlice.find(o => o.dex === 'io');
+            const xVwap = xEv?.rows.length ? fillVwapOf(xEv.rows) : null;
+            const iVwap = iEv?.rows.length ? fillVwapOf(iEv.rows) : null;
+            if (xVwap && iVwap) {
+              fillAdverseSlipBp = calcAdverseSlipBp(exitRef.xyzBuy, exitRef.xyzRefPx, exitRef.ioRefPx, xVwap.px, iVwap.px);
+            }
+          }
+          const slipTripped = fillAdverseSlipBp !== null
+            ? estimator.recordFillSlippage(Date.now(), fillAdverseSlipBp)
+            : false;
+          if (slipTripped) {
+            syncCircuitState();
+            emitLog('circuit', 'ADVERSE_SLIPPAGE_CIRCUIT', { adverseSlipBp: round4(fillAdverseSlipBp!) }, 0);
+          } else {
+            // 仅当本次发单真正产生干净双腿成交且未触发滑点熔断时清零熔断退避等级，防止持仓期 oracleRejected 或滑点熔断当笔误清 cbStage。
+            estimator.recordCleanFill();
+            syncCircuitState();
+          }
         }
       }
       awaitingFillCheck = false;
@@ -1190,6 +1235,19 @@ export function engine(s: State, api: Driver) {
       };
       s.layersMeta ??= [];
       s.layersMeta.push(layerMeta);
+      pendingExitRef = null;
+    } else if (!opening && signal) {
+      const xyzOrd = g.orders.find(o => o.dex === 'xyz');
+      const ioOrd = g.orders.find(o => o.dex === 'io');
+      if (xyzOrd && ioOrd) {
+        const xyzRefPx = tick ? (xyzOrd.buy ? tick.aAsk0 : tick.aBid0) : Number(xyzOrd.price);
+        const ioRefPx = tick ? (ioOrd.buy ? tick.bAsk0 : tick.bBid0) : Number(ioOrd.price);
+        pendingExitRef = { seq: g.seq, xyzBuy: xyzOrd.buy, xyzRefPx, ioRefPx };
+      } else {
+        pendingExitRef = null;
+      }
+    } else {
+      pendingExitRef = null;
     }
 
     if (tick) {
@@ -1565,6 +1623,7 @@ export function engine(s: State, api: Driver) {
         else if (decision.reason === 'liqguard') setReason('liqguard', 'LIQGUARD');
         else if (decision.reason === 'holding_for_funding') setReason('holding_for_funding');
         else if (decision.reason === 'warming') setReason('warming');
+        else if (decision.reason === 'margin_cap') setReason(s.cycle ? 'ready' : 'limit', 'MARGIN_CAP');
         else if (decision.reason === 'cash_floor' || decision.reason === 'structural_gate') {
           counts.reached++;
           counts.cost++;
@@ -1587,8 +1646,15 @@ export function engine(s: State, api: Driver) {
         : signal;
 
       if (!activeSignal) return;
-      // 真实成交归零后保留 6s 防串单窗口；首单零成交（未更新 lastFilledAt）不再盲锁 6s。
-      if (activeSignal.kind === 'open' && !s.cycle && s.lastFilledAt && now - s.lastFilledAt < 6000) return;
+      if (activeSignal.kind === 'close' && (decision.reason === 'mtm_stop' || decision.reason === 'time_stop')) {
+        emitLog('stop', decision.reason === 'mtm_stop' ? 'MTM_STOP' : 'TIME_STOP', {
+          edgeNetBp: decision.edgeNetBp !== null ? round4(decision.edgeNetBp) : null,
+          layers: activeLayerCount(),
+        }, 0);
+      }
+      // 真实成交归零后保留 >=6s 防串单与余额释放窗口；首单零成交（未更新 lastFilledAt）不再盲锁。
+      const flatCooldownMs = Math.max(cfg.postFlatCooldownMs, 6_000);
+      if (activeSignal.kind === 'open' && !s.cycle && s.lastFilledAt && now - s.lastFilledAt < flatCooldownMs) return;
 
       if (activeSignal.kind === 'open') {
         entry = true;
@@ -1653,7 +1719,12 @@ export function engine(s: State, api: Driver) {
         const ioBbo = !xyzBuyClose ? tick.bAsk0 : tick.bBid0;
         const xyzSlip = xyzBuyClose ? (xyz1k / xyzBbo - 1) * 10_000 : (1 - xyz1k / xyzBbo) * 10_000;
         const ioSlip = !xyzBuyClose ? (io1k / ioBbo - 1) * 10_000 : (1 - io1k / ioBbo) * 10_000;
-        depth1kOk = xyz1k > 0 && io1k > 0 && xyzSlip <= Number(XYZ_LIMIT_BPS) && ioSlip <= Number(IO_LIMIT_BPS);
+        const closeCushionBp = activeSignal.urgent
+          ? cfg.urgentLimitCushionBp
+          : (activeSignal.decision?.limitCushionBp && activeSignal.decision.limitCushionBp > 0
+              ? activeSignal.decision.limitCushionBp
+              : carryV2DynamicLimitBps(lastDecision?.baRtBp ?? 0, cfg, false));
+        depth1kOk = xyz1k > 0 && io1k > 0 && xyzSlip <= closeCushionBp && ioSlip <= closeCushionBp;
       }
 
       const orders = prepare(
@@ -1733,7 +1804,9 @@ export function engine(s: State, api: Driver) {
       : !known ? 'checking' : s.stop || isPaused ? 'halted' : c ? 'holding'
       : reason === 'ready' && lastTick !== null && eligibleTick(lastTick, at, symbol) && activeBands ? 'watching' : 'waiting';
 
-    const activeCarryBph = lastDecision ? lastDecision.carryBph : snap.carryBuyBph;
+    const activeCarryBph = c
+      ? (lastDecision && lastDecision.side === c.side ? lastDecision.carryBph : (c.side === 'buyXyz' ? snap.carryBuyBph : -snap.carryBuyBph))
+      : snap.carryBuyBph;
     const sinceAt = snap.firstAt !== null && snap.firstAt > 0 && snap.firstAt <= at ? snap.firstAt : null;
     const activeCbUntil = snap.cbUntil !== null && snap.cbUntil > at && snap.cbUntil <= at + 86_400_000 ? snap.cbUntil : null;
     const bounded = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, round4(v)));

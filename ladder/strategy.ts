@@ -2,8 +2,8 @@ import { check, dexes, type Fill, type Group, type Intent } from '../live/common
 import { formatUnits, fromEntryFill, parseUnits, planExit, type Book, type Dex, type Market, type Pair, type Planned } from '../live/sizing.ts';
 import type { availability } from '../live/venue.ts';
 import {
-  CARRY_V2_DEFAULT, carryV2BookMetrics, carryV2Config, carryV2Costs, carryV2FundingCushion,
-  createCarryV2Estimator, evaluateCarryV2Signal, spreads,
+  CARRY_V2_DEFAULT, carryV2BookMetrics, carryV2Config, carryV2Costs, carryV2DisplayBands,
+  carryV2DynamicLimitBps, createCarryV2Estimator, evaluateCarryV2Signal, spreads,
   type BandRow, type Bands, type CarryV2Estimator,
 } from '../src/reference-replay.ts';
 import type {
@@ -28,10 +28,10 @@ const BPS = 10_000n;
 const HEADROOM_BPS = 25n;
 const HOUR = 3_600_000;
 
-// 黄金 IOC 限价带宽：xyz +5bp / io +6bp（向内取整至 Hyperliquid 5 有效位与 6-szDecimals 精度）。
-export const XYZ_LIMIT_BPS = 5n;
-export const IO_LIMIT_BPS = 6n;
-export const URGENT_EXIT_BPS = 15n;
+// Fix-02 动态 IOC 限价基线：常规最小缓冲 11bp（自适应 11–18bp）、紧急平仓 20bp（向内取整至 Hyperliquid 5 有效位与 6-szDecimals 精度）。
+export const XYZ_LIMIT_BPS = 11n;
+export const IO_LIMIT_BPS = 11n;
+export const URGENT_EXIT_BPS = 20n;
 export const RESCUE_EXIT_BPS = [5n, 15n, 30n, 60n, 120n] as const;
 export const MAX_RESCUES = RESCUE_EXIT_BPS.length;
 export const MAX_LAYER_NOTIONAL = 12n * 10n ** 16n;
@@ -48,7 +48,6 @@ export const LADDER_CARRY_V2_CONFIG: Readonly<CarryV2Config> = Object.freeze(car
 export const opposite = (side: Side): Side => side === 'buyXyz' ? 'sellXyz' : 'buyXyz';
 
 const round2 = (v: number) => Math.round(v * 100) / 100;
-const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
 function ceilDiv(n: bigint, d: bigint): bigint {
   return (n + d - 1n) / d;
@@ -92,7 +91,15 @@ export function limitUnits(quote: bigint, market: Market, buy: boolean, slipBps:
   return price;
 }
 
-export function dexLimitBps(dex: Dex): bigint {
+export function dexLimitBps(
+  dex: Dex,
+  baRtBp?: number,
+  cfg: CarryV2Config = LADDER_CARRY_V2_CONFIG,
+  urgent = false,
+): bigint {
+  if (urgent || baRtBp !== undefined) {
+    return BigInt(Math.round(carryV2DynamicLimitBps(baRtBp ?? 0, cfg, urgent)));
+  }
   return dex === 'io' ? IO_LIMIT_BPS : XYZ_LIMIT_BPS;
 }
 
@@ -353,43 +360,14 @@ export function cycleToCarryLayers(c: Cycle | null, meta: readonly LayerMeta[] |
   });
 }
 
-// 生成符合 publicExecution 契约的 carry-v2 动态开/平档位展示（值域 [-100, 1000]）。
+// 生成符合 publicExecution 契约的 carry-v3.5 动态开/平档位展示（唯一真相源，值域 [-100, 1000]）。
 export function computeDisplayBands(
   estimator: CarryV2Estimator,
   tick: LiveBookTick,
   current: Cycle | null,
   layers: readonly CarryV2Layer[],
 ): Bands | null {
-  const snap = estimator.snapshot();
-  if (!snap.warmed || snap.fairBasisBp === null) return null;
-  const m = carryV2BookMetrics(tick);
-  if (!m) return null;
-  const cfg = estimator.config;
-  const costs = carryV2Costs(cfg.feeBps, cfg.ioRebateRatio);
-  const sig = snap.sigmaBp;
-  const rawDevBuy = m.basisBp - snap.fairBasisBp;
-  const side: Side = current?.side ?? (rawDevBuy >= 0 ? 'buyXyz' : 'sellXyz');
-  const d = side === 'buyXyz' ? 1 : -1;
-  const carryBuy = tick.context && tick.context.aFund !== null && tick.context.bFund !== null
-    ? (tick.context.bFund - tick.context.aFund) * 10_000
-    : snap.carryBuyBph;
-  const carryD = d * carryBuy;
-  const fc = carryV2FundingCushion(tick.observedAt, carryD, cfg);
-  const costBranch = m.baRt + costs.rtNetBp + cfg.m0Bp - fc.effCarryCreditBp;
-  const statBranch = Math.max(0.5 * sig, cfg.zOpen * sig - fc.settleCushionBp);
-  const baseOpen = Math.max(costBranch, statBranch);
-  const posCarry = carryD > 0.02;
-  const baseT0 = posCarry && layers.length <= 1 ? Math.max(cfg.t0Bp, cfg.t0PosCarrySigmaMult * sig) : cfg.t0Bp;
-  const floorBp = posCarry ? cfg.floorPosBp : cfg.floorNegBp;
-  const n = Math.max(1, Math.min(5, cfg.maxLayers));
-  const open: number[] = [];
-  const close: number[] = [];
-  for (let i = 0; i < n; i++) {
-    open.push(clamp(round2(baseOpen + i * cfg.skewOpen * sig), -100, 1000));
-    const baseClose = Math.max(floorBp, baseT0 - cfg.tLayerStepBp * i);
-    close.push(clamp(round2(baseClose + fc.imminentFundingBp - fc.negFundingReliefBp), -100, 1000));
-  }
-  return { open, close };
+  return carryV2DisplayBands(estimator, tick, layers, current?.side ?? null);
 }
 
 export function decideCarryV2(input: {
@@ -429,12 +407,12 @@ export function decideCarryV2(input: {
         threshold: decision.thresholdBp ?? 0,
         bands: activeBands,
         decision,
-        urgent: decision.reason === 'liqguard',
+        urgent: Boolean(decision.urgent || decision.reason === 'liqguard'),
       },
     };
   }
   if (decision.action === 'open' && allowOpen && decision.side) {
-    const activeBands = bands ?? { open: [round2(decision.thresholdBp ?? 2)], close: [round2(CARRY_V2_DEFAULT.t0Bp)] };
+    const activeBands = bands ?? { open: [round2(decision.thresholdBp ?? 2.4)], close: [round2(CARRY_V2_DEFAULT.closeGrossTargetBp)] };
     return {
       decision,
       bands: activeBands,
@@ -483,6 +461,17 @@ export function prepare(
   }
   const spread = spreads(Number(books.xyz.bid), Number(books.xyz.ask), Number(books.io.bid), Number(books.io.ask));
   check(Number.isFinite(spread[signal.side]) && Math.abs(spread[signal.side]) <= 1000, 'MOVED');
+  const xMid = (Number(books.xyz.bid) + Number(books.xyz.ask)) / 2;
+  const iMid = (Number(books.io.bid) + Number(books.io.ask)) / 2;
+  const baRtBp = xMid > 0 && iMid > 0
+    ? ((Number(books.xyz.ask) - Number(books.xyz.bid)) / xMid + (Number(books.io.ask) - Number(books.io.bid)) / iMid) * 10_000
+    : 0;
+  const dynamicCushionBp = signal.urgent
+    ? cfg.urgentLimitCushionBp
+    : (signal.decision?.limitCushionBp && signal.decision.limitCushionBp > 0
+        ? signal.decision.limitCushionBp
+        : carryV2DynamicLimitBps(baRtBp, cfg, false));
+  const slipBps = BigInt(Math.round(dynamicCushionBp));
 
   const xStep = lot(markets.xyz), iStep = lot(markets.io);
   const step = xStep > iStep ? xStep : iStep;
@@ -515,18 +504,23 @@ export function prepare(
     const cycleRemain = BigInt(MAX_CYCLE_CAP_USD) * SCALE - usedEst;
     if (cycleRemain < cap) cap = cycleRemain;
 
-    // 深度限流：单笔 <= bboDepthFraction (0.70) * io_BBO_depth。
+    // 双腿 BBO 深度限流（三端对齐）：单笔 <= bboDepthFraction (0.42) * min(io_BBO_depth, xyz_BBO_depth)。
     const ioBboSz = parseUnits(ioBuy ? books.io.askSize : books.io.bidSize);
     const ioBboPx = ioBuy ? iQuote.ask : iQuote.bid;
+    const xyzBboSz = parseUnits(xyzBuy ? books.xyz.askSize : books.xyz.bidSize);
+    const xyzBboPx = xyzBuy ? xQuote.ask : xQuote.bid;
+    const ioBboUsdUnits = ioBboSz * ioBboPx / SCALE;
+    const xyzBboUsdUnits = xyzBboSz * xyzBboPx / SCALE;
+    const availBboUsdUnits = xyzBboUsdUnits < ioBboUsdUnits ? xyzBboUsdUnits : ioBboUsdUnits;
     const depthFracBps = BigInt(Math.round(cfg.bboDepthFraction * 10_000));
-    const ioDepthCap = ioBboSz * ioBboPx * depthFracBps / (BPS * SCALE);
+    const depthCap = availBboUsdUnits * depthFracBps / BPS;
     const minCap = BigInt(Math.round(Math.max(10, cfg.clipMinUsd))) * SCALE;
-    if (ioDepthCap < minCap) throw new Error('INSUFFICIENT_DEPTH');
-    if (ioDepthCap < cap) cap = ioDepthCap;
+    if (depthCap < minCap) throw new Error('INSUFFICIENT_DEPTH');
+    if (depthCap < cap) cap = depthCap;
     if (cap < minCap) throw new Error(available < freeCash ? 'INSUFFICIENT_CAPACITY' : 'NOTIONAL_TOO_SMALL');
 
-    const xyzLim = limitUnits(xyzBuy ? xQuote.ask : xQuote.bid, markets.xyz, xyzBuy, XYZ_LIMIT_BPS);
-    const ioLim = limitUnits(ioBuy ? iQuote.ask : iQuote.bid, markets.io, ioBuy, IO_LIMIT_BPS);
+    const xyzLim = limitUnits(xyzBuy ? xQuote.ask : xQuote.bid, markets.xyz, xyzBuy, slipBps);
+    const ioLim = limitUnits(ioBuy ? iQuote.ask : iQuote.bid, markets.io, ioBuy, slipBps);
     const xMark = parseUnits(funds.capacity.xyz.markPx);
     const iMark = parseUnits(funds.capacity.io.markPx);
     const peak = [xyzBuy ? xyzLim : xQuote.ask, ioBuy ? ioLim : iQuote.ask, xMark, iMark].reduce((a, b) => a > b ? a : b);
@@ -589,7 +583,6 @@ export function prepare(
     if (!signal.urgent && !opts?.depth1kOk && parseUnits(buy ? books[d].askSize : books[d].bidSize) < qty) {
       throw new Error('INSUFFICIENT_DEPTH');
     }
-    const slipBps = signal.urgent ? URGENT_EXIT_BPS : dexLimitBps(d);
     const lim = limitUnits(buy ? q.ask : q.bid, markets[d], buy, slipBps);
     return { dex: d, asset: markets[d].asset, buy, size, price: formatUnits(lim), reduceOnly: true };
   });
