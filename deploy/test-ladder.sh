@@ -304,7 +304,7 @@ sudo bash dist/isolated.sh --recover-uncertain >/dev/null
 cleanup_fail_dropin
 trap - EXIT
 [[ -f $conf/paused ]]
-[[ $(stat -c %U:%a /var/lib/xyz-io-ladder/state.json) == xyz-io-ladder:600 ]]
+[[ $(sudo stat -c %U:%a /var/lib/xyz-io-ladder/state.json) == xyz-io-ladder:600 ]]
 diag_after=$(sudo bash dist/isolated.sh --diagnose)
 grep -Fq '"stop":null' <<<"$diag_after"
 sudo rm -f "$conf/paused"
