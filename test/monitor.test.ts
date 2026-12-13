@@ -6,7 +6,7 @@ import { monitorPage } from '../src/reference-capture.ts';
 function monitorFixture() {
   const script = monitorPage('test').match(/<script nonce="test">([\s\S]+?)<\/script>/)![1];
   const nodes: Record<string, { textContent: string; className: string }> = {};
-  const cells: { textContent: string }[] = [];
+  const cells: { textContent: string; className?: string }[] = [];
   const table = { rows: [1], replaceChildren: () => { cells.length = 0; },
     insertRow: () => ({ insertCell: () => { const c = { textContent: '' }; cells.push(c); return c; } }) };
   const document = { hidden: true, addEventListener() {}, getElementById: (key: string) =>
@@ -61,6 +61,25 @@ test('有效采集报价不代表执行器可以开仓，显示与切换依赖�
   assert.equal(nodes.cash.textContent, '—');
   assert.equal(nodes.counts.textContent, '');
   assert.equal(cells.length, 0);
+});
+
+test('价差接近零时仍能区分方向和平价，标色和费用判断使用原值', () => {
+  const { draw, nodes, cells, advance } = monitorFixture();
+  const quote = { symbol: 'NVDA', sourceAt: 1, sellXyz: 0.000001, buyXyz: -0.000006,
+    bands: { open: [0.04], close: [0.01] }, samples: 120 };
+  const rolling = { ...quote, peakSell: 0.0081, peakBuy: -0.01 };
+  draw({ at: 2000, live: { rolling }, pairs: [quote, { ...quote, symbol: 'MU', sellXyz: 0, buyXyz: -0 },
+    { ...quote, symbol: 'EWY', sellXyz: 0.0001, buyXyz: -0.0081 }] });
+  assert.deepEqual(cells.slice(2, 4).map(c => c.textContent), ['微正', '微负']);
+  assert.equal(cells[2].className, 'pos');
+  assert.notEqual(cells[3].className, 'pos');
+  assert.deepEqual(cells.slice(9, 11).map(c => c.textContent), ['0', '0']);
+  assert.deepEqual(cells.slice(16, 18).map(c => c.textContent), ['0.0001', '-0.0081']);
+  assert.match(nodes.quotes.textContent, /卖 XYZ 微正 .*买 XYZ 微负.*最高 0\.0081 bp/);
+  assert.match(nodes.feeCheck.textContent, /未达首档/);
+  advance(1);
+  assert.deepEqual(cells.slice(2, 4).map(c => c.textContent), ['—', '—']);
+  assert.match(nodes.quotes.textContent, /报价过期/);
 });
 
 test('新鲜报价只计同帧双边可用的品种，自动到期并区分空窗与断线', () => {

@@ -595,11 +595,18 @@ tr:last-child td{border:none}.wrap{overflow:auto;margin:15px 0 8px}.old{color:#8
 <small class="scrollHint">左右滑动查看三档阈值和样本数</small>
 <div class="wrap" tabindex="0" role="region" aria-label="七个品种采集报价，可横向滚动"><table><thead><tr><th>品种</th><th>行情年龄</th><th>卖 XYZ</th><th>买 XYZ</th><th>开仓 1 / 2 / 3</th><th>过零平仓 1 / 2 / 3</th><th>此前样本</th></tr></thead><tbody id="rows"></tbody></table></div>
 <p>按 1,000 美元深度计算，另一腿同步反向。此前样本的 P80、P93、P98 直接定开档，重合档合并。开仓后锁定本轮档位，反向过零逐档平仓。</p>
-<p class="hint">两路各自采样，实盘以上方执行器为准。至少 30 组并跨 5 分钟才定档。报价满 2 秒隐藏，缺失值以 — 表示。</p>
+<p class="hint">价差为 0 表示平价，微正、微负表示绝对值小于 0.0001 bp 的非零价差。报价满 2 秒隐藏，缺失值以 — 表示。</p>
+<p class="hint">两路各自采样，实盘以上方执行器为准。至少 30 组并跨 5 分钟才定档。</p>
 </section></main>
 <script nonce="@nonce">
 const el=id=>document.getElementById(id), put=(id,s)=>{el(id).textContent=s};
 const n=(v,d=8)=>v==null?'—':v.toLocaleString('en-US',{maximumFractionDigits:d});
+function spreadText(v){
+  if(!Number.isFinite(v))return '—';
+  if(v===0)return '0';
+  if(Math.abs(v)<0.0001)return v>0?'微正':'微负';
+  return n(v,Math.abs(v)<0.01?4:2);
+}
 const time=t=>t?new Date(t+28800000).toISOString().slice(5,19).replace('T',' '):'—';
 const bands=v=>v?v.map(x=>x.toFixed(2)).join(' / '):'未定档';
 const states={waiting:'等待',watching:'等待开仓',holding:'持仓中',checking:'核账中',halted:'已停新',attention:'需核查'};
@@ -654,8 +661,8 @@ function drawRows(data,since){
   if(w){
     const age=w.sourceAt==null?null:data.at-w.sourceAt+elapsed, fresh=age!==null&&age>=0&&age<2000;
     if(fresh)expire=Math.min(expire,2000-age);
-    const q=fresh?'卖 XYZ '+n(w.sellXyz,2)+' / 买 XYZ '+n(w.buyXyz,2)+' bp':age===null?'等待双腿报价':'报价过期';
-    const peak=w.peakSell==null?'':'　此前最高 '+n(Math.max(w.peakSell,w.peakBuy),2)+' bp';
+    const q=fresh?'卖 XYZ '+spreadText(w.sellXyz)+' / 买 XYZ '+spreadText(w.buyXyz)+' bp':age===null?'等待双腿报价':'报价过期';
+    const peak=w.peakSell==null||w.peakBuy==null?'':'　此前最高 '+spreadText(Math.max(w.peakSell,w.peakBuy))+' bp';
     const source=w.book==='l2'?'增量':w.book==='l2Book'?'快照':'待接入';
     const flat=!l.side&&l.layers===0&&l.xyzQty===0&&l.ioQty===0;
     const gap=fresh&&flat&&l.bands?l.bands.open[0]-Math.max(w.sellXyz,w.buyXyz):null;
@@ -680,8 +687,12 @@ function drawRows(data,since){
     const tr=list.insertRow();
     const ageText=invalid?'时间异常':missing?'缺失':fresh?Math.floor(age)+' ms':
       age>=2000?(age/1000).toFixed(1)+' 秒 · 过期':'报价不全';
-    const values=[p.symbol,ageText,fresh?n(p.sellXyz,2):'—',fresh?n(p.buyXyz,2):'—',bands(p.bands?.open),bands(p.bands?.close),n(p.samples)];
-    values.forEach((v,i)=>{const c=tr.insertCell();c.textContent=v;if(!fresh&&i===1)c.className='old';if(fresh&&(i===2||i===3)&&Number(v)>0)c.className='pos'});
+    const values=[p.symbol,ageText,fresh?spreadText(p.sellXyz):'—',fresh?spreadText(p.buyXyz):'—',bands(p.bands?.open),bands(p.bands?.close),n(p.samples)];
+    values.forEach((v,i)=>{
+      const c=tr.insertCell();c.textContent=v;
+      if(!fresh&&i===1)c.className='old';
+      if(fresh&&((i===2&&p.sellXyz>0)||(i===3&&p.buyXyz>0)))c.className='pos';
+    });
   }
   put('feeCheck',estimate);
   const empty=data?'暂无采集品种':'等待采集连接';
