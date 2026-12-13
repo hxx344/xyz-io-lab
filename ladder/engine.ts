@@ -120,6 +120,17 @@ function activeLifoNotional(groups: readonly Group[], evidenceOrders: Proof['evi
   return stack.reduce((acc, item) => ({ xyz: acc.xyz + item.xyz, io: acc.io + item.io }), { xyz: 0n, io: 0n });
 }
 
+// 按已对冲对齐的 layersMeta 计算精确双腿在仓名义额（1e16 定点，避免浮点 VWAP 直接 parseUnits）。
+function layersMetaNotional(meta: readonly LayerMeta[]): Pair<bigint> {
+  let xyz = 0n, io = 0n;
+  for (const l of meta) {
+    const q = parseUnits(l.qty);
+    xyz += q * BigInt(Math.round(l.xyzEntryPx * 1e8));
+    io += q * BigInt(Math.round(l.ioEntryPx * 1e8));
+  }
+  return { xyz, io };
+}
+
 // 从已核实成交明细计算精确成交 VWAP（避免 BigInt 截断与 Number 精度溢出）。
 function fillVwapOf(rows: Proof['evidence']['orders'][number]['rows']) {
   let qtyUnits = 0n, valUnits = 0n;
@@ -146,6 +157,14 @@ function reconcileLayersMetaFromProof(meta: LayerMeta[], orders: Proof['evidence
     const iVwap = fillVwapOf(ioOrd.rows);
     if (!xVwap || !iVwap) continue;
     const filledQty = xVwap.qtyUnits < iVwap.qtyUnits ? xVwap.qtyUnits : iVwap.qtyUnits;
+    const firstFillTime = Math.min(
+      ...xyzOrd.rows.map(f => f.time),
+      ...ioOrd.rows.map(f => f.time),
+    );
+    m.entryAt = firstFillTime;
+    if (m.fundingUsd === 0) {
+      m.lastFundingHour = Math.floor(firstFillTime / HOUR) * HOUR;
+    }
     m.xyzEntryPx = xVwap.px;
     m.ioEntryPx = iVwap.px;
     m.qty = formatUnits(filledQty);
@@ -210,6 +229,9 @@ export function engine(s: State, api: Driver) {
   let lastRecentActivityAt = 0;
   let clockWaitingReason: string | null = null;
 
+  const activeLayerCount = () => !s.cycle ? 0 : (s.layersMeta?.length ? s.layersMeta.length : levels(s.cycle).layers);
+  const atMaxLayers = () => activeLayerCount() >= cfg.maxLayers;
+
   const logWriter = api.log ?? (api.background ? (line: string) => console.error(line) : undefined);
   const lastLogAt = new Map<string, number>();
   function emitLog(key: string, code: string, extra?: Record<string, string | number | boolean | null>, throttleMs = 60_000) {
@@ -232,7 +254,7 @@ export function engine(s: State, api: Driver) {
     if (!important) return;
     const code = causeCode ?? (next === 'ready' ? 'RECOVERED_READY' : next.toUpperCase());
     const changed = next !== prev;
-    emitLog(`reason:${next}`, code, { from: prev, to: next, stop: s.stop ?? 'null', layers: s.cycle ? levels(s.cycle).layers : 0 }, changed ? 0 : 60_000);
+    emitLog(`reason:${next}`, code, { from: prev, to: next, stop: s.stop ?? 'null', layers: activeLayerCount() }, changed ? 0 : 60_000);
   }
   function setStop(next: State['stop'], causeCode: string) {
     const prev = s.stop;
@@ -276,8 +298,6 @@ export function engine(s: State, api: Driver) {
   let contextPending: Promise<void> | null = null, contextSeq = 0;
   let cachedSettlement: { key: string; settlement: DetailedSettlement } | null = null;
   let cachedLiqDistPct: number | null = null, cachedIsolated = false;
-  const activeLayerCount = () => !s.cycle ? 0 : (s.layersMeta?.length ? s.layersMeta.length : levels(s.cycle).layers);
-  const atMaxLayers = () => activeLayerCount() >= cfg.maxLayers;
 
   // 重启时从持久化定点字段（或已有层资金费之和）还原已归属资费，防止跨整点重启重复累加。
   let cycleFundingTracked = s.cycle
@@ -633,7 +653,10 @@ export function engine(s: State, api: Driver) {
       pending = false;
       if (p.fills > 0) {
         const maxFillTime = p.evidence.orders.flatMap(o => o.rows).reduce((m, f) => Math.max(m, f.time), 0);
-        if (maxFillTime > 0) s.lastFilledAt = Math.max(s.lastFilledAt ?? 0, maxFillTime);
+        if (maxFillTime > 0) {
+          const clampedFillTime = Math.min(Date.now(), maxFillTime);
+          s.lastFilledAt = Math.max(s.lastFilledAt ?? 0, clampedFillTime);
+        }
       }
       const lastSlice = p.evidence.orders.slice(-last.orders.length);
       let missedLast = false;
@@ -672,8 +695,13 @@ export function engine(s: State, api: Driver) {
       });
       const isBalanced = p.net.xyz === -p.net.io;
       const hedgedUnits = isBalanced ? (p.net.xyz < 0n ? -p.net.xyz : p.net.xyz) : 0n;
-      const activeCount = activeLayerCount();
-      const activeNotional = activeLifoNotional(postGroups, p.evidence.orders);
+      const alignedMeta = isBalanced && s.layersMeta?.length
+        ? (hedgedUnits > 0n ? reconcileLayersToHedgedQty(s.layersMeta, hedgedUnits) : [])
+        : null;
+      const activeCount = alignedMeta !== null ? alignedMeta.length : activeLayerCount();
+      const activeNotional = alignedMeta !== null
+        ? layersMetaNotional(alignedMeta)
+        : activeLifoNotional(postGroups, p.evidence.orders);
       // 卖腿有利价格改善可能令实盘成交额略高出 36 USDC，给 +5% 宽容避免误杀正常盈利持仓。
       const capLimitWithImprove = MAX_CYCLE_CAP_UNITS * 105n / 100n;
       const activeOverCap = activeCount > cfg.maxLayers
@@ -699,9 +727,7 @@ export function engine(s: State, api: Driver) {
           if (wasHalted || g.seq === last.seq) seqsToResolve.add(g.seq);
         }
         intent.resolvedPartialSeqs = [...seqsToResolve];
-        if (hedgedUnits > 0n && s.layersMeta?.length) {
-          s.layersMeta = reconcileLayersToHedgedQty(s.layersMeta, hedgedUnits);
-        }
+        if (alignedMeta !== null) s.layersMeta = alignedMeta;
         intent.halt = false;
         cycle.rescues = 0;
         if (awaitingFillCheck || wasHalted || partial) {
@@ -710,9 +736,7 @@ export function engine(s: State, api: Driver) {
         }
         save();
       } else {
-        if (isBalanced && hedgedUnits > 0n && s.layersMeta?.length) {
-          s.layersMeta = reconcileLayersToHedgedQty(s.layersMeta, hedgedUnits);
-        }
+        if (alignedMeta !== null) s.layersMeta = alignedMeta;
         if (awaitingFillCheck && p.fills && lastGroupFilled && !wasHalted) {
           // 仅当本次发单真正产生干净双腿成交时清零熔断退避等级，防止持仓期 oracleRejected 或定期核账误清 cbStage。
           estimator.recordCleanFill();

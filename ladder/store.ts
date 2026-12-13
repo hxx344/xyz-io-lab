@@ -250,7 +250,7 @@ function validateLoadedState(raw: unknown, identity: string, now = Date.now(), c
   const s = raw as State;
   check(!!s && typeof s === 'object' && !Array.isArray(s), 'WRONG_STATE');
   if (s.epochStartTotal !== undefined) check(validTotals(s.epochStartTotal), 'WRONG_STATE');
-  if (s.lastFilledAt !== undefined) check(typeof s.lastFilledAt === 'number' && Number.isSafeInteger(s.lastFilledAt) && s.lastFilledAt >= 0 && s.lastFilledAt <= now, 'WRONG_STATE');
+  if (s.lastFilledAt !== undefined) check(typeof s.lastFilledAt === 'number' && Number.isSafeInteger(s.lastFilledAt) && s.lastFilledAt >= 0 && s.lastFilledAt <= now + 5_000, 'WRONG_STATE');
   check((s.version === 1 || s.version === 2) && s.identity === identity && integer(s.nonce) <= now && integer(s.cycles) >= 0 &&
     (s.stop === null || s.stop === 'loss' || s.stop === 'partial' || s.stop === 'uncertain') &&
     (s.cycle === null || (s.cycle.intent.identity === identity &&

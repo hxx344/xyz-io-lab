@@ -3008,3 +3008,151 @@ test('Fix-12 回归：可配置 cashStopUsd、periodCash/resetLossEpoch 保留 l
   assert.equal(mtmApp.view().layers, 0, 'MTM 硬止损必须触发 urgent 强制平仓');
   assert.equal(ctx.log.read().stop, null, 'MTM 硬止损绝不可锁死永久 stop=loss');
 });
+
+test('R3 审查回归：Branch B 追平后补满 3 层不触发幽灵 OVER_CAP、跨整点成交不双倍分摊资费、快时钟 lastFilledAt 重启不拒启', async t => {
+  // 1) P1 #1：L1+L2 持仓 -> L3 发生 <$10 单腿失衡 -> Branch B 单批 exit 同平 delta+L2（退回 L1）-> 再加满新 L2+新 L3（实仓 3 层）绝不误触 OVER_CAP 强平
+  const bCtx = setup(t);
+  let partialL3 = false;
+  const origBEx = bCtx.api.venue.exchange;
+  bCtx.api.venue.exchange = async (payload, seq) => {
+    if (partialL3) {
+      partialL3 = false;
+      // 模拟 L3 仅 xyz 成交 0.05 股（~$6 < $10），io 拒单 -> 触发 Branch B 配对平 delta(0.05)+L2(0.09)
+      const batch = payload as { action: { orders: Array<{ a: number; b: boolean; p: string; s: string; c: string; r: boolean }> } };
+      bCtx.sim.calls.push(payload as never);
+      const at = bCtx.now();
+      const statuses = batch.action.orders.map(o => {
+        const d: Dex = o.a === 130001 ? 'xyz' : 'io';
+        const oid = bCtx.sim.statuses.size + 101;
+        if (d === 'io') {
+          bCtx.sim.statuses.set(o.c, {
+            order: { cloid: o.c, oid, coin: 'io:NVDA', timestamp: at, side: o.b ? 'B' : 'A', origSz: o.s, sz: o.s, limitPx: o.p, reduceOnly: o.r },
+            status: 'canceled', statusTimestamp: at,
+          });
+          return { error: 'no liquidity' };
+        }
+        const filled = '0.05';
+        const rem = formatUnits(parseUnits(o.s) - parseUnits(filled));
+        bCtx.sim.statuses.set(o.c, {
+          order: { cloid: o.c, oid, coin: 'xyz:NVDA', timestamp: at, side: o.b ? 'B' : 'A', origSz: o.s, sz: rem, limitPx: o.p, reduceOnly: o.r },
+          status: 'canceled', statusTimestamp: at,
+        });
+        const px = bCtx.sim.state.fillPx ? bCtx.sim.state.fillPx('xyz', o.b, o.p) : o.p;
+        const f = {
+          oid, tid: 1000 + oid, time: at, coin: 'xyz:NVDA', side: (o.b ? 'B' : 'A') as 'B' | 'A',
+          sz: filled, px, fee: '0.002', startPosition: formatUnits(bCtx.sim.positions.xyz), closedPnl: '0',
+        };
+        bCtx.sim.positions.xyz += parseUnits(filled);
+        bCtx.sim.fills.push(f);
+        return { filled: { oid, totalSz: filled } };
+      });
+      bCtx.delay(200);
+      return { status: 'ok', response: { type: 'order', data: { statuses } } };
+    }
+    const res = await origBEx(payload, seq);
+    bCtx.delay(200);
+    return res;
+  };
+  await bCtx.warm();
+  assert.equal((await bCtx.tick(18, 1500)).layers, 1);
+  assert.equal((await bCtx.tick(18, 1500)).layers, 2);
+  const l1Qty = bCtx.sim.positions.xyz / 2n;
+  partialL3 = true;
+  const afterBranchB = await bCtx.tick(18, 1500);
+  // Branch B 单批双腿 exit 同平 delta+L2，实仓回落至 1 层 L1
+  assert.equal(afterBranchB.layers, 1);
+  assert.equal(bCtx.sim.positions.xyz, l1Qty);
+  assert.equal(bCtx.sim.positions.io, -l1Qty);
+  assert.equal(bCtx.log.read().stop, null);
+  assert.equal(bCtx.log.read().cycle?.intent.halt, false);
+  // 继续合法加仓新 L2、新 L3（此时 groups 中 entry-exit=4 > 3，但真实对冲层数=3）：绝不误触 OVER_CAP 强平！
+  assert.equal((await bCtx.tick(18, 1500)).layers, 2);
+  const full3 = await bCtx.tick(18, 1500);
+  assert.equal(full3.layers, 3, 'Branch B 追平后补满 3 层绝不可因幽灵栈层误触 OVER_CAP 强平');
+  assert.equal(bCtx.sim.positions.xyz, l1Qty * 3n);
+  assert.equal(bCtx.log.read().stop, null);
+  assert.equal(bCtx.log.read().cycle?.intent.halt, false);
+
+  // 2) P1 #2：L1 在 13:40 开仓，L2 在 nonce=13:59:59.800 发单、f.time=14:00:00.300 成交 -> 14:00 资费仅 100% 归 L1，L2 归 0%
+  const h13 = 1_800_000_000_000;
+  const h14 = h13 + 3_600_000;
+  const fCtx = setup(t, { startTime: h13 + 35 * 60_000 });
+  let l1Pos = { xyz: 0n, io: 0n };
+  let shiftFillAcrossHour = false;
+  const origFInfo = fCtx.api.venue.info;
+  fCtx.api.venue.info = async q => {
+    if (q.type === 'userFunding' && fCtx.now() >= h14 && l1Pos.xyz !== 0n) {
+      return [
+        { time: h14 + 1000, delta: { type: 'funding', coin: 'xyz:NVDA', szi: formatUnits(l1Pos.xyz), usdc: '0.01' } },
+        { time: h14 + 1000, delta: { type: 'funding', coin: 'io:NVDA', szi: formatUnits(l1Pos.io), usdc: '0.01' } },
+      ];
+    }
+    return origFInfo(q);
+  };
+  const origFEx = fCtx.api.venue.exchange;
+  fCtx.api.venue.exchange = async (payload, seq) => {
+    if (shiftFillAcrossHour) {
+      // dispatchBatch 已按 nonce=13:59:59.800 写盘，撮合延迟 500ms 至 14:00:00.300 成交
+      const expectNonce = fCtx.now();
+      assert.equal(fCtx.log.read().cycle?.intent.groups.at(-1)?.nonce, expectNonce);
+      shiftFillAcrossHour = false;
+      fCtx.delay(500);
+      // 跳过 setup 的 strict nonce===now 检查直接调底层 transport.exchange 让 fill.time = 14:00:00.300
+      const { transport } = fCtx.sim.args();
+      return transport.exchange(payload, seq);
+    }
+    return origFEx(payload, seq);
+  };
+  await fCtx.warm(32, 10_000);
+  assert.equal((await fCtx.tick(18, 1500)).layers, 1);
+  l1Pos = { xyz: fCtx.sim.positions.xyz, io: fCtx.sim.positions.io };
+  // 推进至 13:59:58.300，再 tick(+1500ms) -> nonce = 13:59:59.800，fill.time = 14:00:00.300；再推进至 14:00:02 结算 14:00 整点资费
+  fCtx.setNow(h14 - 1700);
+  shiftFillAcrossHour = true;
+  await fCtx.tick(18, 1500);
+  fCtx.delay(2000);
+  await fCtx.instance().housekeep();
+  const fMetas = fCtx.log.read().layersMeta!;
+  assert.equal(fMetas.length, 2);
+  assert.equal(fMetas[1].entryAt, h14 + 300, 'L2 entryAt 必须按实际成交时间 f.time 回填');
+  assert.equal(fMetas[1].lastFundingHour, h14);
+  assert.ok(Math.abs(fMetas[0].fundingUsd - 0.02) < 1e-6, `L1 应精确独得 14:00 100% 资费 ($0.02)，实际 ${fMetas[0].fundingUsd}`);
+  assert.equal(fMetas[1].fundingUsd, 0, '14:00:00.300 成交的 L2 绝不可重复分摊 14:00 资费');
+
+  // 3) P2：交易所成交时间超前本机 +400ms 时写入钳位 <= Date.now()；store.ts 放宽 <= now + 5000 且拒绝 > now + 5000
+  const cCtx = setup(t);
+  await cCtx.warm();
+  const origCInfo = cCtx.api.venue.info;
+  cCtx.api.venue.info = async q => {
+    const out = await origCInfo(q);
+    if (q.type === 'clearinghouseState' && out && typeof out === 'object' && 'time' in out) {
+      return { ...(out as Record<string, unknown>), time: Number((out as { time: number }).time) + 400 };
+    }
+    if (q.type === 'userFillsByTime') {
+      return (out as Array<Record<string, unknown>>).map(r => ({ ...r, time: Number(r.time) + 400 }));
+    }
+    if (q.type === 'orderStatus' && out && typeof out === 'object' && 'order' in out) {
+      const rec = structuredClone(out) as { status: string; order: { statusTimestamp: number } };
+      rec.order.statusTimestamp += 400;
+      return rec;
+    }
+    return out;
+  };
+  assert.equal((await cCtx.tick(14, 1500)).layers, 1);
+  assert.ok((cCtx.log.read().lastFilledAt ?? 0) <= cCtx.now(), 's.lastFilledAt 写入侧必须钳位 <= Date.now()');
+  cCtx.restart(); // 立即重启绝不抛 WRONG_STATE
+
+  // 显式校验 store.ts 5000ms 宽容边界
+  const baseSt = cCtx.log.read();
+  const dirOk = mkdtempSync(join(tmpdir(), 'ladder-clock-ok-'));
+  const dirBad = mkdtempSync(join(tmpdir(), 'ladder-clock-bad-'));
+  t.after(() => { rmSync(dirOk, { recursive: true, force: true }); rmSync(dirBad, { recursive: true, force: true }); });
+  const okSt = { ...structuredClone(baseSt), lastFilledAt: cCtx.now() + 2000 };
+  const okData = JSON.stringify(okSt);
+  writeFileSync(join(dirOk, 'state.json'), JSON.stringify({ data: okData, checksum: digest(okData) }));
+  assert.equal(journal(dirOk, 'synthetic').read().lastFilledAt, cCtx.now() + 2000);
+  const badSt = { ...structuredClone(baseSt), lastFilledAt: cCtx.now() + 10_000 };
+  const badData = JSON.stringify(badSt);
+  writeFileSync(join(dirBad, 'state.json'), JSON.stringify({ data: badData, checksum: digest(badData) }));
+  assert.throws(() => journal(dirBad, 'synthetic').read(), /WRONG_STATE/);
+});
