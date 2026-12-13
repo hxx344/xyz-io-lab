@@ -592,9 +592,10 @@ tr:last-child td{border:none}.wrap{overflow:auto;margin:15px 0 8px}.old{color:#8
 <section class="panel"><div class="line"><div class="bandTitle"><h2>滚动价差带 · 采集估计</h2><span id="freshness">等待采集连接</span></div><small>近 1 小时 · 单位 bp · 仅 NVDA 参与实盘</small></div>
 <div class="feeRow"><strong>NVDA 费用试算</strong><span id="feeCheck">等待采集报价</span></div>
 <p class="hint">假设反向在首档平仓，开平买入金额相同，四笔手续费各 1 bp。未核实顶档可成交量，不含滑点、资金费和返还。</p>
-<small class="scrollHint">左右滑动查看三档阈值和样本数</small>
+<small class="scrollHint">左右滑动查看开平档位和样本数</small>
 <div class="wrap" tabindex="0" role="region" aria-label="七个品种采集报价，可横向滚动"><table><thead><tr><th>品种</th><th>行情年龄</th><th>卖 XYZ</th><th>买 XYZ</th><th>开仓 1 / 2 / 3</th><th>过零平仓 1 / 2 / 3</th><th>此前样本</th></tr></thead><tbody id="rows"></tbody></table></div>
-<p>按 1,000 美元深度计算，另一腿同步反向。此前样本的 P80、P93、P98 直接定开档，重合档合并。开仓后锁定本轮档位，反向过零逐档平仓。</p>
+<p><strong>开仓最多三档。</strong>按双腿各 1,000 美元深度取此前样本的 P80、P93、P98，向下取到 0.01 bp。剔除低于 0.04 bp 的值，合并相同值，剩余最低值为首档。</p>
+<p class="hint">旧样本移出一小时窗口时，档位也可能变化。开仓后锁定本轮档位，反向过零逐档平仓。</p>
 <p class="hint">价差为 0 表示平价，微正、微负表示绝对值小于 0.0001 bp 的非零价差。报价满 2 秒隐藏，缺失值以 — 表示。</p>
 <p class="hint">两路各自采样，实盘以上方执行器为准。至少 30 组并跨 5 分钟才定档。</p>
 </section></main>
