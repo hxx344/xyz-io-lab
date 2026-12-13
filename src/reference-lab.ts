@@ -6,7 +6,10 @@ import { createInterface } from 'node:readline';
 import { readHistory, readRates } from './reference-history.ts';
 import { analyzeInventory } from './reference-inventory.ts';
 import { observe } from './reference-observe.ts';
-import { carryV2Costs, carryV2FundingCushion, createCarryV2Shadow, replayReference } from './reference-replay.ts';
+import {
+  CARRY_ALGO_VERSION, carryV2Costs, carryV2DynamicLimitBps, carryV2FundingCushion,
+  createCarryV2Shadow, replayReference,
+} from './reference-replay.ts';
 import { observeTiming, startCapture } from './reference-capture.ts';
 import { ReferenceDataError, type LiveBookTick, type ReferenceSample } from './reference-types.ts';
 
@@ -27,14 +30,17 @@ async function selfTest() {
   if (r.entries !== 1 || !r.forcedExit || r.netUsd !== -0.12) throw Error('离线回放失败');
   const empty = await observe({ reference: '0x' + '1'.repeat(40) }, async () => []);
   if (!empty.readOnly || empty.followAllowed || empty.recent.length) throw Error('观察模式自检失败');
-  // carry-v2 离线确定性自检（零网络、纯只读）
+  // carry-v2（carry-v3.5）离线确定性自检（零网络、纯只读）
   const costs = carryV2Costs();
   if (Math.abs(costs.rtCashBp - 3.456) > 1e-9 || Math.abs(costs.rtNetBp - 1.2096) > 1e-9) throw Error('carry-v2 费率口径自检失败');
+  if (carryV2DynamicLimitBps(2) !== 11 || Math.abs(carryV2DynamicLimitBps(12) - 14.5) > 1e-9 || carryV2DynamicLimitBps(2, undefined, true) !== 20) {
+    throw Error('carry-v2 动态限价带宽自检失败');
+  }
   const hour = 3_600_000;
-  const near = carryV2FundingCushion(hour - 10 * 60_000, 3.0);
-  const far = carryV2FundingCushion(hour - 40 * 60_000, 3.0);
-  if (near.wSettle !== 1 || near.settleCushionBp !== 3.0 || near.imminentFundingBp !== 3.0 || far.wSettle !== 0 || far.settleCushionBp !== 0) {
-    throw Error('carry-v2 资费安全垫自检失败');
+  const nearNeg = carryV2FundingCushion(hour - 10 * 60_000, -1.5);
+  const farNeg = carryV2FundingCushion(hour - 40 * 60_000, -1.5);
+  if (nearNeg.negFundingReliefBp !== 1.5 || nearNeg.imminentFundingBp !== 0 || nearNeg.settleCushionBp !== 0 || farNeg.negFundingReliefBp !== 0) {
+    throw Error('carry-v2 资费保护自检失败');
   }
   const shadow = createCarryV2Shadow(['NVDA'], { startedAt: 1_800_000_000_000 });
   const base = 1_800_000_000_000;
@@ -48,13 +54,15 @@ async function selfTest() {
   for (let i = 0; i < 32; i++) shadow.onTick(makeTick(base + i * 10_000, 100));
   const spikeAt = base + 320_000;
   shadow.onTick(makeTick(spikeAt, 100.12));
-  shadow.onTick(makeTick(spikeAt + 250, 100.12));
-  shadow.onTick(makeTick(spikeAt + 1_000, 99.98));
-  shadow.onTick(makeTick(spikeAt + 1_250, 99.98));
-  const sv = shadow.view(spikeAt + 1_250);
+  shadow.onTick(makeTick(spikeAt + 600, 100.12));
+  shadow.onTick(makeTick(spikeAt + 800, 100.12));
+  shadow.onTick(makeTick(spikeAt + 2_800, 99.98));
+  shadow.onTick(makeTick(spikeAt + 3_000, 99.98));
+  const sv = shadow.view(spikeAt + 3_000);
   const raw = shadow.exportState();
   const restored = createCarryV2Shadow(['NVDA']);
-  if (sv.ideal.entries < 1 || sv.ideal.naturalCloses < 1 || sv.ideal.expectedRebateUsd <= 0
+  if (sv.algoVersion !== CARRY_ALGO_VERSION || sv.ideal.entries < 1 || sv.ideal.naturalCloses < 1
+    || sv.conservative.entries < 1 || sv.conservative.naturalCloses < 1 || sv.ideal.expectedRebateUsd <= 0
     || Buffer.byteLength(raw) > 16 * 1024 || !restored.importState(raw)) {
     throw Error('carry-v2 影子引擎自检失败');
   }

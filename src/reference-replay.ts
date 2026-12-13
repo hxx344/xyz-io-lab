@@ -1,7 +1,8 @@
 import type {
-  CarryV2Config, CarryV2Decision, CarryV2EstimatorSnapshot, CarryV2Layer, CarryV2LedgerView,
-  CarryV2ShadowView, CarryV2Side, CarryV2SimInput, CarryV2SimResult, CarryV2SymbolView,
-  FundingPoint, LiveBookTick, PairContext, ReferenceEvent, ReferenceSample as Sample,
+  CarryAlgoVersion, CarryV2Config, CarryV2Decision, CarryV2EstimatorSnapshot, CarryV2Layer,
+  CarryV2LedgerView, CarryV2ShadowView, CarryV2Side, CarryV2SimInput, CarryV2SimResult,
+  CarryV2SymbolView, FundingPoint, LiveBookTick, PairContext, ReferenceEvent,
+  ReferenceSample as Sample,
 } from './reference-types.ts';
 
 interface ReplayInput {
@@ -260,69 +261,135 @@ export function replayReference(input: ReplayInput) {
   };
 }
 
-// ==================== carry-v2 唯一真相源（只读纯算法，零网络/零密钥/零下单） ====================
+// ==================== carry-v2（算法 carry-v3.5）唯一真相源（只读纯算法，零网络/零密钥/零下单） ====================
+
+export const CARRY_ALGO_VERSION: CarryAlgoVersion = 'carry-v3.5';
 
 export const EXPAND_SYMBOLS = [
   'NVDA', 'DRAM', 'SNDK', 'EWY', 'MU', 'SOXL', 'NBIS', 'SKHX', 'GOOGL', 'META', 'AAPL',
 ] as const;
 
 export const CARRY_V2_DEFAULT: Readonly<CarryV2Config> = Object.freeze({
-  ewmaHalfLifeMin: 240,
+  // 冻结 carry-v3.5 核心参数（严禁二次调参）
+  ewmaHalfLifeMin: 60,
+  minSigmaBp: 0.8,
   warmupSamples: 30,
-  warmupMs: 300_000,
+  warmupMs: 180_000,
   resetGapMs: 1_800_000,
-  carryHours: 8,
-  carryMaxBp: 3.0,
-  m0Bp: 1.8,
-  zOpen: 1.5,
-  skewOpen: 0.80,
-  t0Bp: 2.0,
-  t0PosCarrySigmaMult: 0.8,
-  tLayerStepBp: 0.30,
-  decayPosBph: 0.05,
-  decayNegBph: 0.35,
-  floorPosBp: 0.3,
-  floorNegBp: -1.0,
-  confirmFrames: 2,
-  minConfirmMs: 0,
-  skewThresholdMs: 600,
-  skewConfirmMs: 600,
-  fastConfirmExcessBp: 2.0,
-  fundingCushionEnabled: true,
-  fundingWindowStartMin: 25,
-  fundingWindowFullMin: 15,
-  holdFundingWindowMin: 15,
-  fundingCushionMaxBp: 4.0,
-  holdFundingMinCarryBph: 0.15,
+  syncSkewMs: 750,
+
+  maxBaBOpenBp: 6.0,
+  maxBaRtOpenBp: 10.0,
+  maxSpreadSpikeMult: 2.0,
+  maxSlip1kBp: 4.5,
+  maxClipWalkBp: 2.0,
+
+  openBaseEdgeBp: 2.4,
+  baRtWeight: 1.0,
+  openSigmaMult: 1.2,
+  openLayerStepBp: 1.0,
+  preHourNoOpenMin: 6,
+  noStackNegCarryBph: 0.15,
+  causalCarryCredit: false,
+  carryPersistHours: 3,
+  carryPersistMinBph: 0.15,
+  carryPersistMult: 1.5,
+  carryMaxCreditBp: 2.0,
+  negFundingGuardMin: 15,
+  negFundingMinBph: 0.25,
   negFundingReliefMaxBp: 2.0,
-  maxLayers: 5,
-  maxSymbolMarginShare: 0.25,
-  bboDepthFraction: 0.70,
-  maxIoSlip1kBp: 4.0,
-  cashFloorBp: -0.5,
-  xyzLimitCushionBp: 5.0,
-  ioLimitCushionBp: 6.0,
+
+  openConfirmFrames: 2,
+  openMinConfirmMs: 500,
+  closeConfirmFrames: 1,
+  closeMinConfirmMs: 0,
+  maxConfirmGapMs: 8_000,
+  maxConfirmMidMoveBp: 8.0,
+  minActionIntervalMs: 2_000,
+  postFlatCooldownMs: 3_000,
+  minLimitCushionBp: 11.0,
+  maxLimitCushionBp: 18.0,
+  limitBaMult: 1.0,
+  urgentLimitCushionBp: 20.0,
+
+  closeGrossTargetBp: 4.8,
+  closeLayerStepBp: 0.2,
+  decayPosBph: 0.30,
+  decayNegBph: 0.70,
+  closeGrossFloorPosBp: 1.2,
+  closeGrossFloorNegBp: 0.2,
+  maxHoldPosHours: 8.0,
+  maxHoldNegHours: 4.0,
+  stopLossMtmBp: 15.0,
+  stopMinAgeHours: 0.15,
+  stopCooldownMs: 300_000,
+
+  maxLayers: 3,
+  maxSymbolMarginShare: 0.30,
+  maxPortfolioMarginShare: 0.90,
+  crossVenueMarginMult: 2.0,
+  bboDepthFraction: 0.42,
   feeBps: 0.864,
   ioRebateRatio: 1.30,
   ioSelfRebateRatio: 0.80,
   ioReferralRebateRatio: 0.50,
   cbWindowMs: 60_000,
-  cbThreshold: 4,
-  cbCooldownMs: [15_000, 60_000, 300_000] as const,
+  cbThreshold: 3,
+  cbCooldownMs: [30_000, 120_000, 300_000] as const,
+  maxSingleFillSlipBp: 10.0,
+  maxRollingFillSlipBp: 6.0,
+  slipWindowFills: 3,
   liqGuardPct: 12,
   liqReducePct: 8,
-  clipMinUsd: 10,
+  clipMinUsd: 15,
   clipMaxUsd: 100,
   equityUsd: 2000,
+
+  // 向后兼容字段（供消融与既有展示过渡使用）
+  fundingCushionEnabled: true,
+  carryHours: 0,
+  carryMaxBp: 0,
+  m0Bp: 2.4,
+  zOpen: 1.2,
+  skewOpen: 1.0,
+  t0Bp: 4.8,
+  t0PosCarrySigmaMult: 0,
+  tLayerStepBp: 0.2,
+  floorPosBp: 1.2,
+  floorNegBp: 0.2,
+  confirmFrames: 2,
+  minConfirmMs: 500,
+  skewThresholdMs: 750,
+  skewConfirmMs: 750,
+  fastConfirmExcessBp: 0,
+  fundingWindowStartMin: 15,
+  fundingWindowFullMin: 15,
+  holdFundingWindowMin: 15,
+  fundingCushionMaxBp: 2.0,
+  holdFundingMinCarryBph: 0.25,
+  maxIoSlip1kBp: 4.5,
+  cashFloorBp: 0,
+  xyzLimitCushionBp: 11.0,
+  ioLimitCushionBp: 11.0,
 });
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 const round6 = (v: number) => Math.round(v * 1e6) / 1e6;
 const round4 = (v: number) => Math.round(v * 1e4) / 1e4;
+const round2 = (v: number) => Math.round(v * 100) / 100;
 const num = (v: unknown): number | null => typeof v === 'number' && Number.isFinite(v) ? v : null;
 
 export function carryV2Config(override?: Partial<CarryV2Config>): CarryV2Config {
-  return override ? { ...CARRY_V2_DEFAULT, ...override } : { ...CARRY_V2_DEFAULT };
+  if (!override) return { ...CARRY_V2_DEFAULT };
+  const merged: CarryV2Config = { ...CARRY_V2_DEFAULT, ...override };
+  // 兼容旧覆写键（仅当调用方显式传旧键且未传新键时同步映射）
+  if (override.confirmFrames !== undefined && override.openConfirmFrames === undefined) {
+    merged.openConfirmFrames = override.confirmFrames;
+  }
+  if (override.minConfirmMs !== undefined && override.openMinConfirmMs === undefined) {
+    merged.openMinConfirmMs = override.minConfirmMs;
+  }
+  return merged;
 }
 
 export function carryV2Costs(feeBps = CARRY_V2_DEFAULT.feeBps, ioRebateRatio = CARRY_V2_DEFAULT.ioRebateRatio) {
@@ -334,27 +401,35 @@ export function carryV2Costs(feeBps = CARRY_V2_DEFAULT.feeBps, ioRebateRatio = C
   };
 }
 
+/** Fix-02 策略唯一真相源动态 IOC 限价带宽（常规 11–18bp，紧急 20bp），三端同源调用。 */
+export function carryV2DynamicLimitBps(
+  baRtBp: number,
+  cfg: Pick<CarryV2Config, 'minLimitCushionBp' | 'maxLimitCushionBp' | 'limitBaMult' | 'urgentLimitCushionBp'> = CARRY_V2_DEFAULT,
+  urgent = false,
+): number {
+  if (urgent) return cfg.urgentLimitCushionBp;
+  const ba = Number.isFinite(baRtBp) && baRtBp >= 0 ? baRtBp : 0;
+  return clamp(Math.max(cfg.minLimitCushionBp, ba * cfg.limitBaMult + 2.5), cfg.minLimitCushionBp, cfg.maxLimitCushionBp);
+}
+
 export function carryV2FundingCushion(nowMs: number, carryBph: number, cfg: CarryV2Config = CARRY_V2_DEFAULT) {
   const mod = ((nowMs % HOUR) + HOUR) % HOUR;
   const msToFunding = HOUR - mod;
   const minsToSettle = msToFunding / 60_000;
-  const span = Math.max(1e-6, cfg.fundingWindowStartMin - cfg.fundingWindowFullMin);
-  const wSettle = cfg.fundingCushionEnabled
-    ? clamp((cfg.fundingWindowStartMin - minsToSettle) / span, 0, 1)
+  const wSettle = cfg.fundingCushionEnabled && cfg.causalCarryCredit
+    ? clamp((35 - minsToSettle) / 20, 0, 1)
     : 0;
-  const kappaBp = clamp(cfg.carryHours * carryBph, -cfg.carryMaxBp, cfg.carryMaxBp);
-  const settleCushionBp = clamp(wSettle * carryBph, -cfg.fundingCushionMaxBp, cfg.fundingCushionMaxBp);
-  // 同一小时不重复计入：正方向取 max，负方向取 min。
-  const effCarryCreditBp = carryBph >= 0
-    ? Math.max(kappaBp, settleCushionBp)
-    : Math.min(kappaBp, settleCushionBp);
-  const inHoldWindow = cfg.fundingCushionEnabled && minsToSettle <= cfg.holdFundingWindowMin;
-  const wHold = inHoldWindow ? (wSettle > 0 ? wSettle : 1) : 0;
-  const imminentFundingBp = inHoldWindow && carryBph > cfg.holdFundingMinCarryBph
-    ? clamp(wHold * carryBph, 0, cfg.fundingCushionMaxBp)
+  // carry-v3.5 废除 8h 虚账与 holding_for_funding，仅保留负套息临近整点提前平仓让利。
+  const kappaBp = 0;
+  const settleCushionBp = cfg.fundingCushionEnabled && cfg.causalCarryCredit
+    ? clamp(wSettle * carryBph, -cfg.carryMaxCreditBp, cfg.carryMaxCreditBp)
     : 0;
-  const negFundingReliefBp = inHoldWindow && carryBph < -cfg.holdFundingMinCarryBph
-    ? clamp(wHold * Math.abs(carryBph), 0, cfg.negFundingReliefMaxBp)
+  const effCarryCreditBp = settleCushionBp;
+  const imminentFundingBp = 0;
+  const negFundingReliefBp = cfg.fundingCushionEnabled
+    && minsToSettle <= cfg.negFundingGuardMin
+    && carryBph <= -cfg.negFundingMinBph
+    ? clamp(Math.abs(carryBph), 0, cfg.negFundingReliefMaxBp)
     : 0;
   return {
     msToFunding, minsToSettle, wSettle, kappaBp, settleCushionBp,
@@ -414,7 +489,15 @@ function effectiveLegPrice(bboPx: number, vwap1kPx: number, bboSz: number, clipU
   return buy ? bboPx + frac * (vwap1kPx - bboPx) : bboPx - frac * (bboPx - vwap1kPx);
 }
 
-function effectiveClipAndPrices(tick: LiveBookTick, side: CarryV2Side, isOpen: boolean, cfg: CarryV2Config, fixedClipUsd?: number) {
+function effectiveClipAndPrices(
+  tick: LiveBookTick,
+  side: CarryV2Side,
+  isOpen: boolean,
+  cfg: CarryV2Config,
+  limitCushionBp: number,
+  fixedClipUsd?: number,
+  maxClipCapUsd?: number,
+) {
   // 开仓 buyXyz => Buy XYZ (aAsk), Sell IO (bBid)；平仓 buyXyz => Sell XYZ (aBid), Buy IO (bAsk)
   const xyzBuy = isOpen ? side === 'buyXyz' : side === 'sellXyz';
   const ioBuy = !xyzBuy;
@@ -422,20 +505,38 @@ function effectiveClipAndPrices(tick: LiveBookTick, side: CarryV2Side, isOpen: b
   const ioBboSz = ioBuy ? tick.bAsk0Sz : tick.bBid0Sz;
   const xyzBboPx = xyzBuy ? tick.aAsk0 : tick.aBid0;
   const xyzBboSz = xyzBuy ? tick.aAsk0Sz : tick.aBid0Sz;
-  const clipUsd = fixedClipUsd !== undefined
-    ? fixedClipUsd
-    : ioBboSz > 0
-      ? clamp(cfg.bboDepthFraction * ioBboSz * ioBboPx, cfg.clipMinUsd, cfg.clipMaxUsd)
-      : cfg.clipMaxUsd;
-  const xyzPx = effectiveLegPrice(xyzBboPx, xyzBuy ? tick.aAsk1k : tick.aBid1k, xyzBboSz, clipUsd, xyzBuy);
-  const ioPx = effectiveLegPrice(ioBboPx, ioBuy ? tick.bAsk1k : tick.bBid1k, ioBboSz, clipUsd, ioBuy);
+  const ioBboUsd = ioBboSz > 0 ? ioBboSz * ioBboPx : null;
+  const xyzBboUsd = xyzBboSz > 0 ? xyzBboSz * xyzBboPx : null;
+  const hardCap = maxClipCapUsd !== undefined ? Math.min(cfg.clipMaxUsd, maxClipCapUsd) : cfg.clipMaxUsd;
+
+  let clipUsd: number;
+  if (fixedClipUsd !== undefined) {
+    clipUsd = fixedClipUsd;
+  } else if (ioBboUsd !== null) {
+    const avail = xyzBboUsd !== null ? Math.min(ioBboUsd, xyzBboUsd) : ioBboUsd;
+    clipUsd = cfg.bboDepthFraction * avail < cfg.clipMinUsd
+      ? 0
+      : clamp(cfg.bboDepthFraction * avail, cfg.clipMinUsd, hardCap);
+  } else {
+    clipUsd = hardCap >= cfg.clipMinUsd ? hardCap : 0;
+  }
+  if (fixedClipUsd === undefined && clipUsd < cfg.clipMinUsd) clipUsd = 0;
+
+  const evalClip = clipUsd > 0 ? clipUsd : cfg.clipMinUsd;
+  const xyzPx = effectiveLegPrice(xyzBboPx, xyzBuy ? tick.aAsk1k : tick.aBid1k, xyzBboSz, evalClip, xyzBuy);
+  const ioPx = effectiveLegPrice(ioBboPx, ioBuy ? tick.bAsk1k : tick.bBid1k, ioBboSz, evalClip, ioBuy);
   const execSpreadBp = xyzBuy ? (ioPx / xyzPx - 1) * 10_000 : (xyzPx / ioPx - 1) * 10_000;
   const walkXyzBp = Math.abs(xyzPx - xyzBboPx) / xyzBboPx * 10_000;
   const walkIoBp = Math.abs(ioPx - ioBboPx) / ioBboPx * 10_000;
-  const xyzLimitPx = xyzBuy ? xyzBboPx * (1 + cfg.xyzLimitCushionBp / 10_000) : xyzBboPx * (1 - cfg.xyzLimitCushionBp / 10_000);
-  const ioLimitPx = ioBuy ? ioBboPx * (1 + cfg.ioLimitCushionBp / 10_000) : ioBboPx * (1 - cfg.ioLimitCushionBp / 10_000);
+  const xyzLimitPx = xyzBuy ? xyzPx * (1 + limitCushionBp / 10_000) : xyzPx * (1 - limitCushionBp / 10_000);
+  const ioLimitPx = ioBuy ? ioPx * (1 + limitCushionBp / 10_000) : ioPx * (1 - limitCushionBp / 10_000);
+  const mA = (tick.aBid0 + tick.aAsk0) / 2;
+  const mB = (tick.bBid0 + tick.bAsk0) / 2;
+  const ioSlip1kBp = ioBuy ? (tick.bAsk1k - tick.bAsk0) / mB * 10_000 : (tick.bBid0 - tick.bBid1k) / mB * 10_000;
+  const xyzSlip1kBp = xyzBuy ? (tick.aAsk1k - tick.aAsk0) / mA * 10_000 : (tick.aBid0 - tick.aBid1k) / mA * 10_000;
   return {
-    xyzBuy, ioBuy, clipUsd, xyzBboPx, ioBboPx, xyzPx, ioPx, execSpreadBp,
+    xyzBuy, ioBuy, clipUsd, ioBboUsd, xyzBboUsd, ioSlip1kBp, xyzSlip1kBp,
+    xyzBboPx, ioBboPx, xyzPx, ioPx, execSpreadBp,
     walkBp: walkXyzBp + walkIoBp, xyzLimitPx, ioLimitPx,
   };
 }
@@ -443,12 +544,14 @@ function effectiveClipAndPrices(tick: LiveBookTick, side: CarryV2Side, isOpen: b
 export interface CarryV2EvalContext {
   layers: readonly CarryV2Layer[];
   equityUsd?: number;
+  portfolioLockedUsd?: number;
   allowOpen?: boolean;
   liqDistPct?: number | null;
   isIsolated?: boolean;
 }
 
 export interface CarryV2EstimatorPersisted {
+  algoVersion?: CarryAlgoVersion;
   fairBasisBp: number | null;
   madBasisBp: number;
   samples: number;
@@ -458,10 +561,19 @@ export interface CarryV2EstimatorPersisted {
   lastFillBAt: number;
   cbUntil: number | null;
   cbStage: number;
+  // carry-v3.5 连续时间无偏分母与冷却状态（可选，保持新旧 state.json 双向兼容）
+  fairDen?: number;
+  madDen?: number;
+  baNum?: number;
+  baDen?: number;
+  lastActionAt?: number;
+  stopCooldownUntil?: number;
+  stopCooldownSide?: CarryV2Side | null;
 }
 
 type CompactEstimatorTuple = [
   number | null, number, number, number | null, number | null, number, number, number | null, number,
+  number, number, number, number, number,
 ];
 type CompactLayerTuple = [
   number, 0 | 1, number, number, number, number, number, number, number, number,
@@ -483,21 +595,42 @@ function encodeEstimatorTuple(e: CarryV2EstimatorPersisted): CompactEstimatorTup
     e.lastFillBAt,
     e.cbUntil,
     e.cbStage,
+    round6(e.fairDen ?? 0),
+    round6(e.madDen ?? 0),
+    round6(e.baNum ?? 0),
+    round6(e.baDen ?? 0),
+    e.lastActionAt ?? 0,
   ];
 }
 
 function parseEstimatorState(raw: unknown): CarryV2EstimatorPersisted | null {
+  let algoVersion: unknown;
   let fairBasisBp: unknown, madBasisBp: unknown, samples: unknown, firstAt: unknown, lastAt: unknown;
   let lastFillAAt: unknown, lastFillBAt: unknown, cbUntil: unknown, cbStage: unknown;
+  let fairDen: unknown, madDen: unknown, baNum: unknown, baDen: unknown, lastActionAt: unknown;
+  let stopCooldownUntil: unknown, stopCooldownSide: unknown;
   if (Array.isArray(raw)) {
-    if (raw.length !== 9) return null;
-    [fairBasisBp, madBasisBp, samples, firstAt, lastAt, lastFillAAt, lastFillBAt, cbUntil, cbStage] = raw;
+    if (raw.length === 14) {
+      [
+        fairBasisBp, madBasisBp, samples, firstAt, lastAt, lastFillAAt, lastFillBAt, cbUntil, cbStage,
+        fairDen, madDen, baNum, baDen, lastActionAt,
+      ] = raw;
+      algoVersion = CARRY_ALGO_VERSION;
+    } else if (raw.length === 9) {
+      [fairBasisBp, madBasisBp, samples, firstAt, lastAt, lastFillAAt, lastFillBAt, cbUntil, cbStage] = raw;
+    } else {
+      return null;
+    }
   } else if (raw && typeof raw === 'object') {
     const o = raw as Record<string, unknown>;
-    ({ fairBasisBp, madBasisBp, samples, firstAt, lastAt, lastFillAAt, lastFillBAt, cbUntil, cbStage } = o);
+    ({
+      algoVersion, fairBasisBp, madBasisBp, samples, firstAt, lastAt, lastFillAAt, lastFillBAt, cbUntil, cbStage,
+      fairDen, madDen, baNum, baDen, lastActionAt, stopCooldownUntil, stopCooldownSide,
+    } = o);
   } else {
     return null;
   }
+  if (algoVersion !== undefined && algoVersion !== CARRY_ALGO_VERSION) return null;
   if (fairBasisBp !== null && !finiteIn(fairBasisBp, -1000, 1000)) return null;
   if (!finiteIn(madBasisBp, 0, 1000)) return null;
   if (!safeIntIn(samples, 0, 1e12)) return null;
@@ -512,8 +645,25 @@ function parseEstimatorState(raw: unknown): CarryV2EstimatorPersisted | null {
   if (typeof lastFillBAt !== 'number' || !timestamp(lastFillBAt)) return null;
   if (cbUntil !== null && !(typeof cbUntil === 'number' && timestamp(cbUntil))) return null;
   if (!safeIntIn(cbStage, 0, 10)) return null;
+  if (fairDen !== undefined && !finiteIn(fairDen, 0, 1e6)) return null;
+  if (madDen !== undefined && !finiteIn(madDen, 0, 1e6)) return null;
+  if (baNum !== undefined && !finiteIn(baNum, 0, 1e9)) return null;
+  if (baDen !== undefined && !finiteIn(baDen, 0, 1e6)) return null;
+  if (lastActionAt !== undefined && !(typeof lastActionAt === 'number' && timestamp(lastActionAt))) return null;
+  if (stopCooldownUntil !== undefined && !(typeof stopCooldownUntil === 'number' && timestamp(stopCooldownUntil))) return null;
+  if (stopCooldownSide !== undefined && stopCooldownSide !== null && stopCooldownSide !== 'buyXyz' && stopCooldownSide !== 'sellXyz') {
+    return null;
+  }
   return {
+    ...(algoVersion !== undefined ? { algoVersion } : {}),
     fairBasisBp, madBasisBp, samples, firstAt, lastAt, lastFillAAt, lastFillBAt, cbUntil, cbStage,
+    ...(fairDen !== undefined ? { fairDen } : {}),
+    ...(madDen !== undefined ? { madDen } : {}),
+    ...(baNum !== undefined ? { baNum } : {}),
+    ...(baDen !== undefined ? { baDen } : {}),
+    ...(lastActionAt !== undefined ? { lastActionAt } : {}),
+    ...(stopCooldownUntil !== undefined ? { stopCooldownUntil } : {}),
+    ...(stopCooldownSide !== undefined ? { stopCooldownSide } : {}),
   };
 }
 
@@ -555,13 +705,19 @@ function parseLayer(raw: unknown): CarryV2Layer | null {
   return { id, side, entryAt, qty, clipUsd, xyzEntryPx, ioEntryPx, execOpenBp, accruedFundingUsd, lastFundingHour };
 }
 
-export function createCarryV2Estimator(symbol: string, override?: Partial<CarryV2Config>) {
+export function createCarryV2Estimator(
+  symbol: string,
+  override?: Partial<CarryV2Config>,
+  settledRatesMap?: ReadonlyMap<number, FundingPoint>,
+) {
   const cfg = carryV2Config(override);
   const costs = carryV2Costs(cfg.feeBps, cfg.ioRebateRatio);
-  const tauMs = cfg.ewmaHalfLifeMin * 60_000;
+  const hlMs = Math.max(60_000, cfg.ewmaHalfLifeMin * 60_000);
 
-  let fairBasisBp: number | null = null;
-  let madBasisBp = 0;
+  // 连续时间无偏因果估计器（对 250ms / 1000ms 采样率严格不变）
+  let fairNum = 0, fairDen = 0;
+  let madNum = 0, madDen = 0;
+  let baNum = 0, baDen = 0;
   let samples = 0;
   let firstAt: number | null = null;
   let lastAt: number | null = null;
@@ -571,29 +727,38 @@ export function createCarryV2Estimator(symbol: string, override?: Partial<CarryV
   let prevAAt = 0;
   let prevBAt = 0;
 
-  let confirmKind: 'open' | 'close' | null = null;
+  let confirmKind: 'open' | 'close' | 'stop' | null = null;
   let confirmSide: CarryV2Side | null = null;
   let confirmCount = 0;
   let confirmSinceAt: number | null = null;
+  let confirmLastAt: number | null = null;
+  let confirmStartMid: number | null = null;
 
   let lastFillAAt = 0;
   let lastFillBAt = 0;
+  let lastActionAt = 0;
   let rejectTimes: number[] = [];
+  let recentFillSlips: number[] = [];
   let cbUntil: number | null = null;
   let cbStage = 0;
+  let stopCooldownUntil = 0;
+  let stopCooldownSide: CarryV2Side | null = null;
 
   function clearConfirm() {
     confirmKind = null;
     confirmSide = null;
     confirmCount = 0;
     confirmSinceAt = null;
+    confirmLastAt = null;
+    confirmStartMid = null;
   }
 
   function reset(full: boolean) {
     clearConfirm();
     if (full) {
-      fairBasisBp = null;
-      madBasisBp = 0;
+      fairNum = fairDen = 0;
+      madNum = madDen = 0;
+      baNum = baDen = 0;
       samples = 0;
       firstAt = null;
       lastAt = null;
@@ -604,30 +769,35 @@ export function createCarryV2Estimator(symbol: string, override?: Partial<CarryV
     }
   }
 
-  function sigmaBp() {
-    return Math.max(1.0, 1.4826 * madBasisBp);
-  }
-
-  function isWarmed(nowMs: number) {
-    return fairBasisBp !== null && firstAt !== null && samples >= cfg.warmupSamples && nowMs - firstAt >= cfg.warmupMs;
-  }
+  const fairBasis = () => (fairDen > 0 ? fairNum / fairDen : null);
+  const madBasis = () => (madDen > 0 ? madNum / madDen : 0);
+  const ewmaBaRt = () => (baDen > 0 ? baNum / baDen : null);
+  const sigmaBp = () => Math.max(cfg.minSigmaBp, madDen > 0 ? 1.4826 * (madNum / madDen) : 1.0);
+  const isWarmed = (nowMs: number) =>
+    fairDen > 0 && firstAt !== null && samples >= cfg.warmupSamples && nowMs - firstAt >= cfg.warmupMs;
 
   function updateBasis(tick: LiveBookTick, m: CarryV2BookMetrics) {
     const t = tick.observedAt;
     if (lastAt !== null && t < lastAt) return;
     if (lastAt !== null && t - lastAt > cfg.resetGapMs) reset(true);
-    const advanced = tick.aAt > prevAAt || tick.bAt > prevBAt || samples === 0;
+    const advanced = samples === 0 || tick.aAt > prevAAt || tick.bAt > prevBAt;
     if (!advanced) return;
-    if (fairBasisBp === null) {
-      fairBasisBp = m.basisBp;
-      madBasisBp = 0;
-      firstAt = t;
-      samples = 1;
-    } else {
-      const dt = Math.max(0, t - (lastAt ?? t));
-      const alpha = dt > 0 ? 1 - Math.pow(2, -dt / tauMs) : 0;
-      fairBasisBp = fairBasisBp + alpha * (m.basisBp - fairBasisBp);
-      madBasisBp = madBasisBp + alpha * (Math.abs(m.basisBp - fairBasisBp) - madBasisBp);
+
+    const dt = lastAt !== null ? Math.max(0, t - lastAt) : 0;
+    if (m.skewMs <= cfg.syncSkewMs || fairDen === 0) {
+      const dtEff = samples === 0 ? 1_000 : clamp(dt, 250, 60_000);
+      const dec = dt > 0 ? Math.pow(2, -dt / hlMs) : 1;
+      const w = 1 - Math.pow(2, -dtEff / hlMs);
+      const priorFair = fairBasis();
+      if (priorFair !== null) {
+        madNum = madNum * dec + w * Math.abs(m.basisBp - priorFair);
+        madDen = madDen * dec + w;
+      }
+      fairNum = fairNum * dec + w * m.basisBp;
+      fairDen = fairDen * dec + w;
+      baNum = baNum * dec + w * m.baRt;
+      baDen = baDen * dec + w;
+      if (firstAt === null) firstAt = t;
       samples++;
     }
     lastAt = t;
@@ -637,29 +807,97 @@ export function createCarryV2Estimator(symbol: string, override?: Partial<CarryV
     prevBAt = Math.max(prevBAt, tick.bAt);
   }
 
-  function carryBuyBphOf(ctx: PairContext | null) {
-    if (!ctx || !Number.isFinite(ctx.aFund) || !Number.isFinite(ctx.bFund) || ctx.aFund === null || ctx.bFund === null) {
-      return 0;
+  function liveCarryBuyBphOf(ctx: PairContext | null): number | null {
+    if (!ctx || ctx.aFund === null || ctx.bFund === null || !Number.isFinite(ctx.aFund) || !Number.isFinite(ctx.bFund)) {
+      return null;
     }
     return (ctx.bFund - ctx.aFund) * 10_000;
   }
 
+  function causalCarry(tick: LiveBookTick, side: CarryV2Side) {
+    const t = tick.observedAt;
+    const mod = ((t % HOUR) + HOUR) % HOUR;
+    const minsToSettle = (HOUR - mod) / 60_000;
+    const sign = side === 'buyXyz' ? 1 : -1;
+    const liveBuyBph = liveCarryBuyBphOf(tick.context);
+    const liveBph = liveBuyBph !== null ? sign * liveBuyBph : null;
+
+    let persistMinBph = 0;
+    if (settledRatesMap && cfg.carryPersistHours > 0) {
+      const lastSettled = Math.floor(t / HOUR) * HOUR;
+      const vals: number[] = [];
+      for (let k = 0; k < cfg.carryPersistHours; k++) {
+        const pt = settledRatesMap.get(lastSettled - k * HOUR);
+        if (!pt) break;
+        vals.push(sign * (pt.bRate - pt.aRate) * 10_000);
+      }
+      if (vals.length === cfg.carryPersistHours) {
+        const minV = Math.min(...vals);
+        const maxV = Math.max(...vals);
+        if (minV >= cfg.carryPersistMinBph) persistMinBph = minV;
+        else if (maxV <= -cfg.carryPersistMinBph) persistMinBph = maxV;
+      }
+    }
+
+    const effCarryBph = liveBph ?? persistMinBph;
+    let creditBp = 0;
+    if (cfg.fundingCushionEnabled && cfg.causalCarryCredit) {
+      const wSettle = clamp((35 - minsToSettle) / 20, 0, 1);
+      const settleBp = liveBph !== null ? clamp(wSettle * liveBph, -cfg.carryMaxCreditBp, cfg.carryMaxCreditBp) : 0;
+      const persistBp = persistMinBph !== 0 ? clamp(persistMinBph * cfg.carryPersistMult, -cfg.carryMaxCreditBp, cfg.carryMaxCreditBp) : 0;
+      if (liveBph !== null) {
+        if (settleBp >= 0 && persistBp >= 0) creditBp = Math.max(settleBp, persistBp);
+        else if (settleBp <= 0 && persistBp <= 0) creditBp = Math.min(settleBp, persistBp);
+        else creditBp = settleBp;
+      } else {
+        creditBp = persistBp;
+      }
+    }
+
+    const negReliefBp = cfg.fundingCushionEnabled
+      && minsToSettle <= cfg.negFundingGuardMin
+      && effCarryBph <= -cfg.negFundingMinBph
+      ? clamp(Math.abs(effCarryBph), 0, cfg.negFundingReliefMaxBp)
+      : 0;
+    return { creditBp, effCarryBph, minsToSettle, negReliefBp };
+  }
+
+  // #39 强制 advanced 帧推进语义：重复同源时间帧不递增 confirmCount、不误触确认、也不破坏在途计数。
   function checkConfirm(
-    kind: 'open' | 'close', side: CarryV2Side, nowMs: number, skewMs: number, excessBp: number, advanced: boolean,
+    kind: 'open' | 'close' | 'stop',
+    side: CarryV2Side,
+    t: number,
+    midPx: number,
+    reqFrames: number,
+    reqMs: number,
+    advanced: boolean,
   ) {
-    if (confirmKind === kind && confirmSide === side) {
-      if (advanced) confirmCount++;
+    if (confirmKind === kind && confirmSide === side && confirmLastAt !== null && t - confirmLastAt <= cfg.maxConfirmGapMs) {
+      if (!advanced) {
+        return { ok: false, count: confirmCount, elapsedMs: confirmSinceAt !== null ? t - confirmSinceAt : 0 };
+      }
+      if (kind === 'open' && confirmStartMid !== null && Math.abs(midPx - confirmStartMid) / confirmStartMid * 10_000 > cfg.maxConfirmMidMoveBp) {
+        confirmCount = 1;
+        confirmSinceAt = t;
+        confirmLastAt = t;
+        confirmStartMid = midPx;
+        return { ok: false, count: 1, elapsedMs: 0 };
+      }
+      confirmCount++;
+      confirmLastAt = t;
     } else {
+      if (!advanced) {
+        return { ok: false, count: confirmCount, elapsedMs: confirmSinceAt !== null ? t - confirmSinceAt : 0 };
+      }
       confirmKind = kind;
       confirmSide = side;
       confirmCount = 1;
-      confirmSinceAt = nowMs;
+      confirmSinceAt = t;
+      confirmLastAt = t;
+      confirmStartMid = midPx;
     }
-    const elapsedMs = confirmSinceAt !== null ? nowMs - confirmSinceAt : 0;
-    const reqMs = skewMs > cfg.skewThresholdMs ? Math.max(cfg.minConfirmMs, cfg.skewConfirmMs) : cfg.minConfirmMs;
-    const fastOk = skewMs <= cfg.skewThresholdMs && excessBp >= cfg.fastConfirmExcessBp && reqMs === 0;
-    const ok = fastOk || (confirmCount >= cfg.confirmFrames && elapsedMs >= reqMs);
-    return { ok, count: confirmCount, elapsedMs };
+    const elapsedMs = confirmSinceAt !== null ? t - confirmSinceAt : 0;
+    return { ok: confirmCount >= reqFrames && elapsedMs >= reqMs, count: confirmCount, elapsedMs };
   }
 
   function hold(
@@ -667,9 +905,9 @@ export function createCarryV2Estimator(symbol: string, override?: Partial<CarryV
     extra: Partial<CarryV2Decision> = {},
   ): CarryV2Decision {
     return {
-      action: 'hold', reason, side: null, layerIndex: 0, clipUsd: 0,
-      xyzRefPx: null, ioRefPx: null, xyzLimitPx: null, ioLimitPx: null,
-      basisBp: lastBasisBp, fairBasisBp, sigmaBp: sigmaBp(), devBp: null,
+      action: 'hold', reason, urgent: false, side: null, layerIndex: 0, clipUsd: 0,
+      xyzRefPx: null, ioRefPx: null, xyzLimitPx: null, ioLimitPx: null, limitCushionBp: 0,
+      basisBp: lastBasisBp, fairBasisBp: fairBasis(), sigmaBp: sigmaBp(), devBp: null,
       thresholdBp: null, execOpenBp: null, execCloseBp: null, edgeNetBp: null,
       carryBph: 0, carryCreditBp: 0, minsToSettle: 60, settleCushionBp: 0,
       imminentFundingBp: 0, holdingForFunding: false,
@@ -688,237 +926,313 @@ export function createCarryV2Estimator(symbol: string, override?: Partial<CarryV
     const t = tick.observedAt;
     if (lastAt !== null && t - lastAt > cfg.resetGapMs && mutateConfirm) reset(true);
     const advanced = samples === 0 || tick.aAt > prevAAt || tick.bAt > prevBAt;
+
+    const fair = fairBasis();
+    const normalBa = ewmaBaRt() ?? m.baRt;
     const sig = sigmaBp();
-    const carryBuy = carryBuyBphOf(tick.context);
-    lastCarryBuyBph = carryBuy;
+    const liveBuy = liveCarryBuyBphOf(tick.context);
+    if (liveBuy !== null) lastCarryBuyBph = liveBuy;
+    else if (tick.context) lastCarryBuyBph = 0;
+
     const layers = ctxState.layers;
     const count = layers.length;
-    const warmed = isWarmed(t);
-    const baseTiming = carryV2FundingCushion(t, count ? (layers[0].side === 'buyXyz' ? carryBuy : -carryBuy) : carryBuy, cfg);
+    const baseSide: CarryV2Side = count > 0 ? layers[0].side : 'buyXyz';
+    const baseCarry = causalCarry(tick, baseSide);
+    const baseHoldExtra: Partial<CarryV2Decision> = {
+      basisBp: m.basisBp, fairBasisBp: fair, sigmaBp: sig, baRtBp: m.baRt,
+      carryBph: baseCarry.effCarryBph, carryCreditBp: baseCarry.creditBp,
+      minsToSettle: baseCarry.minsToSettle, settleCushionBp: baseCarry.creditBp,
+    };
 
-    // 1. 逐仓强平距离紧急减仓（仅作用于 isolated/noCross 危险仓位，绝不误伤 cross 腿）
+    // 1. 逐仓强平距离紧急减仓（最高优先级，绕过 syncSkewMs 与 minActionIntervalMs）
     const isolated = ctxState.isIsolated ?? Boolean(tick.context?.aIsolated || tick.context?.bIsolated);
     if (isolated && count > 0 && ctxState.liqDistPct != null && Number.isFinite(ctxState.liqDistPct) && ctxState.liqDistPct < cfg.liqReducePct) {
-      const topLayer = layers[count - 1];
-      const px = effectiveClipAndPrices(tick, topLayer.side, false, cfg, topLayer.clipUsd);
-      if (mutateConfirm) clearConfirm();
+      const top = layers[count - 1];
+      const urgentCushion = carryV2DynamicLimitBps(m.baRt, cfg, true);
+      const pxU = effectiveClipAndPrices(tick, top.side, false, cfg, urgentCushion, top.clipUsd);
+      const cc = causalCarry(tick, top.side);
+      if (mutateConfirm) { clearConfirm(); lastActionAt = t; }
       return {
-        action: 'close', reason: 'liqguard', side: topLayer.side, layerIndex: count - 1, clipUsd: px.clipUsd,
-        xyzRefPx: px.xyzBboPx, ioRefPx: px.ioBboPx, xyzLimitPx: px.xyzLimitPx, ioLimitPx: px.ioLimitPx,
-        basisBp: m.basisBp, fairBasisBp, sigmaBp: sig, devBp: null, thresholdBp: null,
-        execOpenBp: topLayer.execOpenBp, execCloseBp: px.execSpreadBp, edgeNetBp: null,
-        carryBph: topLayer.side === 'buyXyz' ? carryBuy : -carryBuy,
-        carryCreditBp: baseTiming.effCarryCreditBp,
-        minsToSettle: baseTiming.minsToSettle, settleCushionBp: baseTiming.settleCushionBp,
-        imminentFundingBp: baseTiming.imminentFundingBp, holdingForFunding: false,
-        baRtBp: m.baRt, walkBp: px.walkBp,
-        ioSlip1kBp: topLayer.side === 'buyXyz' ? m.slip1kIoSellXyz : m.slip1kIoBuyXyz,
+        action: 'close', reason: 'liqguard', urgent: true, side: top.side, layerIndex: count - 1, clipUsd: pxU.clipUsd,
+        xyzRefPx: pxU.xyzBboPx, ioRefPx: pxU.ioBboPx, xyzLimitPx: pxU.xyzLimitPx, ioLimitPx: pxU.ioLimitPx,
+        limitCushionBp: urgentCushion,
+        basisBp: m.basisBp, fairBasisBp: fair, sigmaBp: sig, devBp: null, thresholdBp: null,
+        execOpenBp: top.execOpenBp, execCloseBp: pxU.execSpreadBp, edgeNetBp: null,
+        carryBph: cc.effCarryBph, carryCreditBp: cc.creditBp,
+        minsToSettle: cc.minsToSettle, settleCushionBp: cc.creditBp,
+        imminentFundingBp: 0, holdingForFunding: false,
+        baRtBp: m.baRt, walkBp: pxU.walkBp, ioSlip1kBp: pxU.ioSlip1kBp,
         confirmCount: 0, confirmElapsedMs: 0,
       };
     }
 
-    // 2. 新帧刷新门控（必须双腿出现严格更晚的源时间才发下一单）
+    // 2. 成交后新帧等待与动作最小间隔节流
     if (tick.aAt <= lastFillAAt || tick.bAt <= lastFillBAt) {
-      return hold('refresh_wait', {
-        basisBp: m.basisBp, baRtBp: m.baRt,
-        minsToSettle: baseTiming.minsToSettle, settleCushionBp: baseTiming.settleCushionBp,
-      });
+      return hold('refresh_wait', baseHoldExtra);
+    }
+    if (lastActionAt > 0 && t - lastActionAt < cfg.minActionIntervalMs) {
+      return hold('action_interval', baseHoldExtra);
     }
 
-    // 3. 优先评估 LIFO 平仓（持仓即便在重预热期或停开期也允许平仓）
+    // 3. 紧急 MTM 硬止损 / 库存老化退场（不受 syncSkewMs 限制，确保风险及时出清）
     if (count > 0) {
-      const layer = layers[count - 1];
-      const side = layer.side;
-      const carryD = side === 'buyXyz' ? carryBuy : -carryBuy;
-      const fc = carryV2FundingCushion(t, carryD, cfg);
-      const px = effectiveClipAndPrices(tick, side, false, cfg, layer.clipUsd);
-      const ageH = Math.max(0, (t - layer.entryAt) / HOUR);
-      const fundingBp = layer.clipUsd > 0 ? layer.accruedFundingUsd / layer.clipUsd * 10_000 : 0;
-      const edgeNetBp = layer.execOpenBp + px.execSpreadBp + fundingBp - costs.rtNetBp;
-      const posCarry = carryD > 0.02;
-      const baseT0 = posCarry && count === 1 && warmed
-        ? Math.max(cfg.t0Bp, cfg.t0PosCarrySigmaMult * sig)
-        : cfg.t0Bp;
-      const decayBph = posCarry ? cfg.decayPosBph : cfg.decayNegBph;
-      const floorBp = posCarry ? cfg.floorPosBp : cfg.floorNegBp;
-      const baseCloseTarget = Math.max(floorBp, baseT0 - cfg.tLayerStepBp * (count - 1) - decayBph * ageH);
-      const effCloseTarget = baseCloseTarget + fc.imminentFundingBp - fc.negFundingReliefBp;
+      const top = layers[count - 1];
+      const side = top.side;
+      const ageH = Math.max(0, (t - top.entryAt) / HOUR);
+      const cc = causalCarry(tick, side);
+      const isPosCarry = cc.effCarryBph >= 0.15;
+      const maxHold = isPosCarry ? cfg.maxHoldPosHours : cfg.maxHoldNegHours;
+      const urgentCushion = carryV2DynamicLimitBps(m.baRt, cfg, true);
+      const pxU = effectiveClipAndPrices(tick, side, false, cfg, urgentCushion, top.clipUsd);
+      const mtmGrossUsd = side === 'buyXyz'
+        ? top.qty * ((pxU.xyzPx - top.xyzEntryPx) + (top.ioEntryPx - pxU.ioPx))
+        : top.qty * ((top.xyzEntryPx - pxU.xyzPx) + (pxU.ioPx - top.ioEntryPx));
+      const openFeeUsd = top.qty * (top.xyzEntryPx + top.ioEntryPx) * cfg.feeBps / 10_000;
+      const mtmBp = top.clipUsd > 0 ? ((mtmGrossUsd + top.accruedFundingUsd - openFeeUsd) / top.clipUsd) * 10_000 : 0;
 
-      if (edgeNetBp >= effCloseTarget) {
-        const excess = edgeNetBp - effCloseTarget;
+      const hitStop = ageH >= cfg.stopMinAgeHours && mtmBp <= -cfg.stopLossMtmBp && m.baRt <= 1.6 * normalBa;
+      const hitAge = ageH >= maxHold && m.baRt <= 1.8 * normalBa;
+      if (hitStop || hitAge) {
+        const reqF = hitStop ? 3 : 2;
+        const reqMs = hitStop ? 2_000 : 250;
         const conf = mutateConfirm
-          ? checkConfirm('close', side, t, m.skewMs, excess, advanced)
+          ? checkConfirm('stop', side, t, m.m, reqF, reqMs, advanced)
           : { ok: false, count: confirmCount, elapsedMs: 0 };
         if (conf.ok) {
-          if (mutateConfirm) clearConfirm();
+          if (mutateConfirm) {
+            if (hitStop) {
+              stopCooldownUntil = t + cfg.stopCooldownMs;
+              stopCooldownSide = side;
+            }
+            clearConfirm();
+            lastActionAt = t;
+          }
           return {
-            action: 'close', reason: 'close_confirmed', side, layerIndex: count - 1, clipUsd: px.clipUsd,
-            xyzRefPx: px.xyzBboPx, ioRefPx: px.ioBboPx, xyzLimitPx: px.xyzLimitPx, ioLimitPx: px.ioLimitPx,
-            basisBp: m.basisBp, fairBasisBp, sigmaBp: sig,
-            devBp: fairBasisBp !== null ? (side === 'buyXyz' ? 1 : -1) * (m.basisBp - fairBasisBp) : null,
-            thresholdBp: effCloseTarget, execOpenBp: layer.execOpenBp, execCloseBp: px.execSpreadBp, edgeNetBp,
-            carryBph: carryD, carryCreditBp: fc.effCarryCreditBp,
-            minsToSettle: fc.minsToSettle, settleCushionBp: fc.settleCushionBp,
-            imminentFundingBp: fc.imminentFundingBp, holdingForFunding: false,
-            baRtBp: m.baRt, walkBp: px.walkBp,
-            ioSlip1kBp: side === 'buyXyz' ? m.slip1kIoSellXyz : m.slip1kIoBuyXyz,
+            action: 'close', reason: hitStop ? 'mtm_stop' : 'time_stop', urgent: true,
+            side, layerIndex: count - 1, clipUsd: top.clipUsd,
+            xyzRefPx: pxU.xyzBboPx, ioRefPx: pxU.ioBboPx, xyzLimitPx: pxU.xyzLimitPx, ioLimitPx: pxU.ioLimitPx,
+            limitCushionBp: urgentCushion,
+            basisBp: m.basisBp, fairBasisBp: fair, sigmaBp: sig,
+            devBp: fair !== null ? (side === 'buyXyz' ? 1 : -1) * (m.basisBp - fair) : null,
+            thresholdBp: hitStop ? -cfg.stopLossMtmBp : 0,
+            execOpenBp: top.execOpenBp, execCloseBp: pxU.execSpreadBp, edgeNetBp: mtmBp,
+            carryBph: cc.effCarryBph, carryCreditBp: cc.creditBp,
+            minsToSettle: cc.minsToSettle, settleCushionBp: cc.creditBp,
+            imminentFundingBp: 0, holdingForFunding: false,
+            baRtBp: m.baRt, walkBp: pxU.walkBp, ioSlip1kBp: pxU.ioSlip1kBp,
             confirmCount: conf.count, confirmElapsedMs: conf.elapsedMs,
           };
         }
-        return hold('confirming', {
-          side, layerIndex: count - 1, basisBp: m.basisBp, baRtBp: m.baRt,
-          thresholdBp: effCloseTarget, execOpenBp: layer.execOpenBp, execCloseBp: px.execSpreadBp, edgeNetBp,
-          carryBph: carryD, carryCreditBp: fc.effCarryCreditBp,
-          minsToSettle: fc.minsToSettle, settleCushionBp: fc.settleCushionBp,
-          imminentFundingBp: fc.imminentFundingBp, holdingForFunding: false,
+        return hold(hitStop ? 'confirming_stop' : 'confirming_time_stop', {
+          ...baseHoldExtra, side, layerIndex: count - 1,
+          thresholdBp: hitStop ? -cfg.stopLossMtmBp : 0,
+          execOpenBp: top.execOpenBp, execCloseBp: pxU.execSpreadBp, edgeNetBp: mtmBp,
+          carryBph: cc.effCarryBph, minsToSettle: cc.minsToSettle,
           confirmCount: conf.count, confirmElapsedMs: conf.elapsedMs,
         });
       }
-      // 临近正套息整点：已达常规目标但暂留收资费
-      if (fc.imminentFundingBp > 0 && edgeNetBp >= baseCloseTarget) {
-        if (mutateConfirm && confirmKind === 'close') clearConfirm();
-        return hold('holding_for_funding', {
-          side, layerIndex: count - 1, basisBp: m.basisBp, baRtBp: m.baRt,
-          thresholdBp: effCloseTarget, execOpenBp: layer.execOpenBp, execCloseBp: px.execSpreadBp, edgeNetBp,
-          carryBph: carryD, carryCreditBp: fc.effCarryCreditBp,
-          minsToSettle: fc.minsToSettle, settleCushionBp: fc.settleCushionBp,
-          imminentFundingBp: fc.imminentFundingBp, holdingForFunding: true,
+    }
+
+    // 4. 常规决策严格在双腿同步帧评估（异步帧跳过但不清零确认计数）
+    if (m.skewMs > cfg.syncSkewMs) {
+      return hold('skew_skip', baseHoldExtra);
+    }
+
+    // 5. 常规 LIFO 止盈（毛利+已结资费目标，含负套息临近整点让利；废除 holding_for_funding）
+    if (count > 0) {
+      const top = layers[count - 1];
+      const side = top.side;
+      const ageH = Math.max(0, (t - top.entryAt) / HOUR);
+      const cc = causalCarry(tick, side);
+      const isPosCarry = cc.effCarryBph >= 0.15;
+      const decay = isPosCarry ? cfg.decayPosBph : cfg.decayNegBph;
+      const floorGross = isPosCarry ? cfg.closeGrossFloorPosBp : cfg.closeGrossFloorNegBp;
+      const fundBp = top.clipUsd > 0 ? (top.accruedFundingUsd / top.clipUsd) * 10_000 : 0;
+      const tgtGross = Math.max(
+        floorGross,
+        cfg.closeGrossTargetBp - cfg.closeLayerStepBp * (count - 1) - decay * ageH - cc.negReliefBp,
+      );
+
+      const closeCushion = carryV2DynamicLimitBps(m.baRt, cfg, false);
+      const pxC = effectiveClipAndPrices(tick, side, false, cfg, closeCushion, top.clipUsd);
+      const grossNowBp = side === 'buyXyz'
+        ? ((pxC.xyzPx - top.xyzEntryPx) + (top.ioEntryPx - pxC.ioPx)) / top.xyzEntryPx * 10_000
+        : ((top.xyzEntryPx - pxC.xyzPx) + (pxC.ioPx - top.ioEntryPx)) / top.ioEntryPx * 10_000;
+
+      if (grossNowBp + fundBp >= tgtGross && m.baRt <= cfg.maxSpreadSpikeMult * normalBa) {
+        const reqF = cfg.closeConfirmFrames;
+        const reqMs = cfg.closeMinConfirmMs;
+        const conf = reqF <= 1 && reqMs <= 0
+          ? { ok: true, count: 1, elapsedMs: 0 }
+          : (mutateConfirm
+              ? checkConfirm('close', side, t, m.m, reqF, reqMs, advanced)
+              : { ok: false, count: confirmCount, elapsedMs: 0 });
+        if (conf.ok) {
+          if (mutateConfirm) { clearConfirm(); lastActionAt = t; }
+          return {
+            action: 'close', reason: 'close_confirmed', urgent: false,
+            side, layerIndex: count - 1, clipUsd: top.clipUsd,
+            xyzRefPx: pxC.xyzBboPx, ioRefPx: pxC.ioBboPx, xyzLimitPx: pxC.xyzLimitPx, ioLimitPx: pxC.ioLimitPx,
+            limitCushionBp: closeCushion,
+            basisBp: m.basisBp, fairBasisBp: fair, sigmaBp: sig,
+            devBp: fair !== null ? (side === 'buyXyz' ? 1 : -1) * (m.basisBp - fair) : null,
+            thresholdBp: tgtGross, execOpenBp: top.execOpenBp, execCloseBp: pxC.execSpreadBp,
+            edgeNetBp: grossNowBp + fundBp - costs.rtNetBp,
+            carryBph: cc.effCarryBph, carryCreditBp: cc.creditBp,
+            minsToSettle: cc.minsToSettle, settleCushionBp: cc.creditBp,
+            imminentFundingBp: 0, holdingForFunding: false,
+            baRtBp: m.baRt, walkBp: pxC.walkBp, ioSlip1kBp: pxC.ioSlip1kBp,
+            confirmCount: conf.count, confirmElapsedMs: conf.elapsedMs,
+          };
+        }
+        return hold('confirming_close', {
+          ...baseHoldExtra, side, layerIndex: count - 1, thresholdBp: tgtGross,
+          execOpenBp: top.execOpenBp, execCloseBp: pxC.execSpreadBp,
+          edgeNetBp: grossNowBp + fundBp - costs.rtNetBp,
+          carryBph: cc.effCarryBph, minsToSettle: cc.minsToSettle,
+          confirmCount: conf.count, confirmElapsedMs: conf.elapsedMs,
         });
       }
     }
 
-    // 4. 开仓 / 加仓检查
-    if (!warmed || fairBasisBp === null) {
+    // 6. 开仓 / 加仓检查
+    if (!isWarmed(t) || fair === null) {
       if (mutateConfirm) clearConfirm();
-      return hold('warming', {
-        basisBp: m.basisBp, baRtBp: m.baRt,
-        minsToSettle: baseTiming.minsToSettle, settleCushionBp: baseTiming.settleCushionBp,
-      });
+      return hold('warming', baseHoldExtra);
     }
     if (ctxState.allowOpen === false) {
       if (mutateConfirm) clearConfirm();
-      return hold('below_threshold', {
-        basisBp: m.basisBp, baRtBp: m.baRt,
-        minsToSettle: baseTiming.minsToSettle, settleCushionBp: baseTiming.settleCushionBp,
-      });
+      return hold('cooldown', baseHoldExtra);
     }
     if (cbUntil !== null && t < cbUntil) {
       if (mutateConfirm) clearConfirm();
-      return hold('circuit', {
-        basisBp: m.basisBp, baRtBp: m.baRt,
-        minsToSettle: baseTiming.minsToSettle, settleCushionBp: baseTiming.settleCushionBp,
-      });
+      return hold('circuit', baseHoldExtra);
     }
     if (isolated && ctxState.liqDistPct != null && Number.isFinite(ctxState.liqDistPct) && ctxState.liqDistPct < cfg.liqGuardPct) {
       if (mutateConfirm) clearConfirm();
-      return hold('liqguard', {
-        basisBp: m.basisBp, baRtBp: m.baRt,
-        minsToSettle: baseTiming.minsToSettle, settleCushionBp: baseTiming.settleCushionBp,
-      });
+      return hold('liqguard', baseHoldExtra);
     }
     if (count >= cfg.maxLayers) {
       if (mutateConfirm) clearConfirm();
-      return hold('max_layers', {
-        side: layers[0].side, layerIndex: count, basisBp: m.basisBp, baRtBp: m.baRt,
-        minsToSettle: baseTiming.minsToSettle, settleCushionBp: baseTiming.settleCushionBp,
-      });
+      return hold('max_layers', { ...baseHoldExtra, side: layers[0].side, layerIndex: count });
     }
 
-    const rawDevBuy = m.basisBp - fairBasisBp;
-    const candSide: CarryV2Side = count > 0 ? layers[0].side : rawDevBuy >= 0 ? 'buyXyz' : 'sellXyz';
-    const d = candSide === 'buyXyz' ? 1 : -1;
-    const devBp = d * rawDevBuy;
-    const carryD = d * carryBuy;
-    const fc = carryV2FundingCushion(t, carryD, cfg);
-    const ioSlip1kBp = candSide === 'buyXyz' ? m.slip1kIoBuyXyz : m.slip1kIoSellXyz;
-
-    if (ioSlip1kBp > cfg.maxIoSlip1kBp) {
+    // 纯因果微结构准入（无硬编码标的黑名单）
+    if (cfg.maxBaBOpenBp > 0 && m.baB > cfg.maxBaBOpenBp) {
       if (mutateConfirm) clearConfirm();
-      return hold('slip1k_guard', {
-        side: candSide, layerIndex: count, basisBp: m.basisBp, baRtBp: m.baRt, devBp,
-        carryBph: carryD, carryCreditBp: fc.effCarryCreditBp, ioSlip1kBp,
-        minsToSettle: fc.minsToSettle, settleCushionBp: fc.settleCushionBp,
-      });
+      return hold('baB_guard', baseHoldExtra);
+    }
+    if (cfg.maxBaRtOpenBp > 0 && m.baRt > cfg.maxBaRtOpenBp) {
+      if (mutateConfirm) clearConfirm();
+      return hold('baRt_guard', baseHoldExtra);
+    }
+    if (m.baRt > cfg.maxSpreadSpikeMult * normalBa) {
+      if (mutateConfirm) clearConfirm();
+      return hold('spread_spike', baseHoldExtra);
     }
 
-    const px = effectiveClipAndPrices(tick, candSide, true, cfg);
+    // 2× 跨所单标 + 组合保证金预算
     const equityUsd = ctxState.equityUsd ?? cfg.equityUsd;
-    const usedMarginUsd = layers.reduce((sum, l) => sum + l.clipUsd, 0);
-    if (equityUsd > 0 && usedMarginUsd + px.clipUsd > equityUsd * cfg.maxSymbolMarginShare + 1e-9) {
+    const marginMult = Math.max(1, cfg.crossVenueMarginMult);
+    const symLocked = layers.reduce((sum, l) => sum + l.clipUsd * marginMult, 0);
+    const portLocked = ctxState.portfolioLockedUsd ?? symLocked;
+    const portAvail = cfg.maxPortfolioMarginShare * equityUsd - portLocked;
+    const symAvail = cfg.maxSymbolMarginShare * equityUsd - symLocked;
+    const maxClipByMargin = Math.min(portAvail, symAvail) / marginMult;
+    if (equityUsd > 0 && maxClipByMargin < cfg.clipMinUsd) {
       if (mutateConfirm) clearConfirm();
-      return hold('margin_cap', {
-        side: candSide, layerIndex: count, clipUsd: px.clipUsd, basisBp: m.basisBp, baRtBp: m.baRt, devBp,
-        carryBph: carryD, carryCreditBp: fc.effCarryCreditBp, ioSlip1kBp,
-        minsToSettle: fc.minsToSettle, settleCushionBp: fc.settleCushionBp,
-      });
+      return hold('margin_cap', { ...baseHoldExtra, layerIndex: count });
     }
 
-    // 开仓四重门控（含临近资费结算安全垫，不重复计算同一小时）
-    const costBranch = m.baRt + px.walkBp + costs.rtNetBp + cfg.m0Bp - fc.effCarryCreditBp;
-    const statBranch = Math.max(0.5 * sig, cfg.zOpen * sig - fc.settleCushionBp);
-    const openThreshold = Math.max(costBranch, statBranch) + count * cfg.skewOpen * sig;
+    const allowedSides: CarryV2Side[] = count > 0 ? [layers[0].side] : ['buyXyz', 'sellXyz'];
+    const exitHalfBa = cfg.baRtWeight * 0.5 * Math.min(m.baRt, normalBa);
+    const openCushion = carryV2DynamicLimitBps(m.baRt, cfg, false);
 
-    if (devBp < openThreshold) {
+    let best: {
+      side: CarryV2Side; clipUsd: number; score: number;
+      reqEdge: number; devBp: number; execSpreadBp: number; walkBp: number; ioSlip1kBp: number;
+      cc: ReturnType<typeof causalCarry>;
+    } | null = null;
+    let diagSide: CarryV2Side = allowedSides[0];
+    let diagReqEdge = Math.max(1.0, Math.max(exitHalfBa + cfg.openBaseEdgeBp, cfg.openSigmaMult * sig) + count * cfg.openLayerStepBp);
+
+    for (const sd of allowedSides) {
+      if (t < stopCooldownUntil && stopCooldownSide === sd) continue;
+      const cc = causalCarry(tick, sd);
+      if (cfg.fundingCushionEnabled && cfg.preHourNoOpenMin > 0 && cc.minsToSettle <= cfg.preHourNoOpenMin && cc.effCarryBph < 1.0) continue;
+      if (count > 0 && cc.effCarryBph < -cfg.noStackNegCarryBph) continue;
+
+      const pxE = effectiveClipAndPrices(tick, sd, true, cfg, cfg.minLimitCushionBp, undefined, equityUsd > 0 ? maxClipByMargin : undefined);
+      if (pxE.clipUsd < cfg.clipMinUsd) continue;
+      if (pxE.xyzSlip1kBp > cfg.maxSlip1kBp || pxE.ioSlip1kBp > cfg.maxSlip1kBp) continue;
+      if (pxE.walkBp > cfg.maxClipWalkBp) continue;
+
+      const d = sd === 'buyXyz' ? 1 : -1;
+      const devBp = d * (m.basisBp - fair);
+      const edNow = pxE.execSpreadBp - d * fair;
+      const reqEdge = Math.max(
+        1.0,
+        Math.max(exitHalfBa + cfg.openBaseEdgeBp, cfg.openSigmaMult * sig) + count * cfg.openLayerStepBp - cc.creditBp,
+      );
+      if (devBp >= 0) { diagSide = sd; diagReqEdge = reqEdge; }
+      if (edNow >= reqEdge) {
+        const score = edNow + cc.creditBp;
+        if (!best || score > best.score) {
+          best = {
+            side: sd, clipUsd: pxE.clipUsd, score, reqEdge, devBp,
+            execSpreadBp: pxE.execSpreadBp, walkBp: pxE.walkBp, ioSlip1kBp: pxE.ioSlip1kBp, cc,
+          };
+        }
+      }
+    }
+
+    if (!best) {
       if (mutateConfirm) clearConfirm();
+      const d = diagSide === 'buyXyz' ? 1 : -1;
+      const cc = causalCarry(tick, diagSide);
       return hold('below_threshold', {
-        side: candSide, layerIndex: count, clipUsd: px.clipUsd, basisBp: m.basisBp, baRtBp: m.baRt,
-        devBp, thresholdBp: openThreshold, execOpenBp: px.execSpreadBp, walkBp: px.walkBp, ioSlip1kBp,
-        carryBph: carryD, carryCreditBp: fc.effCarryCreditBp,
-        minsToSettle: fc.minsToSettle, settleCushionBp: fc.settleCushionBp,
+        ...baseHoldExtra, side: diagSide, layerIndex: count,
+        devBp: d * (m.basisBp - fair), thresholdBp: diagReqEdge,
+        carryBph: cc.effCarryBph, carryCreditBp: cc.creditBp,
+        minsToSettle: cc.minsToSettle, settleCushionBp: cc.creditBp,
       });
     }
-    // 门控 2：结构/套息方向防逆势
-    if (px.execSpreadBp + fc.effCarryCreditBp < 0) {
-      if (mutateConfirm) clearConfirm();
-      return hold('structural_gate', {
-        side: candSide, layerIndex: count, clipUsd: px.clipUsd, basisBp: m.basisBp, baRtBp: m.baRt,
-        devBp, thresholdBp: openThreshold, execOpenBp: px.execSpreadBp, walkBp: px.walkBp, ioSlip1kBp,
-        carryBph: carryD, carryCreditBp: fc.effCarryCreditBp,
-        minsToSettle: fc.minsToSettle, settleCushionBp: fc.settleCushionBp,
-      });
-    }
-    // 门控 3：纯现金安全底线（含临近资费结算真实整点现金安全垫）
-    const cashMarginBp = devBp - m.baRt - px.walkBp + fc.effCarryCreditBp - costs.rtCashBp;
-    if (cashMarginBp < cfg.cashFloorBp) {
-      if (mutateConfirm) clearConfirm();
-      return hold('cash_floor', {
-        side: candSide, layerIndex: count, clipUsd: px.clipUsd, basisBp: m.basisBp, baRtBp: m.baRt,
-        devBp, thresholdBp: openThreshold, execOpenBp: px.execSpreadBp, walkBp: px.walkBp, ioSlip1kBp,
-        carryBph: carryD, carryCreditBp: fc.effCarryCreditBp,
-        minsToSettle: fc.minsToSettle, settleCushionBp: fc.settleCushionBp,
-      });
-    }
-    // 门控 4：持续性确认（双腿同步时默认无人工延时，强信号可快速确认）
-    const excessBp = devBp - openThreshold;
+
     const conf = mutateConfirm
-      ? checkConfirm('open', candSide, t, m.skewMs, excessBp, advanced)
+      ? checkConfirm('open', best.side, t, m.m, cfg.openConfirmFrames, cfg.openMinConfirmMs, advanced)
       : { ok: false, count: confirmCount, elapsedMs: 0 };
     if (!conf.ok) {
-      return hold('confirming', {
-        side: candSide, layerIndex: count, clipUsd: px.clipUsd, basisBp: m.basisBp, baRtBp: m.baRt,
-        devBp, thresholdBp: openThreshold, execOpenBp: px.execSpreadBp, walkBp: px.walkBp, ioSlip1kBp,
-        carryBph: carryD, carryCreditBp: fc.effCarryCreditBp,
-        minsToSettle: fc.minsToSettle, settleCushionBp: fc.settleCushionBp,
+      return hold('confirming_open', {
+        ...baseHoldExtra, side: best.side, layerIndex: count, clipUsd: best.clipUsd,
+        devBp: best.devBp, thresholdBp: best.reqEdge, execOpenBp: best.execSpreadBp,
+        walkBp: best.walkBp, ioSlip1kBp: best.ioSlip1kBp,
+        carryBph: best.cc.effCarryBph, carryCreditBp: best.cc.creditBp,
+        minsToSettle: best.cc.minsToSettle, settleCushionBp: best.cc.creditBp,
         confirmCount: conf.count, confirmElapsedMs: conf.elapsedMs,
       });
     }
-    if (mutateConfirm) clearConfirm();
+    if (mutateConfirm) { clearConfirm(); lastActionAt = t; }
+
+    const pxOrd = effectiveClipAndPrices(tick, best.side, true, cfg, openCushion, best.clipUsd);
     return {
-      action: 'open', reason: 'open_confirmed', side: candSide, layerIndex: count, clipUsd: px.clipUsd,
-      xyzRefPx: px.xyzBboPx, ioRefPx: px.ioBboPx, xyzLimitPx: px.xyzLimitPx, ioLimitPx: px.ioLimitPx,
-      basisBp: m.basisBp, fairBasisBp, sigmaBp: sig, devBp, thresholdBp: openThreshold,
-      execOpenBp: px.execSpreadBp, execCloseBp: null, edgeNetBp: cashMarginBp,
-      carryBph: carryD, carryCreditBp: fc.effCarryCreditBp,
-      minsToSettle: fc.minsToSettle, settleCushionBp: fc.settleCushionBp,
+      action: 'open', reason: 'open_confirmed', urgent: false,
+      side: best.side, layerIndex: count, clipUsd: pxOrd.clipUsd,
+      xyzRefPx: pxOrd.xyzBboPx, ioRefPx: pxOrd.ioBboPx, xyzLimitPx: pxOrd.xyzLimitPx, ioLimitPx: pxOrd.ioLimitPx,
+      limitCushionBp: openCushion,
+      basisBp: m.basisBp, fairBasisBp: fair, sigmaBp: sig,
+      devBp: best.devBp, thresholdBp: best.reqEdge,
+      execOpenBp: pxOrd.execSpreadBp, execCloseBp: null, edgeNetBp: best.score - costs.rtCashBp,
+      carryBph: best.cc.effCarryBph, carryCreditBp: best.cc.creditBp,
+      minsToSettle: best.cc.minsToSettle, settleCushionBp: best.cc.creditBp,
       imminentFundingBp: 0, holdingForFunding: false,
-      baRtBp: m.baRt, walkBp: px.walkBp, ioSlip1kBp,
+      baRtBp: m.baRt, walkBp: pxOrd.walkBp, ioSlip1kBp: pxOrd.ioSlip1kBp,
       confirmCount: conf.count, confirmElapsedMs: conf.elapsedMs,
     };
   }
 
   function step(tick: LiveBookTick, ctxState: CarryV2EvalContext): CarryV2Decision {
     const decision = evaluateOnly(tick, ctxState, true);
-    // 严格无前视：仅在当帧决策完成后，才把本帧基差更新进因果 EWMA。
+    // 严格无前视：仅在当帧决策完成后，才把本帧基差更新进连续时间因果 EWMA。
     const m = carryV2BookMetrics(tick);
     if (m) updateBasis(tick, m);
     return decision;
@@ -934,56 +1248,110 @@ export function createCarryV2Estimator(symbol: string, override?: Partial<CarryV
     clearConfirm();
   }
 
-  // 绝不因常规 IOC 零成交触发；仅真实单腿成交或 oracleRejected 循环才计入熔断。
-  function recordReject(nowMs: number, _kind: 'singleLeg' | 'oracle') {
+  function tripCircuit(nowMs: number) {
+    const wait = cfg.cbCooldownMs[Math.min(cbStage, cfg.cbCooldownMs.length - 1)];
+    cbUntil = Math.max(cbUntil ?? 0, nowMs + wait);
+    cbStage = Math.min(cbStage + 1, cfg.cbCooldownMs.length - 1);
+    rejectTimes = [];
+    recentFillSlips = [];
+    clearConfirm();
+  }
+
+  // 绝不因常规 IOC 零成交触发；仅真实单腿折损、预言机拒单或滑点越线才计入熔断。
+  function recordReject(nowMs: number, _kind: 'singleLeg' | 'oracle' | 'slippage' = 'singleLeg') {
     rejectTimes = rejectTimes.filter(at => nowMs - at <= cfg.cbWindowMs);
     rejectTimes.push(nowMs);
     if (rejectTimes.length >= cfg.cbThreshold) {
-      const wait = cfg.cbCooldownMs[Math.min(cbStage, cfg.cbCooldownMs.length - 1)];
-      cbUntil = Math.max(cbUntil ?? 0, nowMs + wait);
-      cbStage = Math.min(cbStage + 1, cfg.cbCooldownMs.length - 1);
-      rejectTimes = [];
-      clearConfirm();
+      tripCircuit(nowMs);
     }
   }
 
+  /**
+   * 成交后净逆向价差滑点护栏（三端同源，#45/#46 锁定契约）：
+   * - 仅在常规干净双腿成交调用（绝不对中止/追平调用）；
+   * - 返回 true 表示触发三级熔断冷却，调用方仅在 !tripped 时再调用 recordCleanFill()。
+   */
+  function recordFillSlippage(nowMs: number, adverseSlipBp: number): boolean {
+    if (!Number.isFinite(adverseSlipBp)) return false;
+    if (cfg.slipWindowFills > 0) {
+      recentFillSlips.push(adverseSlipBp);
+      while (recentFillSlips.length > cfg.slipWindowFills) recentFillSlips.shift();
+    }
+    const singleBreach = cfg.maxSingleFillSlipBp > 0 && adverseSlipBp > cfg.maxSingleFillSlipBp;
+    const rollingBreach = cfg.maxRollingFillSlipBp > 0
+      && cfg.slipWindowFills > 0
+      && recentFillSlips.length >= cfg.slipWindowFills
+      && (recentFillSlips.reduce((a, b) => a + b, 0) / recentFillSlips.length) > cfg.maxRollingFillSlipBp;
+    if (singleBreach || rollingBreach) {
+      tripCircuit(nowMs);
+      return true;
+    }
+    return false;
+  }
+
+  // 仅重置熔断阶梯，绝不清空 recentFillSlips（确保滚动 3 笔均值滑点护栏可累积）。
   function recordCleanFill() {
     cbStage = 0;
   }
 
   function snapshot(): CarryV2EstimatorSnapshot {
     return {
+      algoVersion: CARRY_ALGO_VERSION,
       symbol,
       warmed: lastAt !== null ? isWarmed(lastAt) : false,
-      samples, firstAt, lastAt, fairBasisBp, madBasisBp, sigmaBp: sigmaBp(),
-      basisBp: lastBasisBp, baRtBp: lastBaRtBp, carryBuyBph: lastCarryBuyBph,
+      samples, firstAt, lastAt,
+      fairBasisBp: fairBasis(), madBasisBp: madBasis(), sigmaBp: sigmaBp(),
+      basisBp: lastBasisBp, baRtBp: lastBaRtBp, ewmaBaRtBp: ewmaBaRt(),
+      carryBuyBph: lastCarryBuyBph,
       confirmKind, confirmSide, confirmCount, confirmSinceAt, cbUntil, cbStage,
     };
   }
 
   function exportState(): CarryV2EstimatorPersisted {
-    return { fairBasisBp, madBasisBp, samples, firstAt, lastAt, lastFillAAt, lastFillBAt, cbUntil, cbStage };
+    return {
+      algoVersion: CARRY_ALGO_VERSION,
+      fairBasisBp: fairBasis(),
+      madBasisBp: madBasis(),
+      samples, firstAt, lastAt, lastFillAAt, lastFillBAt, cbUntil, cbStage,
+      fairDen: round6(fairDen),
+      madDen: round6(madDen),
+      baNum: round6(baNum),
+      baDen: round6(baDen),
+      lastActionAt,
+      stopCooldownUntil,
+      stopCooldownSide,
+    };
   }
 
   function importState(saved: CarryV2EstimatorPersisted): boolean {
     const parsed = parseEstimatorState(saved);
     if (!parsed) return false;
-    fairBasisBp = parsed.fairBasisBp;
-    madBasisBp = parsed.madBasisBp;
+    const fDen = parsed.fairDen !== undefined ? parsed.fairDen : (parsed.samples > 0 ? 1 : 0);
+    const mDen = parsed.madDen !== undefined ? parsed.madDen : (parsed.samples > 1 ? 1 : 0);
+    fairDen = parsed.fairBasisBp !== null ? fDen : 0;
+    fairNum = parsed.fairBasisBp !== null ? parsed.fairBasisBp * fairDen : 0;
+    madDen = mDen;
+    madNum = parsed.madBasisBp * madDen;
+    baDen = parsed.baDen ?? 0;
+    baNum = parsed.baNum ?? 0;
     samples = parsed.samples;
     firstAt = parsed.firstAt;
     lastAt = parsed.lastAt;
     lastFillAAt = parsed.lastFillAAt;
     lastFillBAt = parsed.lastFillBAt;
+    lastActionAt = parsed.lastActionAt ?? 0;
     cbUntil = parsed.cbUntil;
     cbStage = parsed.cbStage;
+    stopCooldownUntil = parsed.stopCooldownUntil ?? 0;
+    stopCooldownSide = parsed.stopCooldownSide ?? null;
+    recentFillSlips = [];
     clearConfirm();
     return true;
   }
 
   return {
     symbol, config: cfg, costs, step, peek, updateBasis, markOrderBook,
-    recordReject, recordCleanFill, reset, snapshot, exportState, importState,
+    recordReject, recordFillSlippage, recordCleanFill, reset, snapshot, exportState, importState,
   };
 }
 
@@ -991,6 +1359,42 @@ export type CarryV2Estimator = ReturnType<typeof createCarryV2Estimator>;
 
 export function evaluateCarryV2Signal(estimator: CarryV2Estimator, tick: LiveBookTick, ctxState: CarryV2EvalContext) {
   return estimator.step(tick, ctxState);
+}
+
+/** 生成符合 18745/v1/ladder publicExecution 契约的 carry-v3.5 动态开/平档位展示（值域 [-100, 1000]）。 */
+export function carryV2DisplayBands(
+  estimator: CarryV2Estimator,
+  tick: LiveBookTick,
+  layers: readonly CarryV2Layer[],
+  activeSide?: CarryV2Side | null,
+): Bands | null {
+  const snap = estimator.snapshot();
+  if (!snap.warmed || snap.fairBasisBp === null) return null;
+  const m = carryV2BookMetrics(tick);
+  if (!m) return null;
+  const cfg = estimator.config;
+  const sig = snap.sigmaBp;
+  const normalBa = snap.ewmaBaRtBp ?? m.baRt;
+  const rawDevBuy = m.basisBp - snap.fairBasisBp;
+  const side: CarryV2Side = activeSide ?? (layers.length ? layers[0].side : (rawDevBuy >= 0 ? 'buyXyz' : 'sellXyz'));
+  const d = side === 'buyXyz' ? 1 : -1;
+  const carryBuy = tick.context && tick.context.aFund !== null && tick.context.bFund !== null
+    ? (tick.context.bFund - tick.context.aFund) * 10_000
+    : snap.carryBuyBph;
+  const carryD = d * carryBuy;
+  const fc = carryV2FundingCushion(tick.observedAt, carryD, cfg);
+  const exitHalfBa = cfg.baRtWeight * 0.5 * Math.min(m.baRt, normalBa);
+  const baseOpen = Math.max(exitHalfBa + cfg.openBaseEdgeBp, cfg.openSigmaMult * sig);
+  const isPosCarry = carryD >= 0.15;
+  const floorGross = isPosCarry ? cfg.closeGrossFloorPosBp : cfg.closeGrossFloorNegBp;
+  const n = Math.max(1, Math.min(5, cfg.maxLayers));
+  const open: number[] = [];
+  const close: number[] = [];
+  for (let i = 0; i < n; i++) {
+    open.push(clamp(round2(Math.max(1.0, baseOpen + i * cfg.openLayerStepBp - fc.effCarryCreditBp)), -100, 1000));
+    close.push(clamp(round2(Math.max(floorGross, cfg.closeGrossTargetBp - cfg.closeLayerStepBp * i - fc.negFundingReliefBp)), -100, 1000));
+  }
+  return { open, close };
 }
 
 // ==================== 24/7 只读影子账本 & 离线统一仿真引擎 ====================
@@ -1006,6 +1410,7 @@ interface PendingOrder {
   ioRefPx: number;
   xyzLimitPx: number;
   ioLimitPx: number;
+  limitCushionBp: number;
 }
 
 interface ShadowSymbolLedger {
@@ -1015,6 +1420,8 @@ interface ShadowSymbolLedger {
   pending: PendingOrder | null;
   lastTick: LiveBookTick | null;
   lastDecision: CarryV2Decision | null;
+  lastPreHourFund: { hourAt: number; aRate: number; bRate: number } | null;
+  flatUntilMs: number;
   entries: number;
   naturalCloses: number;
   forcedCloses: number;
@@ -1038,15 +1445,19 @@ function createLedgerRunner(
   cfg: CarryV2Config,
   feeBps: number,
   delayMs: number,
+  ratesBySymbol?: ReadonlyMap<string, ReadonlyMap<number, FundingPoint>>,
 ) {
   const effectiveCfg = carryV2Config({ ...cfg, feeBps });
+  const marginMult = Math.max(1, effectiveCfg.crossVenueMarginMult);
   const list: ShadowSymbolLedger[] = symbols.map(symbol => ({
     symbol,
-    estimator: createCarryV2Estimator(symbol, effectiveCfg),
+    estimator: createCarryV2Estimator(symbol, effectiveCfg, ratesBySymbol?.get(symbol)),
     layers: [],
     pending: null,
     lastTick: null,
     lastDecision: null,
+    lastPreHourFund: null,
+    flatUntilMs: 0,
     entries: 0,
     naturalCloses: 0,
     forcedCloses: 0,
@@ -1065,13 +1476,14 @@ function createLedgerRunner(
   }));
   const bySymbol = new Map(list.map(s => [s.symbol, s]));
   let nextLayerId = 1;
+  let totalLockedMargin = 0;
   let portPeakNo = 0, portDdNo = 0, portPeakWith = 0, portDdWith = 0;
 
   function unrealizedFor(st: ShadowSymbolLedger, tick: LiveBookTick | null): number {
     if (!st.layers.length || !tick) return 0;
     let total = 0;
     for (const l of st.layers) {
-      const px = effectiveClipAndPrices(tick, l.side, false, effectiveCfg, l.clipUsd);
+      const px = effectiveClipAndPrices(tick, l.side, false, effectiveCfg, effectiveCfg.minLimitCushionBp, l.clipUsd);
       total += l.side === 'buyXyz'
         ? l.qty * ((px.xyzPx - l.xyzEntryPx) + (l.ioEntryPx - px.ioPx))
         : l.qty * ((l.xyzEntryPx - px.xyzPx) + (px.ioPx - l.ioEntryPx));
@@ -1112,9 +1524,9 @@ function createLedgerRunner(
         if (exact) {
           aRate = exact.aRate;
           bRate = exact.bRate;
-        } else if (tick?.context && tick.context.aFund !== null && tick.context.bFund !== null) {
-          aRate = tick.context.aFund;
-          bRate = tick.context.bFund;
+        } else if (st.lastPreHourFund && st.lastPreHourFund.hourAt === hourAt) {
+          aRate = st.lastPreHourFund.aRate;
+          bRate = st.lastPreHourFund.bRate;
         }
         if (aRate !== null && bRate !== null && tick) {
           const aRef = tick.context?.aOracle ?? tick.context?.aMark ?? (tick.aBid0 + tick.aAsk0) / 2;
@@ -1139,15 +1551,16 @@ function createLedgerRunner(
     ioRefPx: number,
     xyzLimitPx: number | null,
     ioLimitPx: number | null,
+    limitCushionBp: number,
     forced = false,
   ) {
-    const px = effectiveClipAndPrices(tick, side, action === 'open', effectiveCfg, clipUsd);
+    const px = effectiveClipAndPrices(tick, side, action === 'open', effectiveCfg, limitCushionBp, clipUsd);
     if (!forced && xyzLimitPx !== null && ioLimitPx !== null) {
       const xyzOk = px.xyzBuy ? px.xyzPx <= xyzLimitPx + 1e-12 : px.xyzPx >= xyzLimitPx - 1e-12;
       const ioOk = px.ioBuy ? px.ioPx <= ioLimitPx + 1e-12 : px.ioPx >= ioLimitPx - 1e-12;
       if (!xyzOk && !ioOk) return; // 双腿 IOC 零成交，不计熔断
       if (xyzOk !== ioOk) {
-        // 单腿折损：立刻平掉已成单腿并触发熔断计数
+        // 单腿折损：立刻平掉已成单腿并触发单腿熔断计数（不调用 recordFillSlippage / recordCleanFill）
         st.legAborts++;
         const qty = clipUsd / Math.max(px.xyzPx, px.ioPx);
         const legSpread = xyzOk ? Math.abs(tick.aAsk0 - tick.aBid0) : Math.abs(tick.bAsk0 - tick.bBid0);
@@ -1166,7 +1579,16 @@ function createLedgerRunner(
       }
     }
 
+    let adverseSlipBp: number | null = null;
     if (action === 'open') {
+      const symUsed = st.layers.reduce((sum, l) => sum + l.clipUsd * marginMult, 0);
+      if (
+        effectiveCfg.equityUsd > 0 &&
+        (symUsed + px.clipUsd * marginMult > effectiveCfg.equityUsd * effectiveCfg.maxSymbolMarginShare + 1e-9 ||
+          totalLockedMargin + px.clipUsd * marginMult > effectiveCfg.equityUsd * effectiveCfg.maxPortfolioMarginShare + 1e-9)
+      ) {
+        return;
+      }
       const qty = px.clipUsd / Math.max(px.xyzPx, px.ioPx);
       const xVol = qty * px.xyzPx;
       const iVol = qty * px.ioPx;
@@ -1174,6 +1596,10 @@ function createLedgerRunner(
       const feeI = iVol * feeBps / 10_000;
       const slipX = px.xyzBuy ? px.xyzPx - xyzRefPx : xyzRefPx - px.xyzPx;
       const slipI = px.ioBuy ? px.ioPx - ioRefPx : ioRefPx - px.ioPx;
+      if (!forced && xyzRefPx > 0 && ioRefPx > 0) {
+        adverseSlipBp = (slipX / xyzRefPx + slipI / ioRefPx) * 10_000;
+      }
+      totalLockedMargin += px.clipUsd * marginMult;
       st.layers.push({
         id: nextLayerId++,
         side,
@@ -1194,6 +1620,7 @@ function createLedgerRunner(
       st.ioTurnoverUsd += iVol;
     } else if (st.layers.length) {
       const layer = st.layers.pop()!;
+      totalLockedMargin = Math.max(0, totalLockedMargin - layer.clipUsd * marginMult);
       const xVol = layer.qty * px.xyzPx;
       const iVol = layer.qty * px.ioPx;
       const feeX = xVol * feeBps / 10_000;
@@ -1203,6 +1630,9 @@ function createLedgerRunner(
         : layer.qty * ((layer.xyzEntryPx - px.xyzPx) + (px.ioPx - layer.ioEntryPx));
       const slipX = px.xyzBuy ? px.xyzPx - xyzRefPx : xyzRefPx - px.xyzPx;
       const slipI = px.ioBuy ? px.ioPx - ioRefPx : ioRefPx - px.ioPx;
+      if (!forced && xyzRefPx > 0 && ioRefPx > 0) {
+        adverseSlipBp = (slipX / xyzRefPx + slipI / ioRefPx) * 10_000;
+      }
       st.grossUsd += pnl;
       st.feesUsd += feeX + feeI;
       st.ioFeesUsd += feeI;
@@ -1211,10 +1641,17 @@ function createLedgerRunner(
       st.ioTurnoverUsd += iVol;
       if (forced) st.forcedCloses++;
       else st.naturalCloses++;
+      if (!forced && st.layers.length === 0 && effectiveCfg.postFlatCooldownMs > 0) {
+        st.flatUntilMs = tick.observedAt + effectiveCfg.postFlatCooldownMs;
+      }
     }
     if (!forced) {
       st.estimator.markOrderBook(tick.aAt, tick.bAt);
-      st.estimator.recordCleanFill();
+      // #45/#46 锁定契约：先评估成交后净逆向滑点护栏，仅在未触发熔断时调用 recordCleanFill()。
+      const tripped = adverseSlipBp !== null
+        ? st.estimator.recordFillSlippage(tick.observedAt, adverseSlipBp)
+        : false;
+      if (!tripped) st.estimator.recordCleanFill();
     }
     updateDrawdowns(st);
   }
@@ -1222,10 +1659,14 @@ function createLedgerRunner(
   function onTick(tick: LiveBookTick, rateMap?: ReadonlyMap<number, FundingPoint>) {
     const st = bySymbol.get(tick.symbol);
     if (!st) return;
+    if (tick.context && tick.context.aFund !== null && tick.context.bFund !== null) {
+      const nextHour = (Math.floor(tick.observedAt / HOUR) + 1) * HOUR;
+      st.lastPreHourFund = { hourAt: nextHour, aRate: tick.context.aFund, bRate: tick.context.bFund };
+    }
     st.lastTick = tick;
     settleLayerFunding(st, tick.observedAt, tick, rateMap);
 
-    // 若有在途延迟单，先在到达帧检查成交与限价
+    // 若有在途延迟单，先在到达帧检查成交与双侧限价
     if (st.pending) {
       if (tick.observedAt > st.pending.expiresAt) {
         st.pending = null;
@@ -1234,19 +1675,24 @@ function createLedgerRunner(
         st.pending = null;
         executeFill(
           st, order.action, order.side, tick, order.clipUsd,
-          order.xyzRefPx, order.ioRefPx, order.xyzLimitPx, order.ioLimitPx, false,
+          order.xyzRefPx, order.ioRefPx, order.xyzLimitPx, order.ioLimitPx, order.limitCushionBp, false,
         );
       }
     }
 
     if (!st.pending) {
-      const dec = st.estimator.step(tick, { layers: st.layers, equityUsd: effectiveCfg.equityUsd, allowOpen: true });
+      const dec = st.estimator.step(tick, {
+        layers: st.layers,
+        equityUsd: effectiveCfg.equityUsd,
+        portfolioLockedUsd: totalLockedMargin,
+        allowOpen: tick.observedAt >= st.flatUntilMs,
+      });
       st.lastDecision = dec;
       if ((dec.action === 'open' || dec.action === 'close') && dec.side && dec.xyzRefPx !== null && dec.ioRefPx !== null) {
         if (delayMs <= 0) {
           executeFill(
             st, dec.action, dec.side, tick, dec.clipUsd,
-            dec.xyzRefPx, dec.ioRefPx, dec.xyzLimitPx, dec.ioLimitPx, false,
+            dec.xyzRefPx, dec.ioRefPx, dec.xyzLimitPx, dec.ioLimitPx, dec.limitCushionBp, false,
           );
         } else {
           st.pending = {
@@ -1260,6 +1706,7 @@ function createLedgerRunner(
             ioRefPx: dec.ioRefPx,
             xyzLimitPx: dec.xyzLimitPx ?? dec.xyzRefPx,
             ioLimitPx: dec.ioLimitPx ?? dec.ioRefPx,
+            limitCushionBp: dec.limitCushionBp,
           };
         }
       }
@@ -1275,22 +1722,21 @@ function createLedgerRunner(
     if (reason === 'l2_conflict') {
       if (symbol) bySymbol.get(symbol)?.estimator.reset(true);
       else for (const st of list) st.estimator.reset(true);
-    } else if (symbol) {
-      bySymbol.get(symbol)?.estimator.reset(false);
-    } else {
-      for (const st of list) st.estimator.reset(false);
+    } else if (!symbol || reason === 'connect' || reason === 'disconnect' || reason === 'timeout' || reason === 'closed') {
+      if (symbol) bySymbol.get(symbol)?.estimator.reset(false);
+      else for (const st of list) st.estimator.reset(false);
     }
   }
 
-  function forceCloseAll(untilMs: number, ratesBySymbol?: ReadonlyMap<string, ReadonlyMap<number, FundingPoint>>) {
+  function forceCloseAll(untilMs: number, ratesMap?: ReadonlyMap<string, ReadonlyMap<number, FundingPoint>>) {
     for (const st of list) {
       st.pending = null;
       if (!st.lastTick) continue;
-      settleLayerFunding(st, untilMs, st.lastTick, ratesBySymbol?.get(st.symbol));
+      settleLayerFunding(st, untilMs, st.lastTick, ratesMap?.get(st.symbol));
       while (st.layers.length) {
         const l = st.layers[st.layers.length - 1];
-        const px = effectiveClipAndPrices(st.lastTick, l.side, false, effectiveCfg, l.clipUsd);
-        executeFill(st, 'close', l.side, st.lastTick, l.clipUsd, px.xyzBboPx, px.ioBboPx, null, null, true);
+        const px = effectiveClipAndPrices(st.lastTick, l.side, false, effectiveCfg, effectiveCfg.urgentLimitCushionBp, l.clipUsd);
+        executeFill(st, 'close', l.side, st.lastTick, l.clipUsd, px.xyzBboPx, px.ioBboPx, null, null, effectiveCfg.urgentLimitCushionBp, true);
       }
     }
   }
@@ -1515,10 +1961,13 @@ function createLedgerRunner(
     portDdNo = plan.portDdNo;
     portPeakWith = plan.portPeakWith;
     portDdWith = plan.portDdWith;
+    totalLockedMargin = 0;
     for (const st of list) {
       st.estimator.reset(true);
       st.layers = [];
       st.pending = null;
+      st.lastPreHourFund = null;
+      st.flatUntilMs = 0;
       st.entries = st.naturalCloses = st.forcedCloses = st.legAborts = 0;
       st.grossUsd = st.feesUsd = st.ioFeesUsd = st.fundingUsd = st.execSlipUsd = 0;
       st.turnoverUsd = st.ioTurnoverUsd = 0;
@@ -1527,6 +1976,7 @@ function createLedgerRunner(
     for (const row of plan.rows) {
       row.st.estimator.importState(row.est);
       row.st.layers = row.layers;
+      for (const l of row.layers) totalLockedMargin += l.clipUsd * marginMult;
       [
         row.st.entries, row.st.naturalCloses, row.st.forcedCloses, row.st.legAborts,
         row.st.grossUsd, row.st.feesUsd, row.st.ioFeesUsd, row.st.fundingUsd, row.st.execSlipUsd,
@@ -1597,6 +2047,7 @@ export function createCarryV2Shadow(symbols: readonly string[] = EXPAND_SYMBOLS,
     return {
       schema: 1,
       policy: 'carry-v2',
+      algoVersion: CARRY_ALGO_VERSION,
       at: nowMs,
       startedAt,
       restarts,
@@ -1624,6 +2075,7 @@ export function createCarryV2Shadow(symbols: readonly string[] = EXPAND_SYMBOLS,
     return {
       schema: 1 as const,
       policy: 'carry-v2' as const,
+      algoVersion: CARRY_ALGO_VERSION,
       at: full.at,
       startedAt: full.startedAt,
       restarts: full.restarts,
@@ -1648,13 +2100,13 @@ export function createCarryV2Shadow(symbols: readonly string[] = EXPAND_SYMBOLS,
 
   function exportState(): string {
     const payload = JSON.stringify({
-      schema: 1, policy: 'carry-v2', startedAt, restarts, gapMs, ticks, lastContextAt,
+      schema: 1, policy: 'carry-v2', algoVersion: CARRY_ALGO_VERSION, startedAt, restarts, gapMs, ticks, lastContextAt,
       conservative: conservative.exportState(),
       ideal: ideal.exportState(),
     });
     if (Buffer.byteLength(payload) > 16 * 1024) {
       return JSON.stringify({
-        schema: 1, policy: 'carry-v2', startedAt, restarts, gapMs, ticks, lastContextAt,
+        schema: 1, policy: 'carry-v2', algoVersion: CARRY_ALGO_VERSION, startedAt, restarts, gapMs, ticks, lastContextAt,
         conservative: conservative.exportState(),
       });
     }
@@ -1666,7 +2118,8 @@ export function createCarryV2Shadow(symbols: readonly string[] = EXPAND_SYMBOLS,
       const parsed = JSON.parse(raw) as unknown;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
       const o = parsed as Record<string, unknown>;
-      if (o.schema !== 1 || o.policy !== 'carry-v2') return false;
+      // 升级拒绝旧 carry-v2 影子快照（缺 algoVersion），避免旧 5 层账本污染 carry-v3.5 影子指标。
+      if (o.schema !== 1 || o.policy !== 'carry-v2' || o.algoVersion !== CARRY_ALGO_VERSION) return false;
       if (typeof o.startedAt !== 'number' || !timestamp(o.startedAt) || o.startedAt <= 0) return false;
       if (!safeIntIn(o.restarts, 0, 1e12) || !safeIntIn(o.gapMs, 0, 1e15) || !safeIntIn(o.ticks, 0, 1e15)) return false;
       if (o.lastContextAt !== null && !(typeof o.lastContextAt === 'number' && timestamp(o.lastContextAt) && o.lastContextAt > 0)) {
@@ -1741,7 +2194,6 @@ export function simulateCarryV2(input: CarryV2SimInput): CarryV2SimResult {
   const cfg = carryV2Config(input.config);
   const feeBps = input.feeBps ?? cfg.feeBps;
   const delayMs = input.delayMs ?? 150;
-  const runner = createLedgerRunner(input.name ?? 'carry-v2', input.symbols, cfg, feeBps, delayMs);
 
   const ratesBySymbol = new Map<string, Map<number, FundingPoint>>();
   const sortedRatesBySymbol = new Map<string, readonly FundingPoint[]>();
@@ -1756,6 +2208,7 @@ export function simulateCarryV2(input: CarryV2SimInput): CarryV2SimResult {
       sortedRatesBySymbol.set(sym, sorted);
     }
   }
+  const runner = createLedgerRunner(input.name ?? 'carry-v2', input.symbols, cfg, feeBps, delayMs, ratesBySymbol);
   const rateCursor = new Map<string, number>();
 
   function latestKnownFunding(sym: string, at: number): FundingPoint | null {
@@ -1802,6 +2255,15 @@ export function simulateCarryV2(input: CarryV2SimInput): CarryV2SimResult {
             aIsolated: null, bIsolated: null, aGrowth: null, bGrowth: null,
           };
         }
+      } else if (tick.context.aFund === null || tick.context.bFund === null) {
+        const known = latestKnownFunding(tick.symbol, tick.observedAt);
+        if (known) {
+          tick.context = {
+            ...tick.context,
+            aFund: tick.context.aFund ?? known.aRate,
+            bFund: tick.context.bFund ?? known.bRate,
+          };
+        }
       }
       runner.onTick(tick, ratesBySymbol.get(tick.symbol));
     }
@@ -1824,6 +2286,7 @@ export function simulateCarryV2(input: CarryV2SimInput): CarryV2SimResult {
 
   return {
     policy: 'carry-v2',
+    algoVersion: CARRY_ALGO_VERSION,
     config: carryV2Config({ ...cfg, feeBps }),
     feeBps,
     delayMs,

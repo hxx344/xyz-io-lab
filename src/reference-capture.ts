@@ -807,7 +807,7 @@ function drawShadow(s){
   panel.className='panel';
   const c=s.conservative,id=s.ideal;
   put('shadowMeta','帧数 '+n(s.ticks)+' · 重启 '+n(s.restarts)+' · 距整点 '+(s.minsToSettle==null?'—':n(s.minsToSettle,1)+' 分钟'));
-  put('shadowTiming','保守 0.864bp/150ms vs 理想 0.8208bp/0ms'+(s.contextAt?' · 资金费更新 '+time(s.contextAt):' · 资金费待同步'));
+  put('shadowTiming',(s.algoVersion?'算法 '+s.algoVersion+' · ':'')+'保守 0.864bp/150ms vs 理想 0.8208bp/0ms'+(s.contextAt?' · 资金费更新 '+time(s.contextAt):' · 资金费待同步'));
   put('shadowConsMtm',n(c?.mtmWithRebateUsd,4));el('shadowConsMtm').className=c?.mtmWithRebateUsd>0?'pos':c?.mtmWithRebateUsd<0?'neg':'';
   put('shadowConsCash',n(c?.cashNetUsd,4));el('shadowConsCash').className=c?.cashNetUsd>0?'pos':c?.cashNetUsd<0?'neg':'';
   put('shadowRebate',n(c?.expectedRebateUsd,4));

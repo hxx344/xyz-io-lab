@@ -77,12 +77,85 @@ export interface LiveBookTick {
 }
 
 export type CarryV2Side = 'buyXyz' | 'sellXyz';
+export type CarryAlgoVersion = 'carry-v3.5';
 
 export interface CarryV2Config {
+  // carry-v3.5 连续时间无偏因果估计器
   ewmaHalfLifeMin: number;
+  minSigmaBp: number;
   warmupSamples: number;
   warmupMs: number;
   resetGapMs: number;
+  syncSkewMs: number;
+  // carry-v3.5 纯因果微结构准入
+  maxBaBOpenBp: number;
+  maxBaRtOpenBp: number;
+  maxSpreadSpikeMult: number;
+  maxSlip1kBp: number;
+  maxClipWalkBp: number;
+  // carry-v3.5 入场与整点/负套息保护
+  openBaseEdgeBp: number;
+  baRtWeight: number;
+  openSigmaMult: number;
+  openLayerStepBp: number;
+  preHourNoOpenMin: number;
+  noStackNegCarryBph: number;
+  causalCarryCredit: boolean;
+  carryPersistHours: number;
+  carryPersistMinBph: number;
+  carryPersistMult: number;
+  carryMaxCreditBp: number;
+  negFundingGuardMin: number;
+  negFundingMinBph: number;
+  negFundingReliefMaxBp: number;
+  // carry-v3.5 确认、节流与 Fix-02 动态 IOC 限价带宽
+  openConfirmFrames: number;
+  openMinConfirmMs: number;
+  closeConfirmFrames: number;
+  closeMinConfirmMs: number;
+  maxConfirmGapMs: number;
+  maxConfirmMidMoveBp: number;
+  minActionIntervalMs: number;
+  postFlatCooldownMs: number;
+  minLimitCushionBp: number;
+  maxLimitCushionBp: number;
+  limitBaMult: number;
+  urgentLimitCushionBp: number;
+  // carry-v3.5 平仓目标、衰减、老化与 MTM 硬止损
+  closeGrossTargetBp: number;
+  closeLayerStepBp: number;
+  decayPosBph: number;
+  decayNegBph: number;
+  closeGrossFloorPosBp: number;
+  closeGrossFloorNegBp: number;
+  maxHoldPosHours: number;
+  maxHoldNegHours: number;
+  stopLossMtmBp: number;
+  stopMinAgeHours: number;
+  stopCooldownMs: number;
+  // 仓位、2× 跨所保证金、费率、熔断、滑点保护与逐仓强平守卫
+  maxLayers: number;
+  maxSymbolMarginShare: number;
+  maxPortfolioMarginShare: number;
+  crossVenueMarginMult: number;
+  bboDepthFraction: number;
+  feeBps: number;
+  ioRebateRatio: number;
+  ioSelfRebateRatio: number;
+  ioReferralRebateRatio: number;
+  cbWindowMs: number;
+  cbThreshold: number;
+  cbCooldownMs: readonly [number, number, number];
+  maxSingleFillSlipBp: number;
+  maxRollingFillSlipBp: number;
+  slipWindowFills: number;
+  liqGuardPct: number;
+  liqReducePct: number;
+  clipMinUsd: number;
+  clipMaxUsd: number;
+  equityUsd: number;
+  // 向后兼容字段（供既有调用、消融开关与 Phase A 过渡编译保留）
+  fundingCushionEnabled: boolean;
   carryHours: number;
   carryMaxBp: number;
   m0Bp: number;
@@ -91,8 +164,6 @@ export interface CarryV2Config {
   t0Bp: number;
   t0PosCarrySigmaMult: number;
   tLayerStepBp: number;
-  decayPosBph: number;
-  decayNegBph: number;
   floorPosBp: number;
   floorNegBp: number;
   confirmFrames: number;
@@ -100,32 +171,15 @@ export interface CarryV2Config {
   skewThresholdMs: number;
   skewConfirmMs: number;
   fastConfirmExcessBp: number;
-  fundingCushionEnabled: boolean;
   fundingWindowStartMin: number;
   fundingWindowFullMin: number;
   holdFundingWindowMin: number;
   fundingCushionMaxBp: number;
   holdFundingMinCarryBph: number;
-  negFundingReliefMaxBp: number;
-  maxLayers: number;
-  maxSymbolMarginShare: number;
-  bboDepthFraction: number;
   maxIoSlip1kBp: number;
   cashFloorBp: number;
   xyzLimitCushionBp: number;
   ioLimitCushionBp: number;
-  feeBps: number;
-  ioRebateRatio: number;
-  ioSelfRebateRatio: number;
-  ioReferralRebateRatio: number;
-  cbWindowMs: number;
-  cbThreshold: number;
-  cbCooldownMs: readonly [number, number, number];
-  liqGuardPct: number;
-  liqReducePct: number;
-  clipMinUsd: number;
-  clipMaxUsd: number;
-  equityUsd: number;
 }
 
 export interface CarryV2Layer {
@@ -142,6 +196,7 @@ export interface CarryV2Layer {
 }
 
 export interface CarryV2EstimatorSnapshot {
+  algoVersion: CarryAlgoVersion;
   symbol: string;
   warmed: boolean;
   samples: number;
@@ -152,8 +207,9 @@ export interface CarryV2EstimatorSnapshot {
   sigmaBp: number;
   basisBp: number | null;
   baRtBp: number | null;
+  ewmaBaRtBp: number | null;
   carryBuyBph: number;
-  confirmKind: 'open' | 'close' | null;
+  confirmKind: 'open' | 'close' | 'stop' | null;
   confirmSide: CarryV2Side | null;
   confirmCount: number;
   confirmSinceAt: number | null;
@@ -164,10 +220,13 @@ export interface CarryV2EstimatorSnapshot {
 export interface CarryV2Decision {
   action: 'hold' | 'open' | 'close';
   reason:
-    | 'invalid' | 'warming' | 'refresh_wait' | 'circuit' | 'liqguard'
-    | 'slip1k_guard' | 'margin_cap' | 'max_layers' | 'below_threshold'
-    | 'structural_gate' | 'cash_floor' | 'holding_for_funding' | 'confirming'
-    | 'open_confirmed' | 'close_confirmed';
+    | 'invalid' | 'warming' | 'refresh_wait' | 'action_interval' | 'skew_skip'
+    | 'cooldown' | 'circuit' | 'liqguard'
+    | 'baB_guard' | 'baRt_guard' | 'spread_spike' | 'slip1k_guard' | 'margin_cap' | 'max_layers'
+    | 'below_threshold' | 'structural_gate' | 'cash_floor' | 'holding_for_funding'
+    | 'confirming' | 'confirming_open' | 'confirming_close' | 'confirming_stop' | 'confirming_time_stop'
+    | 'open_confirmed' | 'close_confirmed' | 'mtm_stop' | 'time_stop';
+  urgent?: boolean;
   side: CarryV2Side | null;
   layerIndex: number;
   clipUsd: number;
@@ -175,6 +234,7 @@ export interface CarryV2Decision {
   ioRefPx: number | null;
   xyzLimitPx: number | null;
   ioLimitPx: number | null;
+  limitCushionBp: number;
   basisBp: number | null;
   fairBasisBp: number | null;
   sigmaBp: number;
@@ -272,6 +332,7 @@ export interface CarryV2LedgerView {
 export interface CarryV2ShadowView {
   schema: 1;
   policy: 'carry-v2';
+  algoVersion: CarryAlgoVersion;
   at: number;
   startedAt: number;
   restarts: number;
@@ -295,6 +356,7 @@ export interface CarryV2SimInput {
 
 export interface CarryV2SimResult {
   policy: 'carry-v2';
+  algoVersion: CarryAlgoVersion;
   config: CarryV2Config;
   feeBps: number;
   delayMs: number;

@@ -1174,7 +1174,7 @@ export function runStrategyReplay(
           symbols,
           rows: options.rows,
           fundingBySymbol: mergedFunding,
-          config: { ...baseCfg, fundingCushionEnabled: true, confirmFrames: 3, fastConfirmExcessBp: 1e9 },
+          config: { ...baseCfg, fundingCushionEnabled: true, openConfirmFrames: 3, confirmFrames: 3 },
           feeBps,
           delayMs,
           forceCloseAtEnd: options.forceCloseAtEnd,
@@ -1366,7 +1366,7 @@ export function formatReplayReport(report: StrategyReplayReport): string {
   lines.push(renderTable(mainHeaders, mainRows, mainAlign));
   lines.push('');
 
-  lines.push('--- 2. 资费安全垫 & 临近整点留仓消融（fundingCushionEnabled: ON vs OFF） ---');
+  lines.push('--- 2. 负套息提前离场 & 整点前静默保护消融（fundingCushionEnabled: ON vs OFF，算法 carry-v3.5） ---');
   const ablHeaders = [
     'Fee(bp)', 'Delay(ms)', 'ON Entries', 'OFF Entries',
     'ON Fund($)', 'OFF Fund($)', 'ΔFund($)',
@@ -1576,7 +1576,7 @@ export async function runArchiveReplayCli(argv: readonly string[], fetcher: type
       clipUsd: args.clipUsd,
       equityUsd: args.equityUsd,
       includeConfirm3Check: args.withConfirm3,
-      ...(args.confirmFrames !== undefined && { carryV2Config: { confirmFrames: args.confirmFrames } }),
+      ...(args.confirmFrames !== undefined && { carryV2Config: { openConfirmFrames: args.confirmFrames, confirmFrames: args.confirmFrames } }),
     },
     { archiveDir, fundingSource, sampleFundingPoints: samplePoints, externalFundingPoints: externalPoints },
   );

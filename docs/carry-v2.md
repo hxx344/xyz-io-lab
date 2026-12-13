@@ -48,9 +48,23 @@
    - 损坏的 `shadow-v1.json` 启动时静默忽略并以空账本重启，不写入分片目录之外。
 3. **版本回滚**：若 `r18` 在服务器实跑中出现非预期回归，只需以 `r17` 的 9 个 `src/` 文件按单调递增版本号重新签名发布 **`r19`**（因自动更新器拒绝降级版本号），无需停机或手工干预服务器，历史分片与 `progress-v1.json` 全部向前兼容。
 
-## 4. 验证清单
+## 4. 算法迭代升级：`carry-v3.5`（保持线协议 `policy = 'carry-v2'` 兼容）
+
+为解决旧版 `carry-v2`（240m 慢锚、5 层死扛、8h 虚账套息抵扣、`5/6bp` 窄限价触发单腿中止与缺乏止损/老化机制）在连续实盘中的僵尸仓与回撤风险，引擎唯一真相源 `src/reference-replay.ts` 升级至 **`algoVersion = 'carry-v3.5'`**，同时严守既有线协议与平台白名单零破坏：
+
+1. **核心策略变更（冻结参数，三端同源）**：
+   - **连续时间无偏因果估计器**：半衰期由 `240 min` 收紧至 **`60 min`**（`fairNum/fairDen`、`madNum/madDen`、`baNum/baDen`，`minSigmaBp = 0.8`，预热 `30` 同步样本且跨 `3 min`），仅在双腿同步帧（`skewMs <= 750 ms`）更新，异步帧跳过且不清零确认计数。
+   - **纯因果微结构准入（无标的硬编码黑名单）**：开仓限制 `baB <= 6.0 bp`、`baRt <= 10.0 bp`、`baRt <= 2.0 × normalBa`、双腿 `slip1k <= 4.5 bp`、`walk <= 2.0 bp`、双腿顶档可吃量 `0.42 × min(xyzBboUsd, ioBboUsd) >= clipMinUsd`。
+   - **反 Lead-Lag 确认与入场门槛**：彻底废除 1 帧 `fastConfirm`，开仓强制 `openConfirmFrames = 2` 且跨 `>= 500 ms`（严格要求 `advanced` 新源时间帧推进，重复帧不计数；确认期内中价跳动 `> 8 bp` 重置）；门槛 `max(exitHalfBa + 2.4, 1.2 * sigma) + count * 1.0`，叠加整点前 `6 min` 静默保护（`effCarry >= 1.0 bp/h` 例外）与负套息（`< -0.15 bp/h`）禁止加层。
+   - **高纯现金平仓与完备风控**：彻底废除 8h 虚账套息抵扣与 `holding_for_funding`；首层平仓毛利+已结资费目标 **`4.8 bp`**（覆盖 `3.456 bp` 纯现金往返费），按正/负套息差异化衰减（`0.30 / 0.70 bp/h`，底线 `1.2 / 0.2 bp`），保留末 `15 min` 负套息提前让利（上限 `2.0 bp`）；新增确认制 **MTM 硬止损**（`-15 bp`，观察期 `>= 0.15 h`，3 帧/`2000 ms` 确认，止损后同向冷却 `5 min`）与 **库存老化退场**（正套息 `8 h` / 中性负套息 `4 h`，2 帧/`250 ms` 确认）；单标最多 `3` 层、`2×` 跨所保证金单标 `<= 30%` / 全组合 `<= 90%`。
+   - **`Fix-02` 动态 IOC 限价带宽与成交后逆向滑点保护**：统一由 `carryV2DynamicLimitBps()` 输出常规 `11–18 bp`（`clamp(max(11, baRt + 2.5), 11, 18)`）、紧急态（`liqguard`/`mtm_stop`/`time_stop`）`20 bp`，消除平行跳价导致的单腿中止；成交后以 `totalAdverseSlipBp = xyzSlipBp + ioSlipBp`（平行跳价正负抵消为 `0 bp`）喂入 `recordFillSlippage()`，单笔 `> 10 bp` 或滚动 3 笔均值 `> 6 bp` 触发三级熔断（`30s → 120s → 300s`，映射既有 `'circuit'`），`recordCleanFill()` 仅重置 `cbStage = 0` 不清空滑窗。
+2. **协议与持久化兼容**：
+   - `18744/v1/progress` 冻结零改动；`18745/v1/ladder` 保持 `rolling.policy = 'carry-v2'` 与既有白名单键/原因；`/v1/shadow`、`shadow-v1.json`、`state.json` 标注 `algoVersion: 'carry-v3.5'`；
+   - `shadow-v1.json` 升级拒绝旧无 `algoVersion` 快照以防混账，11 品种×3 层满载双账本序列化 `< 10 KiB`（远低于 `16 KiB` 上限）；`state.json` 的 `CarryV2EstimatorPersisted` 新增字段全部可选，向前/向后双向兼容升级与回滚。
+
+## 5. 验证清单
 
 - `npm run check` & `npm run build`
 - `node src/reference-lab.ts --self-test`
-- `node --test test/carry-v2.test.ts test/stream.test.ts test/replay.test.ts test/monitor.test.ts test/capture.test.ts test/progress.test.ts test/update.test.ts test/spool.test.ts`
+- `node --test test/carry-v2.test.ts test/strategy-replay.test.ts test/stream.test.ts test/replay.test.ts test/monitor.test.ts test/capture.test.ts test/progress.test.ts test/update.test.ts test/spool.test.ts`
 - 检查 9 个 `src/reference-*.ts` 文件全部 `<= 256 KiB` 且无私钥/下单代码引用。

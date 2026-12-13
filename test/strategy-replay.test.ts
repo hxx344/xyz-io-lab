@@ -323,43 +323,29 @@ test('P1 #7 回归：extractFundingFromSamples 严禁采集整点后下一小时
   assert.deepEqual(mergedOfficialWins.NVDA, [{ at: settleHour, aRate: 0, bRate: 0.0005 }]);
 });
 
-test('资费安全垫与跨整点留仓消融（ON vs OFF）：正套息临近整点留仓多收整点资费', () => {
+test('carry-v3.5 正套息达标即止盈（废除 holding_for_funding）且整点前 6m 静默保护拦截低套息新开', () => {
   const nextHour = BASE_HOUR + HOUR;
   const rows: ReplayRow[] = [];
   const aFund = 0.0000;
   const bFund = 0.0004; // buyXyz 正套息 +4.0 bp/h
 
-  // 1. 预热期：nextHour - 35min ~ nextHour - 28min，稳定基差 6bp，低噪声（sigma ≈ 1.0bp）
+  // 1. 预热期：nextHour - 35min ~ nextHour - 28min
   pushWarmup(rows, nextHour - 35 * MIN, 7 * MIN, {
     symbol: 'SOXL', baseBasisBp: 6, noiseBp: 0.4, aFund, bFund,
   });
 
-  // 2. 在 nextHour - 27min（距整点 27min，尚未进入 25min 安全垫窗口）构造强开仓信号（ON 与 OFF 同步开仓 1 层）
-  //    execOpen ≈ 13 - 1 = 12.0 bp
+  // 2. 在 nextHour - 27min 开仓 1 层（execOpen ≈ 12bp）
   let t = nextHour - 27 * MIN;
   for (let i = 0; i < 4; i++, t += 1_000) {
     rows.push(makeSampleRow(t, { symbol: 'SOXL', basisBp: 13.0, aFund, bFund }));
   }
-  // 维持中间基差直到 nextHour - 12min（edgeNet < 0，不触发早平）
   for (let m = nextHour - 25 * MIN; m <= nextHour - 12 * MIN; m += 60_000) {
     rows.push(makeSampleRow(m, { symbol: 'SOXL', basisBp: 11.5, aFund, bFund }));
   }
 
-  // 3. 在 nextHour - 10min（距整点 10min <= holdFundingWindowMin=15min）：
-  //    基差回落到 7.2bp（devBp ≈ +1.2bp < statBranch 1.5bp，平仓后不会二次重开）：
-  //    execClose ≈ -8.2bp => edgeNet ≈ 12.0 - 8.2 - 1.21 = +2.59bp
-  //    OFF 目标 baseCloseTarget ≈ 1.98bp -> 立即平仓离场（收 0 资金费）
-  //    ON  目标 effCloseTarget = 1.98 + 4.0 = 5.98bp -> 进入 holding_for_funding 留仓吃整点资费！
-  for (let i = 0; i < 6; i++) {
-    rows.push(makeSampleRow(nextHour - 10 * MIN + i * 1_000, { symbol: 'SOXL', basisBp: 7.2, aFund, bFund }));
-  }
-
-  // 4. 维持到跨过整点 nextHour（ON 收到 +4bp = +$0.04 整点资金费），整点后 1min（imminentFundingBp=0）正常自然平仓
-  for (let m = nextHour - 9 * MIN; m <= nextHour; m += 60_000) {
-    rows.push(makeSampleRow(m, { symbol: 'SOXL', basisBp: 7.2, aFund, bFund }));
-  }
-  for (let i = 0; i < 5; i++) {
-    rows.push(makeSampleRow(nextHour + 1 * MIN + i * 1_000, { symbol: 'SOXL', basisBp: 7.2, aFund, bFund }));
+  // 3. 在 nextHour - 10min 基差回落至 6.5bp：grossNow ≈ 5.5bp >= 4.8bp，carry-v3.5 立即止盈（不再 holding_for_funding）
+  for (let i = 0; i < 4; i++) {
+    rows.push(makeSampleRow(nextHour - 10 * MIN + i * 1_000, { symbol: 'SOXL', basisBp: 6.5, aFund, bFund }));
   }
 
   const fundingBySymbol: Record<string, FundingPoint[]> = {
@@ -380,70 +366,43 @@ test('资费安全垫与跨整点留仓消融（ON vs OFF）：正套息临近�
   });
 
   const abl = report.fundingCushionAblation[0];
-  assert.equal(abl.on.entries, 1, 'ON 应正常开仓 1 笔');
-  assert.equal(abl.off.entries, 1, 'OFF 应同步开仓 1 笔');
-  assert.equal(abl.on.naturalCloses, 1, 'ON 跨整点后应自然平仓');
-  assert.equal(abl.off.naturalCloses, 1, 'OFF 整点前提前平仓');
-  assert.equal(abl.off.fundingUsd, 0, 'OFF 在整点前提前离场，错失整点资金费');
-  assert.ok(abl.on.fundingUsd > 0.03, `ON 应留仓吃满 +4bp 正资金费，实际 ${abl.on.fundingUsd}`);
-  assert.ok(abl.deltaFundingUsd > 0.03, `ON 相对 OFF 资费增量应 > +$0.03，实际 ${abl.deltaFundingUsd}`);
-  assert.ok(abl.deltaNetWithRebateUsd > 0.03, `ON 含返佣净利应显著高于 OFF，Δ=${abl.deltaNetWithRebateUsd}`);
-  assert.ok(abl.deltaCashNetUsd > 0.03, `ON 纯现金净利也应显著高于 OFF，Δ=${abl.deltaCashNetUsd}`);
+  assert.equal(abl.on.entries, 1);
+  assert.equal(abl.on.naturalCloses, 1);
+  assert.equal(abl.on.fundingUsd, 0, 'carry-v3.5 达标即平仓，绝不因 holding_for_funding 延后平仓');
+  assert.ok(abl.on.cashNetUsd > 0, '高纯现金目标 4.8bp 覆盖 3.456bp 纯现金费用并留正现金净利');
 });
 
-test('资费安全垫消融（ON vs OFF）：25->15min 临近整点正套息开仓安全垫提升捕捉效率', () => {
+test('整点前 6m 静默保护消融（ON vs OFF）：低套息整点前拦截新开、高套息>=1bp/h 正常放行', () => {
   const nextHour = BASE_HOUR + HOUR;
   const rows: ReplayRow[] = [];
-  const aFund = 0.0000;
-  const bFund = 0.0004; // buyXyz 正套息 +4.0 bp/h（ON 在 <=15min 时 settleCushionBp=+4.0bp > kappaBp=+3.0bp）
-
-  // 预热至 nextHour - 12min（进入满额 15min 安全垫窗口），fairBasisBp ≈ 5.0bp, sigma = 1.0bp（噪声 ±0.35bp 均不触发）
-  pushWarmup(rows, nextHour - 20 * MIN, 8 * MIN, {
-    symbol: 'EWY', baseBasisBp: 5.0, noiseBp: 0.35, aFund, bFund,
+  // 零套息场景
+  pushWarmup(rows, nextHour - 12 * MIN, 7 * MIN, {
+    symbol: 'EWY', baseBasisBp: 2.0, noiseBp: 0.35, aFund: 0, bFund: 0,
   });
-
-  // 在 nextHour - 10min 出现中等正偏离 basis = 6.1bp（devBp ≈ +1.1bp）：
-  // OFF: statBranch = 1.5 * 1.0 = 1.5bp -> devBp=1.1 < 1.5 被挡住（0 入场）
-  // ON : statBranch = max(0.5*1.0, 1.5 - 4.0) = 0.5bp, costBranch = 0.06bp, cashMargin ≈ +0.59 >= -0.5 -> 成功开仓并跨整点收资费！
+  // 在 nextHour - 4min（距整点 4m <= preHourNoOpenMin=6m）出现强偏离 +12bp
   for (let i = 0; i < 4; i++) {
-    rows.push(makeSampleRow(nextHour - 10 * MIN + i * 1_000, { symbol: 'EWY', basisBp: 6.1, aFund, bFund }));
+    rows.push(makeSampleRow(nextHour - 4 * MIN + i * 1_000, { symbol: 'EWY', basisBp: 12.0, aFund: 0, bFund: 0 }));
   }
-  for (let m = nextHour - 8 * MIN; m <= nextHour; m += 60_000) {
-    rows.push(makeSampleRow(m, { symbol: 'EWY', basisBp: 6.1, aFund, bFund }));
-  }
-  // 整点后 2min 温和回归至 4.0bp 自然平仓
-  for (let i = 0; i < 5; i++) {
-    rows.push(makeSampleRow(nextHour + 2 * MIN + i * 1_000, { symbol: 'EWY', basisBp: 4.0, aFund, bFund }));
+  for (let i = 0; i < 4; i++) {
+    rows.push(makeSampleRow(nextHour - 2 * MIN + i * 1_000, { symbol: 'EWY', basisBp: 2.0, aFund: 0, bFund: 0 }));
   }
 
-  const fundingBySymbol: Record<string, FundingPoint[]> = {
-    EWY: [
-      { at: BASE_HOUR, aRate: aFund, bRate: bFund },
-      { at: nextHour, aRate: aFund, bRate: bFund },
-    ],
-  };
   const report = runStrategyReplay({
     symbols: ['EWY'],
     rows,
-    fundingBySymbol,
     feeTiers: [0.864],
     delaysMs: [0],
     clipUsd: 100,
     carryV2Config: { maxLayers: 1 },
   });
   const abl = report.fundingCushionAblation[0];
-  assert.equal(abl.off.entries, 0, 'OFF 无安全垫时中等偏离被统计门槛挡住');
-  assert.equal(abl.on.entries, 1, 'ON 借助 25->15min 资费安全垫成功捕捉高套息机会');
-  assert.equal(abl.on.naturalCloses, 1);
-  assert.ok(abl.on.fundingUsd > 0.03);
-  assert.ok(abl.on.netWithRebateUsd > 0.02);
-  assert.ok(abl.deltaNetWithRebateUsd > 0.02);
+  assert.equal(abl.on.entries, 0, 'ON 启用整点前 6m 静默保护，低套息禁止新开');
+  assert.equal(abl.off.entries, 1, 'OFF 关闭整点前保护后放行开仓');
 });
 
-test('资费安全垫消融（ON vs OFF）：负套息临近整点放宽平仓门槛，提前逃顶免扣大额负资金费', () => {
+test('负套息保护消融（ON vs OFF）：负套息临近整点放宽平仓门槛，提前离场免扣大额负资金费', () => {
   const nextHour = BASE_HOUR + HOUR;
   const rows: ReplayRow[] = [];
-  // 开仓时先给零套息，使 ON/OFF 在 nextHour - 27min 同步开多 xyz / 空 io；随后资金费翻为 -3.5 bp/h 强负套息
   pushWarmup(rows, nextHour - 35 * MIN, 7 * MIN, {
     symbol: 'NBIS', baseBasisBp: 2, noiseBp: 0.4, aFund: 0, bFund: 0,
   });
@@ -460,15 +419,14 @@ test('资费安全垫消融（ON vs OFF）：负套息临近整点放宽平仓�
     rows.push(makeSampleRow(m, { symbol: 'NBIS', basisBp: 9.5, aFund: negA, bFund: negB }));
   }
 
-  // 在 nextHour - 8min（距整点 8min <= 15min），价差回落到 basis=7.8bp：
-  // 此时 edgeNet ≈ +1.0bp：低于常规 baseCloseTarget(~1.89bp)，但高于放宽后的 effCloseTarget = baseCloseTarget - 2.0bp！
+  // 在 nextHour - 8min（距整点 8min <= 15min），价差回落到 basis=6.8bp：
+  // grossNow ≈ 11 - 6.8 - 1.0 = +3.2bp：低于常规 tgtGross(~4.58bp)，但高于让利 2.0bp 后的 tgtGross(~2.58bp)！
   for (let i = 0; i < 6; i++) {
-    rows.push(makeSampleRow(nextHour - 8 * MIN + i * 1_000, { symbol: 'NBIS', basisBp: 7.8, aFund: negA, bFund: negB }));
+    rows.push(makeSampleRow(nextHour - 8 * MIN + i * 1_000, { symbol: 'NBIS', basisBp: 6.8, aFund: negA, bFund: negB }));
   }
-  // 整点时维持 7.8bp，整点后 2min 彻底回归到 2bp 让 OFF 也平仓
-  rows.push(makeSampleRow(nextHour, { symbol: 'NBIS', basisBp: 7.8, aFund: negA, bFund: negB }));
+  rows.push(makeSampleRow(nextHour, { symbol: 'NBIS', basisBp: 6.8, aFund: negA, bFund: negB }));
   for (let i = 0; i < 5; i++) {
-    rows.push(makeSampleRow(nextHour + 2 * MIN + i * 1_000, { symbol: 'NBIS', basisBp: 4.0, aFund: negA, bFund: negB }));
+    rows.push(makeSampleRow(nextHour + 2 * MIN + i * 1_000, { symbol: 'NBIS', basisBp: 3.0, aFund: negA, bFund: negB }));
   }
 
   const fundingBySymbol: Record<string, FundingPoint[]> = {
@@ -535,7 +493,7 @@ test('风控不饿死正常信号 & 结构单边基差破局（carry-v2 破解 r
   // 验证表格格式化包含所有关键章节
   const rendered = formatReplayReport(report);
   assert.ok(rendered.includes('主对标矩阵'));
-  assert.ok(rendered.includes('资费安全垫'));
+  assert.ok(rendered.includes('负套息提前离场'));
   assert.ok(rendered.includes('分品种对比'));
   assert.ok(rendered.includes('参考地址'));
 });
