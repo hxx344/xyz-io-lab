@@ -385,15 +385,17 @@ wait_for '"layers":3'
 [[ $answer == *'"side":"sellXyz"'* && $answer == *'"xyzQty":-0.27'* && $answer == *'"ioQty":0.27'* ]]
 # 5a) 持仓期间存在 /etc/xyz-io-ladder/flatten -> 拒绝带仓切换
 sudo touch "$conf/flatten"
-if sudo bash dist/mock20.sh --upgrade-v2 2>/dev/null; then exit 1; fi
+if out5a=$(sudo bash dist/mock20.sh --upgrade-v2 2>&1); then exit 1; fi
+grep -Fq 'FLATTEN_IN_PROGRESS' <<<"$out5a"
 [[ ! -e $conf/paused && ! -e $app.r20 ]]
 sudo rm -- "$conf/flatten"
 wait_for '"state":"holding"'
-# 5b) 持仓期间 WAL 非空 -> 拒绝带仓切换
+# 5b) 持仓期间 WAL 非空 -> 拒绝带仓切换（先删旧文件再以 0400 建新 inode，避免运行中服务旧 walFd 1s 刷盘误截断测试夹具）
 sudo systemd-run --quiet --wait --collect -p User=xyz-io-ladder -p Group=xyz-io-ladder \
   -p StateDirectory=xyz-io-ladder -p StateDirectoryMode=0700 -p WorkingDirectory=/var/lib/xyz-io-ladder \
-  /bin/sh -c 'printf "pending\n" > intent.wal'
-if sudo bash dist/mock20.sh --upgrade-v2 2>/dev/null; then exit 1; fi
+  /bin/sh -c 'rm -f intent.wal && printf "pending\n" > intent.wal && chmod 0400 intent.wal'
+if out5b=$(sudo bash dist/mock20.sh --upgrade-v2 2>&1); then exit 1; fi
+grep -Fq 'PRE_WAL_NOT_EMPTY' <<<"$out5b"
 [[ ! -e $conf/paused && ! -e $app.r20 ]]
 sudo rm -f /var/lib/xyz-io-ladder/intent.wal
 # 5c) 带仓切后基线失败 -> 自动回滚 r20、写 paused、保持 3 层仓位零损
