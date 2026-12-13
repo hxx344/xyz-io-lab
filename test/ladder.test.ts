@@ -8,9 +8,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { account, type Group } from '../live/common.ts';
+import { account, Trace, type Group } from '../live/common.ts';
 import { requestBudget } from '../live/network.ts';
-import type { Proof } from '../live/reconcile.ts';
+import { inspect, type Proof } from '../live/reconcile.ts';
 import { addressOf, signedOrders } from '../live/sign.ts';
 import { formatUnits, parseUnits, topLimit, type Dex } from '../live/sizing.ts';
 import { agentExpiry } from '../live/venue.ts';
@@ -19,8 +19,9 @@ import { rollingBands } from '../src/reference-replay.ts';
 import type { CarryV2Config, LiveBookTick, PairContext } from '../src/reference-types.ts';
 import { amounts, settle } from '../ladder/accounting.ts';
 import { engine, type Driver } from '../ladder/engine.ts';
+import { guard, isOldDexStopped, startManagedStream } from '../ladder/run.ts';
 import { createSignerSupervisor, startSignerClient } from '../ladder/signer.ts';
-import { digest, journal } from '../ladder/store.ts';
+import { clearUncertain, diagnoseStore, digest, journal } from '../ladder/store.ts';
 import {
   coversFees, createLadderEstimator, decideCarryV2, IO_LIMIT_BPS, LADDER_CARRY_V2_CONFIG, limitUnits, orderBuyFirst,
   prepare, XYZ_LIMIT_BPS,
@@ -701,14 +702,18 @@ test('持久意图丢回执时不再加仓，仍能核实后平仓', async t => 
   assert.equal((await tick(0, 1500)).layers, 0);
 });
 
-test('单独发行，不包含旧导入、旧账本、自动更新和实测入口，且包含三基线升级入口', () => {
+test('单独发行，不包含旧导入、旧账本、自动更新和实测入口，且包含四基线升级与诊断恢复入口', () => {
   const { script } = ladderPackage();
   assert.doesNotMatch(script, /live-keys\.json|openImport\(|nvda-one\.sh|lab-update\.ts|--capture/);
   assert.match(script, /--activate-nvda-12x3/);
   assert.match(script, /--upgrade-v2/);
+  assert.match(script, /--diagnose/);
+  assert.match(script, /--recover-uncertain/);
+  assert.match(script, /StartLimitBurst=10/);
   assert.match(script, /2c484bddc5523c327aec81be9cb8e8451132d3ab6fd518ddddd9c61588ce953c/);
   assert.match(script, /72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5/);
   assert.match(script, /c04ab22f9bd507a5a66b486548feaa8565d0d0d41ecfec572926d73ea7ea671e/);
+  assert.match(script, /82ff1d5c3b80f00300a95f68a3dcc45ad504191e334011901a3f7d66d0e270f9/);
 });
 
 test('端到端热路径实测（真实 --serve 隔离签名子进程 + 真实 intent.wal）：P50 < 2.0ms 且 P95 < 3.0ms', async t => {
@@ -1734,4 +1739,651 @@ test('r19 复审 P1 #2 & P2 回归：150ms 网络 RTT 下后台 16s 零漏刷不
   // 验证 cachedFunds 仍为 945 USDC（第 2 档正常开仓成功，未被 5 USDC 阻断为 limit）
   const l2 = await raceCtx.tick(18, 1500);
   assert.equal(l2.layers, 2, '发单前慢速旧 refreshFunds 响应绝不可覆写发单后新余额');
+});
+
+test('r20 #1 回归：reconcile() 瞬时缺数冷却退避且不锁死 uncertain；硬冲突立即锁定 uncertain 并退避', async t => {
+  // 1. 瞬时缺数（orderStatus=null / clearinghouseState 缺失）触发 1s/2s/4s/8s 冷却且绝不误锁 stop='uncertain'
+  const ctx = setup(t);
+  await ctx.warm();
+  let orderStatusNull = false;
+  let posUnavailable = false;
+  let orderStatusQueries = 0;
+  const origInfo = ctx.api.venue.info;
+  ctx.api.venue.info = async q => {
+    if (q.type === 'orderStatus') {
+      orderStatusQueries++;
+      if (orderStatusNull) throw Error('INFO_UNAVAILABLE');
+    }
+    if (q.type === 'clearinghouseState' && posUnavailable) {
+      throw Error('INFO_UNAVAILABLE');
+    }
+    return origInfo(q);
+  };
+
+  assert.equal((await ctx.tick(14, 1500)).layers, 1);
+
+  // 推进 21s 使常规周期核账触发，此时双腿均瞬时缺数（orderStatus===null -> pos.unavailable）
+  orderStatusNull = true;
+  posUnavailable = true;
+  ctx.delay(21_000);
+  const queriesBefore = orderStatusQueries;
+  const firstFail = await ctx.tick(12, 100);
+  assert.equal(firstFail.reason, 'unknown');
+  assert.equal(ctx.log.read().stop, null, '瞬时缺数绝不可误锁 stop=uncertain');
+  assert.equal(orderStatusQueries, queriesBefore + 2);
+
+  // 1s 冷却期内连续来 5 帧 100ms WS 行情：必须命中冷却门控，不重入 reconcile 也不触发 uncertain
+  for (let i = 0; i < 5; i++) {
+    const r = await ctx.tick(12, 100);
+    assert.equal(r.reason, 'unknown');
+    assert.equal(ctx.log.read().stop, null);
+  }
+  assert.equal(orderStatusQueries, queriesBefore + 2, '1s 冷却期内不得重入 reconcile');
+
+  // 第 2 次（+1100ms -> 进入 2s 退避）与第 3 次（+2100ms -> 进入 4s 退避）：仍不锁 uncertain
+  await ctx.tick(12, 1100);
+  assert.equal(orderStatusQueries, queriesBefore + 4);
+  await ctx.tick(12, 1500); // 仍在 2s 冷却内
+  assert.equal(orderStatusQueries, queriesBefore + 4);
+  await ctx.tick(12, 700); // 跨越 2s
+  assert.equal(orderStatusQueries, queriesBefore + 6);
+  assert.equal(ctx.log.read().stop, null);
+
+  // 接口恢复后等待冷却结束（4s），reconcile 自动收敛并平仓归零
+  orderStatusNull = false;
+  posUnavailable = false;
+  const closed = await ctx.tick(0, 4500);
+  assert.equal(closed.layers, 0);
+  assert.equal(closed.cycles, 1);
+  assert.equal(ctx.log.read().stop, null);
+
+  // 2. 硬冲突（如成交推送与历史不一致 inconsistentPush / DUPLICATE_TRADE）必须立即锁 stop='uncertain' 且受退避门控
+  const hardCtx = setup(t);
+  await hardCtx.warm();
+  let polluted = false;
+  hardCtx.api.venue.feed.polluted = () => polluted;
+  assert.equal((await hardCtx.tick(14, 1500)).layers, 1);
+
+  polluted = true;
+  hardCtx.delay(21_000);
+  const hardFail = await hardCtx.tick(12, 100);
+  assert.equal(hardFail.reason, 'uncertain');
+  assert.equal(hardFail.state, 'attention');
+  assert.equal(hardCtx.log.read().stop, 'uncertain', '硬冲突必须立即锁定 stop=uncertain');
+});
+
+test('r20 #2 回归：uncertain 证明终态闭环归零与结算后自愈清除；跨整点缺资费、WAL 无 cycle、partial 与 loss 永不误清', async t => {
+  // 1. 丢回执 + 零成交（miss）-> sendHot 后立即 reconcile 证明闭环零成交，自愈清除 uncertain
+  const zeroCtx = setup(t);
+  await zeroCtx.warm();
+  zeroCtx.sim.state.mode = 'miss';
+  zeroCtx.sim.state.loseAck = true;
+  const afterZero = await zeroCtx.tick(14, 1500);
+  assert.equal(afterZero.layers, 0);
+  assert.equal(zeroCtx.log.read().stop, null, '零成交丢回执证明终态闭环后必须自动解除 uncertain');
+
+  // 2. 丢回执 + 成交持仓跨整点，未取得整点资费（FUNDING_PENDING）时不清除，资费到齐平仓后自动自愈
+  const baseHour = 1_800_000_000_000;
+  const settleHour = baseHour + 3_600_000;
+  const healCtx = setup(t, { startTime: baseHour + 50 * 60_000 });
+  let allowFunding = false;
+  let entryQty = { xyz: 0n, io: 0n };
+  const origInfo = healCtx.api.venue.info;
+  healCtx.api.venue.info = async q => {
+    if (healCtx.sim.positions.xyz !== 0n && entryQty.xyz === 0n) {
+      entryQty = { xyz: healCtx.sim.positions.xyz, io: healCtx.sim.positions.io };
+    }
+    if (q.type === 'userFunding' && healCtx.now() >= settleHour && entryQty.xyz !== 0n) {
+      if (!allowFunding) return [];
+      return [
+        { time: settleHour + 100, delta: { type: 'funding', coin: 'xyz:NVDA', szi: formatUnits(entryQty.xyz), usdc: '0.001' } },
+        { time: settleHour + 100, delta: { type: 'funding', coin: 'io:NVDA', szi: formatUnits(entryQty.io), usdc: '0.001' } },
+      ];
+    }
+    return origInfo(q);
+  };
+  await healCtx.warm(32, 10_000);
+  healCtx.sim.state.loseAck = true;
+  assert.equal((await healCtx.tick(14, 1500)).reason, 'uncertain');
+  assert.equal(healCtx.log.read().stop, 'uncertain');
+  healCtx.sim.state.loseAck = false;
+
+  // 跨整点先平仓：此时资金费未落地（FUNDING_PENDING），必须保持 stop='uncertain' 且 state='attention'
+  healCtx.setNow(settleHour + 2 * 60_000);
+  const pendingSettle = await healCtx.tick(0, 1500);
+  assert.equal(pendingSettle.reason, 'uncertain');
+  assert.equal(healCtx.log.read().stop, 'uncertain', '未结清整点资金费时绝不能提前解除 uncertain');
+
+  // 资金费落地后下一次核账自动自愈并允许新轮开仓
+  allowFunding = true;
+  await healCtx.tick(0, 2000);
+  assert.equal(healCtx.log.read().stop, null);
+  assert.equal(healCtx.instance().view().reason, 'ready');
+  await healCtx.warm(32, 10_000);
+  assert.equal((await healCtx.tick(16, 1500)).layers, 1, '自愈后必须允许正常开仓');
+
+  // 3. partial 与 loss 永久停新绝不因平仓归零而解除
+  const partialCtx = setup(t);
+  await partialCtx.warm();
+  partialCtx.sim.state.mode = 'one';
+  await partialCtx.tick(12, 1500);
+  await partialCtx.tick(0, 1500);
+  assert.equal(partialCtx.log.read().stop, 'partial');
+  partialCtx.delay(25_000);
+  await partialCtx.instance().housekeep();
+  assert.equal(partialCtx.log.read().stop, 'partial');
+
+  const lossCtx = setup(t);
+  await lossCtx.warm();
+  lossCtx.sim.state.loss = true;
+  await lossCtx.tick(12, 1500);
+  await lossCtx.tick(0, 1500);
+  assert.equal(lossCtx.log.read().stop, 'loss');
+  lossCtx.delay(25_000);
+  await lossCtx.instance().housekeep();
+  assert.equal(lossCtx.log.read().stop, 'loss');
+
+  // 4. WAL 损坏行导致 stop='uncertain' 且 cycle===null 时绝不自动自愈
+  const walCtx = setup(t);
+  walCtx.log.appendWal({ nonce: walCtx.now(), action: 'open', side: 'buyXyz', group: {} as Group });
+  const badState = walCtx.log.read();
+  assert.equal(badState.stop, 'uncertain');
+  assert.equal(badState.cycle, null);
+  walCtx.log.save(badState);
+  walCtx.restart();
+  await walCtx.instance().housekeep();
+  assert.equal(walCtx.instance().view().reason, 'uncertain');
+  assert.equal(walCtx.log.read().stop, 'uncertain');
+});
+
+test('r20 #3 回归：INFO_UNAVAILABLE/OLD_POSITION 映射 network、NOT_FLAT/RECENT_ACTIVITY 映射 external、GUARD_TIMEOUT 与轻微 CLOCK 优雅等待', async t => {
+  const ctx = setup(t);
+  await ctx.warm();
+  const v0 = ctx.instance().view();
+  assert.equal(v0.reason, 'ready');
+  assert.ok(v0.cashUsdc !== null && v0.checkedAt !== null);
+
+  // 1. INFO_UNAVAILABLE 与 OLD_POSITION -> network（45s 内保留有效现金与最近核账时间戳，不误落 blocked）
+  let infoMode: 'ok' | 'unavailable' | 'oldPos' | 'notFlat' = 'ok';
+  const origInfo = ctx.api.venue.info;
+  ctx.api.venue.info = async q => {
+    if (q.type === 'clearinghouseState') {
+      if (infoMode === 'unavailable') throw Error('INFO_UNAVAILABLE');
+      if (infoMode === 'oldPos') return { time: ctx.now() - 10_000, assetPositions: [] };
+      if (infoMode === 'notFlat') return { time: ctx.now(), assetPositions: [{ position: { coin: 'xyz:NVDA', szi: '0.1' } }] };
+    }
+    return origInfo(q);
+  };
+  ctx.delay(21_000);
+  await ctx.instance().housekeep(); // 刷新 checked 至当前时刻
+  infoMode = 'unavailable';
+  ctx.delay(21_000);
+  await ctx.instance().housekeep();
+  const netView = ctx.instance().view();
+  assert.equal(netView.state, 'attention');
+  assert.equal(netView.reason, 'network');
+  assert.equal(netView.cashUsdc, 0, 'network 故障必须保留既有有效 totals');
+  assert.ok(netView.checkedAt !== null);
+
+  infoMode = 'oldPos';
+  ctx.delay(2_500);
+  await ctx.instance().housekeep();
+  assert.equal(ctx.instance().view().reason, 'network');
+  assert.equal(ctx.instance().view().cashUsdc, 0);
+
+  // 2. NOT_FLAT 与 RECENT_ACTIVITY -> external（保留 totals 且不误落 blocked）
+  infoMode = 'notFlat';
+  ctx.delay(3_000);
+  await ctx.instance().housekeep();
+  assert.equal(ctx.instance().view().reason, 'external');
+  assert.equal(ctx.instance().view().state, 'attention');
+  assert.equal(ctx.instance().view().cashUsdc, 0);
+
+  infoMode = 'ok';
+  ctx.delay(21_000);
+  await ctx.instance().housekeep();
+  assert.equal(ctx.instance().view().reason, 'ready');
+
+  // 3. 轻微 CLOCK 回拨（<= 10s）优雅等待，不落入 blocked 且保留内存 totals；超过 10s 报 blocked
+  const beforeRollback = ctx.now();
+  ctx.setNow(beforeRollback - 4000);
+  await ctx.instance().housekeep();
+  const rbView = ctx.instance().view();
+  assert.equal(rbView.reason, 'checking');
+  assert.notEqual(rbView.reason, 'blocked');
+  assert.equal(rbView.checkedAt, null, '回拨期间不输出未来 checkedAt 以保持 publicExecution 兼容');
+  // 时钟追平后无需重跑核账即可恢复 ready 与保留的 cashUsdc
+  ctx.setNow(beforeRollback + 1500);
+  assert.equal(ctx.instance().view().cashUsdc, 0);
+  await ctx.instance().housekeep();
+  assert.equal(ctx.instance().view().reason, 'ready');
+  assert.equal(ctx.instance().view().cashUsdc, 0);
+  // 严重时钟回拨（> 10s）必须落入 blocked
+  ctx.setNow(beforeRollback - 20_000);
+  await ctx.instance().housekeep();
+  assert.equal(ctx.instance().view().reason, 'blocked');
+  assert.equal(ctx.instance().view().checkedAt, null);
+
+  // 4. GUARD_TIMEOUT 前 4 次映射 checking 且保留 totals，第 5 次升级 blocked
+  const gCtx = setup(t);
+  await gCtx.warm();
+  let guardMode: 'ok' | 'timeout' | 'oldWriter' = 'timeout';
+  gCtx.api.guard = () => {
+    if (guardMode === 'timeout') throw Error('GUARD_TIMEOUT');
+    if (guardMode === 'oldWriter') throw Error('OLD_WRITER');
+  };
+  for (let i = 1; i <= 4; i++) {
+    gCtx.delay(i === 1 ? 21_000 : 2_500);
+    await gCtx.instance().housekeep();
+    assert.equal(gCtx.instance().view().reason, 'checking', `第 ${i} 次 GUARD_TIMEOUT 应保持 checking`);
+    assert.equal(gCtx.instance().view().cashUsdc, 0);
+  }
+  gCtx.delay(2_500);
+  await gCtx.instance().housekeep();
+  assert.equal(gCtx.instance().view().reason, 'blocked', '连续 5 次 GUARD_TIMEOUT 应升级 blocked');
+  assert.equal(gCtx.instance().view().checkedAt, null);
+
+  guardMode = 'ok';
+  gCtx.delay(21_000);
+  await gCtx.instance().housekeep();
+  assert.equal(gCtx.instance().view().reason, 'ready');
+  guardMode = 'oldWriter';
+  gCtx.delay(21_000);
+  await gCtx.instance().housekeep();
+  assert.equal(gCtx.instance().view().reason, 'blocked', '真实 OLD_WRITER 必须立即 blocked');
+});
+
+test('r20 #4 回归：guard() 兼容旧 DEX not-found / masked，拦截活跃旧进程，并识别超时复试', async () => {
+  const loadedOk = ['LoadState=loaded', 'ActiveState=inactive', 'SubState=dead', 'MainPID=0', 'ControlPID=0', 'User=trading-platform-dex'].join('\n');
+  const notFoundOk = ['LoadState=not-found', 'ActiveState=inactive', 'SubState=dead', 'MainPID=0', 'ControlPID=0', 'User='].join('\n');
+  const maskedOk = ['LoadState=masked', 'ActiveState=inactive', 'SubState=dead', 'MainPID=0', 'ControlPID=0', 'User='].join('\n');
+  assert.equal(isOldDexStopped(0, loadedOk, 1), true);
+  assert.equal(isOldDexStopped(0, notFoundOk, 1), true);
+  assert.equal(isOldDexStopped(0, maskedOk, 1), true);
+  assert.equal(isOldDexStopped(0, notFoundOk, 2, 2), true);
+  assert.equal(isOldDexStopped(0, notFoundOk, 2, 0), false);
+  assert.equal(isOldDexStopped(0, notFoundOk, 0), false);
+  assert.equal(isOldDexStopped(0, maskedOk.replace('MainPID=0', 'MainPID=42'), 1), false);
+  assert.equal(isOldDexStopped(0, loadedOk.replace('ActiveState=inactive', 'ActiveState=active'), 1), false);
+  assert.equal(isOldDexStopped(0, loadedOk.replace('User=trading-platform-dex', 'User=root'), 1), false);
+
+  // 偶发 GUARD_TIMEOUT 自动快速复试 1 次成功；连续超时抛 GUARD_TIMEOUT；真实活跃旧进程抛 OLD_WRITER
+  let attempt = 0;
+  await guard(undefined, async file => {
+    attempt++;
+    if (attempt === 1) throw Error('GUARD_TIMEOUT');
+    if (file.endsWith('systemctl')) return { code: 0, stdout: notFoundOk };
+    return { code: 1, stdout: '' };
+  });
+  assert.ok(attempt >= 3);
+
+  await assert.rejects(() => guard(undefined, async () => { throw Error('GUARD_TIMEOUT'); }), /GUARD_TIMEOUT/);
+  await assert.rejects(() => guard(undefined, async file =>
+    file.endsWith('systemctl') ? { code: 0, stdout: notFoundOk } : { code: 0, stdout: '1234\n' }), /OLD_WRITER/);
+});
+
+test('r20 #5 回归：WS onStuck 进程内重建、SIGN_TIMEOUT 存活不误杀重建、actRescue() STALE_BOOK 退避且不扣减次数', async t => {
+  // 1. startManagedStream 在 onStuck 时隔离旧回调并进程内重建
+  const events: string[] = [];
+  const booksSeen: number[] = [];
+  let resets = 0;
+  const launches: Array<{ emit: (r: Record<string, unknown>) => void; stuck: () => void; onBook: (tk: LiveBookTick) => void; closed: boolean }> = [];
+  const closeManaged = startManagedStream({
+    rebuildDelayMs: 20,
+    onEvent: e => events.push(String(e.kind)),
+    onBook: tk => booksSeen.push(tk.observedAt),
+    onReset: () => { resets++; },
+    log: line => events.push(line),
+    openStream: ((_ref, emit, onStuck, _m, _c, opts) => {
+      const entry = { emit, stuck: onStuck!, onBook: opts!.onBook!, closed: false };
+      launches.push(entry);
+      return () => { entry.closed = true; };
+    }) as typeof import('../src/reference-stream.ts').startStream,
+  });
+  t.after(() => closeManaged());
+
+  assert.equal(launches.length, 1);
+  launches[0].onBook(makeBookTick(1000, 0));
+  assert.deepEqual(booksSeen, [1000]);
+
+  // 触发第 1 次 onStuck：立即关闭旧流、忽略旧流迟到事件、通知 reset 并重建第 2 条流
+  launches[0].stuck();
+  assert.equal(launches[0].closed, true);
+  assert.equal(resets, 1);
+  launches[0].onBook(makeBookTick(1001, 0));
+  launches[0].emit({ kind: 'disconnect' });
+  assert.deepEqual(booksSeen, [1000]);
+  await new Promise(r => setTimeout(r, 50));
+  assert.equal(launches.length, 2);
+  launches[1].onBook(makeBookTick(2000, 0));
+  assert.deepEqual(booksSeen, [1000, 2000]);
+  closeManaged();
+  assert.equal(launches[1].closed, true);
+
+  // 2. SIGN_TIMEOUT 先核验子进程存活：前 2 次超时保持 alive 且不 respawn（抛出 STALE_BOOK），第 3 次才重建
+  const signerPath = fileURLToPath(new URL('../ladder/signer.ts', import.meta.url));
+  let spawnCount = 0;
+  let timeoutBudget = 2;
+  const supLogs: string[] = [];
+  const sup = await createSignerSupervisor(signerPath, '0x' + '1'.repeat(40), {
+    maxRestarts: 3,
+    backoffMs: [5, 5, 5],
+    maxTimeoutsBeforeRespawn: 3,
+    onEvent: code => supLogs.push(code),
+    spawnClient: async () => {
+      spawnCount++;
+      return {
+        alive: () => true,
+        pid: () => 10_000 + spawnCount,
+        close: () => {},
+        async sign() {
+          if (timeoutBudget-- > 0) throw Error('SIGN_TIMEOUT');
+          return { ok: true };
+        },
+      };
+    },
+  });
+  t.after(() => sup.close());
+  const makeGroup = (): Group => {
+    const nonce = Date.now();
+    return {
+      seq: 1, kind: 'entry', nonce, expiresAfter: nonce + 3000,
+      orders: [
+        { dex: 'xyz', asset: 130001, buy: true, size: '0.09', price: '120.05', reduceOnly: false, cloid: '0x' + '1'.repeat(32) },
+        { dex: 'io', asset: 120001, buy: false, size: '0.09', price: '120.06', reduceOnly: false, cloid: '0x' + '2'.repeat(32) },
+      ],
+    };
+  };
+  await assert.rejects(() => sup.sign(makeGroup()), /STALE_BOOK/);
+  await assert.rejects(() => sup.sign(makeGroup()), /STALE_BOOK/);
+  assert.equal(sup.restarts(), 0, '存活子进程前 2 次 SIGN_TIMEOUT 不得触发重建');
+  assert.ok(await sup.sign(makeGroup()));
+  assert.equal(sup.restarts(), 0);
+  // 连续 3 次 SIGN_TIMEOUT 才重建
+  timeoutBudget = 4;
+  await assert.rejects(() => sup.sign(makeGroup()), /STALE_BOOK/);
+  await assert.rejects(() => sup.sign(makeGroup()), /STALE_BOOK/);
+  await assert.rejects(() => sup.sign(makeGroup()), /STALE_BOOK/);
+  assert.equal(sup.restarts(), 1);
+  assert.ok(supLogs.includes('SIGN_TIMEOUT_ALIVE'));
+  assert.ok(supLogs.includes('SIGN_TIMEOUT_RESPAWN'));
+
+  // 3. actRescue() 遇到 STALE_BOOK 时不落入 blocked（保留 checkedAt/xyzQty）且不扣减 rescues 上限
+  const rescueLogs: string[] = [];
+  const rCtx = setup(t);
+  const rApp = engine(rCtx.log.read(), { ...rCtx.api, log: line => rescueLogs.push(line) });
+  for (let i = 0; i < 32; i++) {
+    rCtx.delay(10_000);
+    await rApp.step(makeBookTick(rCtx.now(), 0));
+  }
+  rCtx.sim.state.mode = 'one';
+  rCtx.delay(1500);
+  await rApp.step(makeBookTick(rCtx.now(), 12));
+  assert.equal(rCtx.log.read().stop, 'partial');
+  assert.equal(rCtx.log.read().cycle?.rescues, 0);
+
+  rCtx.flags.stale = true;
+  rCtx.delay(100);
+  await rApp.housekeep();
+  assert.equal(rApp.view().reason, 'partial', 'stop=partial 展示必须保持 partial');
+  assert.ok(rApp.view().checkedAt !== null && rApp.view().xyzQty !== null, 'actRescue STALE_BOOK 不得误抹空 checked/totals 落入 blocked');
+  assert.ok(rescueLogs.some(l => l.includes('STALE_BOOK')) && !rescueLogs.some(l => l.includes('to=blocked')));
+  assert.equal(rCtx.log.read().cycle?.rescues, 0, '未发单不得扣减 rescues');
+
+  // 恢复盘口后等待退避冷却，剩余全部 rescues 额度仍可顺利完成只减平仓
+  rCtx.flags.stale = false;
+  rCtx.delay(1500);
+  await rApp.housekeep();
+  assert.equal(rCtx.sim.positions.xyz, 0n);
+  assert.equal(rCtx.log.read().cycle, null);
+  assert.equal(rCtx.log.read().stop, 'partial');
+});
+
+test('r20 #6 回归：脱敏去重日志、阻塞期视图行情保鲜、diagnoseStore 与 clearUncertain 边界', async t => {
+  // 1. 阻塞/停新期 api.valid(rawTick) 仍刷新视图 sourceAt，且脱敏日志绝不泄露 0x 地址
+  const logs: string[] = [];
+  const ctx = setup(t);
+  ctx.api.log = line => logs.push(line);
+  // 重建挂载 log 的 engine 实例
+  const app = engine(ctx.log.read(), { ...ctx.api, log: line => logs.push(line) });
+  await app.housekeep();
+  ctx.flags.stopped = false; // 触发 OLD_WRITER -> blocked
+  ctx.delay(21_000);
+  await app.housekeep();
+  assert.equal(app.view().reason, 'blocked');
+
+  const validTick = makeBookTick(ctx.now(), 5);
+  await app.step(validTick);
+  const blockedView = app.view();
+  assert.equal(blockedView.reason, 'blocked');
+  assert.equal(blockedView.rolling.sourceAt, Math.min(validTick.aAt, validTick.bAt), 'blocked 期间有效 WS 帧必须持续刷新视图 sourceAt');
+  assert.ok(logs.some(l => l.includes('OLD_WRITER')), '必须输出脱敏原因日志');
+  for (const l of logs) assert.doesNotMatch(l, /0x[0-9a-fA-F]{6,}/, '日志绝不可泄露地址/私钥/cloid');
+
+  // 2. diagnoseStore 与 clearUncertain：仅空 WAL + cycle===null + uncertain + 高于停开线可原子解除，绝不放行 partial/loss/WAL/活跃轮次
+  const dir = mkdtempSync(join(tmpdir(), 'ladder-recover-cli-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const identity = 'recover-id';
+  const storeLogs: string[] = [];
+  const store = journal(dir, identity, { log: line => storeLogs.push(line) });
+  store.init();
+  t.after(() => store.close());
+
+  const d0 = diagnoseStore(dir, identity);
+  assert.equal(d0.ok, true);
+  assert.equal(d0.canClearUncertain, false);
+  assert.ok(d0.blockers.includes('NOT_STOPPED'));
+  assert.throws(() => clearUncertain(dir, identity), /NOT_UNCERTAIN/);
+
+  // 模拟可恢复的 stop='uncertain' 且无 WAL、cycle===null
+  const s = store.read();
+  s.stop = 'uncertain';
+  s.cycles = 4;
+  store.save(s);
+  const d1 = diagnoseStore(dir, identity);
+  assert.equal(d1.canClearUncertain, true);
+  assert.deepEqual(d1.blockers, []);
+  const cleared = clearUncertain(dir, identity, line => storeLogs.push(line));
+  assert.equal(cleared.cleared, true);
+  assert.equal(cleared.cycles, 4);
+  assert.equal(store.read().stop, null);
+  assert.ok(storeLogs.some(l => l.includes('UNCERTAIN_CLEARED')));
+
+  // WAL 非空时必须拒绝解除
+  const s2 = store.read();
+  s2.stop = 'uncertain';
+  store.save(s2);
+  writeFileSync(join(dir, 'intent.wal'), 'corrupt\n');
+  assert.equal(diagnoseStore(dir, identity).canClearUncertain, false);
+  assert.throws(() => clearUncertain(dir, identity), /WAL_NOT_EMPTY/);
+  writeFileSync(join(dir, 'intent.wal'), '');
+
+  // partial 与 loss 永久锁存，绝不放行
+  for (const perm of ['partial', 'loss'] as const) {
+    const sp = store.read();
+    sp.stop = perm;
+    store.save(sp);
+    assert.equal(diagnoseStore(dir, identity).canClearUncertain, false);
+    assert.throws(() => clearUncertain(dir, identity), /STOP_PERMANENT/);
+  }
+});
+
+test('r20 审查回归：SETTLEMENT_PENDING 退避递增、ACK_FILL_MISMATCH 分级、畸形帧不推高 sourceAt 与签名超时重试计数', async t => {
+  // 1. P1: SETTLEMENT_PENDING（userFunding 缺失）在 p.proven 后仍按 1s -> 2s -> 4s 退避，绝不每秒打满
+  const baseNow = 1_800_000_000_000;
+  const nearHourStart = Math.ceil(baseNow / 3_600_000) * 3_600_000 - 33 * 10_000; // 使 warm(32) 恰好停在 :59:50
+  const settleCtx = setup(t, { startTime: nearHourStart });
+  await settleCtx.warm();
+  let fundingFail = true;
+  let infoCalls = 0;
+  let settleHour = 0;
+  let entryQty = { xyz: 0n, io: 0n };
+  const origInfo = settleCtx.api.venue.info;
+  settleCtx.api.venue.info = async (q: Record<string, unknown>) => {
+    infoCalls++;
+    if (q.type === 'userFunding') {
+      if (fundingFail) throw Error('INFO_UNAVAILABLE');
+      return [
+        { time: settleHour + 100, delta: { type: 'funding', coin: 'xyz:NVDA', szi: formatUnits(entryQty.xyz), usdc: '0.001' } },
+        { time: settleHour + 100, delta: { type: 'funding', coin: 'io:NVDA', szi: formatUnits(entryQty.io), usdc: '0.001' } },
+      ];
+    }
+    return origInfo(q);
+  };
+  await settleCtx.tick(12, 1500); // 在 :59:51.5 开仓并更新 checked
+  entryQty = { xyz: settleCtx.sim.positions.xyz, io: settleCtx.sim.positions.io };
+  settleHour = Math.ceil(settleCtx.now() / 3_600_000) * 3_600_000;
+  const afterHour = settleHour + 500;
+  settleCtx.delay(afterHour - settleCtx.now()); // 仅跨 9s (< 20s) 进入整点后 :00:00.5
+  await settleCtx.tick(0, 1500); // 在 :00:02 平仓并触发 1 次 post-trade reconcile -> 进入 1s 退避
+  assert.equal(settleCtx.instance().view().reason, 'settlement');
+  const callsAfter1st = infoCalls;
+  // 1s 退避内连续收帧不得重入 reconcile
+  for (let i = 0; i < 4; i++) {
+    settleCtx.delay(200);
+    await settleCtx.instance().step(makeBookTick(settleCtx.now(), 5));
+  }
+  assert.equal(infoCalls, callsAfter1st, 'SETTLEMENT_PENDING 第 1s 退避期内不得高频重入 reconcile');
+  // 越过第 1s 退避触发第 2 次仍缺资费 -> 进入 2s 退避（第 2 次后的 1.5s 内绝不重入）
+  settleCtx.delay(300);
+  await settleCtx.instance().step(makeBookTick(settleCtx.now(), 5));
+  const callsAfter2nd = infoCalls;
+  assert.ok(callsAfter2nd > callsAfter1st);
+  settleCtx.delay(1500);
+  await settleCtx.instance().step(makeBookTick(settleCtx.now(), 5));
+  assert.equal(infoCalls, callsAfter2nd, 'SETTLEMENT_PENDING 必须递增至 2s 退避而非固定 1s');
+  // 越过第 2s 退避触发第 3 次仍缺资费 -> 进入 4s 退避（第 3 次后的 3s 内绝不重入）
+  settleCtx.delay(600);
+  await settleCtx.instance().step(makeBookTick(settleCtx.now(), 5));
+  const callsAfter3rd = infoCalls;
+  assert.ok(callsAfter3rd > callsAfter2nd);
+  settleCtx.delay(3000);
+  await settleCtx.instance().step(makeBookTick(settleCtx.now(), 5));
+  assert.equal(infoCalls, callsAfter3rd, 'SETTLEMENT_PENDING 必须递增至 4s 退避');
+  // 补齐资费并越过剩余 4s 退避 -> 清零退避并正常归零结算
+  fundingFail = false;
+  settleCtx.delay(1100);
+  await settleCtx.instance().step(makeBookTick(settleCtx.now(), 5));
+  assert.equal(settleCtx.instance().view().reason, 'ready');
+  assert.equal(settleCtx.log.read().cycle, null);
+
+  // 2. P2: status.terminal && qty === fills 且与同步 ack 矛盾标记 ACK_FILL_MISMATCH（hardConflict=true）；qty !== fills 标记 FILL_LAG
+  const recCtx = setup(t);
+  const nowRec = recCtx.now();
+  const baseOrder = { dex: 'xyz' as const, asset: 130001, buy: true, price: '100', size: '0.1', reduceOnly: false, cloid: '0x00000000000000000000000000000001' };
+  const otherOrder = { dex: 'io' as const, asset: 120001, buy: false, price: '100', size: '0.1', reduceOnly: false, cloid: '0x00000000000000000000000000000002' };
+  const fakeAckTransport = (statusQty: string, fillQty: string) => ({
+    feed: { pushes: [], polluted: () => false },
+    info: async (q: Record<string, unknown>) => {
+      if (q.type === 'orderStatus') {
+        const isXyz = q.oid === baseOrder.cloid;
+        const o = isXyz ? baseOrder : otherOrder;
+        return {
+          status: 'order',
+          order: {
+            status: 'filled',
+            statusTimestamp: nowRec + 10,
+            order: { oid: isXyz ? 101 : 102, cloid: o.cloid, coin: isXyz ? 'xyz:NVDA' : 'io:NVDA', side: o.buy ? 'B' : 'A', origSz: '0.1', limitPx: '100', sz: isXyz ? (Number(o.size) - Number(statusQty)).toFixed(4).replace(/\.?0+$/, '') || '0' : '0', reduceOnly: false, timestamp: nowRec + 5 },
+          },
+        };
+      }
+      if (q.type === 'userFillsByTime') {
+        const rows = [
+          { coin: 'io:NVDA', oid: 102, tid: 2, px: '100', sz: '0.1', fee: '0', feeToken: 'USDC', closedPnl: '0', startPosition: '0', side: 'A', time: nowRec + 8 },
+        ];
+        if (Number(fillQty) > 0) {
+          rows.unshift({ coin: 'xyz:NVDA', oid: 101, tid: 1, px: '100', sz: fillQty, fee: '0', feeToken: 'USDC', closedPnl: '0', startPosition: '0', side: 'B', time: nowRec + 8 });
+        }
+        return rows;
+      }
+      if (q.type === 'clearinghouseState') {
+        return { time: nowRec + 20, assetPositions: [{ position: { coin: q.dex === 'xyz' ? 'xyz:NVDA' : 'io:NVDA', szi: q.dex === 'xyz' ? fillQty : '-0.1' } }], marginSummary: { accountValue: '1000', totalRawUsd: '1000' } };
+      }
+      if (q.type === 'frontendOpenOrders') return [];
+      return [];
+    },
+  });
+  const mkBadIntent = () => ({
+    at: nowRec,
+    cap: '12',
+    halt: false,
+    conflicts: { xyz: false, io: false },
+    observed: { xyz: {}, io: {} },
+    groups: [{
+      seq: 1,
+      kind: 'entry' as const,
+      nonce: nowRec,
+      expiresAfter: nowRec + 5000,
+      orders: [baseOrder, otherOrder],
+      ack: [{ state: 'rejected' as const }, { state: 'fill' as const, size: '0.1' }],
+    }],
+  });
+  const ackProof = await inspect(mkBadIntent() as never, fakeAckTransport('0.1', '0.1') as never, '0x1111111111111111111111111111111111111111', new Trace());
+  assert.equal(ackProof.proven, false);
+  assert.equal(ackProof.hardConflict, true);
+  assert.equal(ackProof.issue, 'ACK_FILL_MISMATCH');
+
+  const lagProof = await inspect(mkBadIntent() as never, fakeAckTransport('0.1', '0') as never, '0x1111111111111111111111111111111111111111', new Trace());
+  assert.equal(lagProof.proven, false);
+  assert.equal(lagProof.hardConflict, false);
+  assert.equal(lagProof.issue, 'FILL_LAG');
+
+  // 3. P2: 超大偏斜帧（m === null）不得推高 lastSourceAt / sourceAt
+  const viewCtx = setup(t);
+  await viewCtx.warm();
+  const goodTick = makeBookTick(viewCtx.now(), 5);
+  await viewCtx.instance().step(goodTick);
+  const beforeSourceAt = viewCtx.instance().view().rolling.sourceAt;
+  viewCtx.delay(1000);
+  const badSkewTick = makeBookTick(viewCtx.now(), 5);
+  badSkewTick.aAsk0 = 10;
+  badSkewTick.bBid0 = 9999; // 偏斜远超 1000 -> m === null
+  await viewCtx.instance().step(badSkewTick);
+  assert.equal(viewCtx.instance().view().rolling.sourceAt, beforeSourceAt, '畸形超偏斜帧不得推进视图 sourceAt');
+
+  // 4. P2: signer rebuild 后的立即重试若再遇 SIGN_TIMEOUT 必须计作 consecutive=1（随后仅需再 1 次即触发第 2 次 respawn）
+  const signerPath = fileURLToPath(new URL('../ladder/signer.ts', import.meta.url));
+  let childIdx = 0;
+  let stepIdx = 0;
+  const evts: Array<{ code: string; meta?: Record<string, unknown> }> = [];
+  const sup = await createSignerSupervisor(signerPath, '0x' + '1'.repeat(40), {
+    maxRestarts: 4,
+    backoffMs: [1, 1, 1],
+    maxTimeoutsBeforeRespawn: 2,
+    onEvent: (code, meta) => evts.push({ code, meta }),
+    spawnClient: async () => {
+      const id = ++childIdx;
+      return {
+        alive: () => true,
+        pid: () => 20_000 + id,
+        close: () => {},
+        async sign() {
+          stepIdx++;
+          if (id === 1 && stepIdx === 1) throw Error('SIGNER_DEAD'); // 第 1 次崩溃 -> respawn 到 child 2
+          if (id === 2) throw Error('SIGN_TIMEOUT'); // child 2 重试立即超时（计 consecutive=1），第 2 次超时触发 respawn
+          return { ok: true };
+        },
+      };
+    },
+  });
+  t.after(() => sup.close());
+  const mkGrp = (): Group => {
+    const nonce = Date.now();
+    return {
+      seq: 1, kind: 'entry', nonce, expiresAfter: nonce + 5000,
+      orders: [
+        { dex: 'xyz', asset: 130001, buy: true, size: '0.09', price: '120.05', reduceOnly: false, cloid: '0x' + '1'.repeat(32) },
+        { dex: 'io', asset: 120001, buy: false, size: '0.09', price: '120.06', reduceOnly: false, cloid: '0x' + '2'.repeat(32) },
+      ],
+    };
+  };
+  // sign #1: child 1 SIGNER_DEAD -> respawn -> child 2 retry SIGN_TIMEOUT (consecutive=1)
+  await assert.rejects(() => sup.sign(mkGrp()), /STALE_BOOK/);
+  assert.equal(sup.restarts(), 1);
+  // sign #2: child 2 SIGN_TIMEOUT (consecutive=2 >= max 2) -> triggers respawn to child 3 -> child 3 succeeds
+  const signed = await sup.sign(mkGrp());
+  assert.ok(signed);
+  assert.equal(sup.restarts(), 2);
+  assert.ok(evts.some(e => e.code === 'SIGN_TIMEOUT_ALIVE' && e.meta?.consecutive === 1));
+  assert.ok(evts.some(e => e.code === 'SIGN_TIMEOUT_RESPAWN' && e.meta?.consecutive === 2));
 });

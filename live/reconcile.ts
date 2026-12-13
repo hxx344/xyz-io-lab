@@ -74,6 +74,7 @@ function totalForLeg(dex: Dex, orders: Order[], trace: Trace) {
   let net = 0n, fee = 0n, closed = 0n, value = 0n, entryValue = 0n;
   let entryFills = 0, exitFills = 0, at = 0;
   let allEntriesFull = true, ready = true, complete = true;
+  let ackMismatch = false, fillLag = false;
   let anchor: Fill | undefined;
   for (const {o, g, a, rows, status, stamp} of orders.filter(v => v.o.dex === dex)) {
     let qty = 0n;
@@ -104,12 +105,18 @@ function totalForLeg(dex: Dex, orders: Order[], trace: Trace) {
     if (!terminal || (a?.state === 'fill' && parseUnits(a.size!) !== qty)
       || (a?.state === 'rejected' && qty !== 0n)) ready = false;
     if (status?.terminal && terminal) trace.once('orderConfirmed', g.seq, dex, status.at, stamp);
+    if (status?.terminal) {
+      if (status.qty !== qty) fillLag = true;
+      else if ((a?.state === 'fill' && parseUnits(a.size!) !== qty)
+        || (a?.state === 'rejected' && qty !== 0n)) ackMismatch = true;
+    }
   }
   // 每笔买卖金额保留 16 位。只有已完全平仓才把全部价差作为已实现收益。
   const cash = value / 100_000_000n;
   const error = cash - closed;
   const tolerance = BigInt(entryFills + exitFills) * 100n;
   return { net, at, ready, complete, fee, entryFills, exitFills, entryValue, anchor, allEntriesFull,
+    ackMismatch, fillLag,
     pnl: net === 0n ? cash : closed, accounting: net === 0n && error <= tolerance && error >= -tolerance };
 }
 
@@ -119,6 +126,10 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
   const seen = new Map<number, Order>();
   const unsafe = both(d => s.conflicts[d]);
   const active = new Set<Group>();
+  let hardIssue: string | null = dexes.some(d => s.conflicts[d]) ? 'PERSISTED_CONFLICT' : null;
+  let transientIssue: string | null = null;
+  const markHard = (code: string) => { if (!hardIssue) hardIssue = code; };
+  const markTransient = (code: string) => { if (!transientIssue) transientIssue = code; };
   await Promise.all(orders.map(async order => {
     const { o, g, a } = order;
     const raw = await t.info({ type: 'orderStatus', user, oid: o.cloid }).catch(() => null);
@@ -131,10 +142,17 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
       order.oid = status?.oid ?? a?.oid;
       if (order.oid) {
         const prev = seen.get(order.oid);
-        if (prev) unsafe[prev.o.dex] = unsafe[o.dex] = true;
-        else seen.set(order.oid, order);
+        if (prev) {
+          unsafe[prev.o.dex] = unsafe[o.dex] = true;
+          markHard('DUPLICATE_OID');
+        } else seen.set(order.oid, order);
       }
-    } catch { s.conflicts[o.dex] = unsafe[o.dex] = true; }
+      if (!status) markTransient(raw === null ? 'ORDER_STATUS_UNAVAILABLE' : 'ORDER_PENDING');
+      else if (!status.terminal) markTransient('ORDER_PENDING');
+    } catch (err) {
+      s.conflicts[o.dex] = unsafe[o.dex] = true;
+      markHard(err instanceof Error && /^[A-Z][A-Z_]{1,50}$/.test(err.message) ? err.message : 'ORDER_CONFLICT');
+    }
   }));
 
   const raw = list(await t.info({ type: 'userFillsByTime', user, startTime: s.at - 3000, aggregateByTime: false }));
@@ -149,11 +167,16 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
       const f = fill(item), order = seen.get(f.oid);
       const id = rowId(f);
       const fingerprint = createHash('sha256').update(JSON.stringify(f)).digest('hex');
-      if (s.observed[d][id] && s.observed[d][id] !== fingerprint) s.conflicts[d] = unsafe[d] = true;
-      else s.observed[d][id] = fingerprint;
-      if (order && order.o.dex !== d) s.conflicts[order.o.dex] = unsafe[order.o.dex] = true;
+      if (s.observed[d][id] && s.observed[d][id] !== fingerprint) {
+        s.conflicts[d] = unsafe[d] = true;
+        markHard('OBSERVED_CONFLICT');
+      } else s.observed[d][id] = fingerprint;
+      if (order && order.o.dex !== d) {
+        s.conflicts[order.o.dex] = unsafe[order.o.dex] = true;
+        markHard('DEX_MISMATCH');
+      }
       // 未归属的成交可能源自索引延迟。保留见证，后续历史少了这笔也不能清除冲突。
-      if (!order) { unsafe[d] = true; continue; }
+      if (!order) { unsafe[d] = true; markTransient('UNATTRIBUTED_FILL'); continue; }
       check(order.o.dex === d && (f.side === 'B') === order.o.buy, 'EXTERNAL_FILL');
       check(!order.status || (f.time >= order.status.placed && (!order.status.terminal || f.time <= order.status.at)), 'TRADE_CLOCK');
       check(f.time >= order.g.nonce - 3000 && f.time <= order.g.expiresAfter + 1000, 'FILL_TIME');
@@ -161,28 +184,48 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
       check(!fills.has(id), 'DUPLICATE_TRADE');
       fills.set(id, f);
       order.rows.push(f);
-    } catch { s.conflicts[d] = unsafe[d] = true; }
+    } catch (err) {
+      s.conflicts[d] = unsafe[d] = true;
+      markHard(err instanceof Error && /^[A-Z][A-Z_]{1,50}$/.test(err.message) ? err.message : 'FILL_CONFLICT');
+    }
   }
   for (const d of dexes) {
-    if (Object.keys(s.observed[d]).some(id => !fills.has(id))) unsafe[d] = true;
+    if (Object.keys(s.observed[d]).some(id => !fills.has(id))) {
+      unsafe[d] = true;
+      markTransient('MISSING_OBSERVED_FILL');
+    }
   }
   for (const f of t.feed.snapshots ?? []) {
     if (f.time < s.at - 3000) continue;
     const d = f.coin === coin('xyz') ? 'xyz' : 'io';
     const actual = fills.get(rowId(f));
-    try { if (!actual || !same(f, actual)) unsafe[d] = true; } catch { unsafe[d] = true; }
+    try {
+      if (!actual) { unsafe[d] = true; markTransient('SNAPSHOT_FILL_LAG'); }
+      else if (!same(f, actual)) { unsafe[d] = true; markHard('SNAPSHOT_CONFLICT'); }
+    } catch { unsafe[d] = true; markHard('SNAPSHOT_CONFLICT'); }
   }
 
   const current = await positions(t.info, user, Date.now, false, true);
   const pushes = new Set<string>();
   const received = t.feed.pushes.length;
   let inconsistentPush = t.feed.polluted();
+  if (inconsistentPush) markHard('FEED_POLLUTED');
   for (const p of t.feed.pushes) {
     const ref = seen.get(p.data.oid), id = rowId(p.data), actual = fills.get(id);
     const d: Dex = p.data.coin === coin('xyz') ? 'xyz' : 'io';
     try {
-      if (!ref || !actual || !same(p.data, actual)) { unsafe[d] = true; inconsistentPush = true; continue; }
-    } catch { unsafe[d] = true; inconsistentPush = true; continue; }
+      if (!ref || !actual || !same(p.data, actual)) {
+        unsafe[d] = true;
+        inconsistentPush = true;
+        markHard('INCONSISTENT_PUSH');
+        continue;
+      }
+    } catch {
+      unsafe[d] = true;
+      inconsistentPush = true;
+      markHard('INCONSISTENT_PUSH');
+      continue;
+    }
     pushes.add(id);
     if (!trace.trades.has(id)) {
       trace.trades.add(id);
@@ -191,12 +234,24 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
   }
   const leg = both(d => {
     try { return totalForLeg(d, orders, trace); }
-    catch { unsafe[d] = true; return totalForLeg(d, [], trace); }
+    catch (err) {
+      unsafe[d] = true;
+      markHard(err instanceof Error && /^[A-Z][A-Z_]{1,50}$/.test(err.message) ? err.message : 'LEG_CONFLICT');
+      return totalForLeg(d, [], trace);
+    }
   });
   const net = both(d => leg[d].net);
   for (const d of dexes) {
+    if (leg[d].ackMismatch) markHard('ACK_FILL_MISMATCH');
+    else if (leg[d].fillLag) markTransient('FILL_LAG');
+  }
+  for (const d of dexes) {
     const pos = current[d];
-    if (pos.unavailable || pos.time < leg[d].at || pos.open.length || net[d] !== pos.qty || t.feed.polluted(d)) unsafe[d] = true;
+    if (t.feed.polluted(d)) { unsafe[d] = true; markHard('FEED_POLLUTED'); }
+    if (pos.unavailable) { unsafe[d] = true; markTransient('POS_UNAVAILABLE'); }
+    else if (pos.time < leg[d].at) { unsafe[d] = true; markTransient('POS_STALE'); }
+    else if (pos.open.length) { unsafe[d] = true; markTransient('OPEN_ORDER'); }
+    else if (net[d] !== pos.qty) { unsafe[d] = true; markTransient('NET_MISMATCH'); }
     for (const id of pos.open) {
       const order = orders.find(v => v.o.dex === d && v.o.cloid === id);
       if (order) active.add(order.g);
@@ -218,12 +273,15 @@ export async function inspect(s: Intent, t: Transport, user: string, trace: Trac
   const toReduce = dexes.filter(d => ok(d) && net[d] !== 0n);
   const entryFills = leg.xyz.entryFills + leg.io.entryFills;
   const exitFills = leg.xyz.exitFills + leg.io.exitFills;
+  const hardConflict = !proven && hardIssue !== null;
+  const issue = proven ? null : (hardIssue ?? transientIssue ?? (groups.length === 0 ? 'NO_GROUPS' : 'UNPROVEN'));
   return { net, current, fee: leg.xyz.fee + leg.io.fee, pnl: leg.xyz.pnl + leg.io.pnl,
     accounting: dexes.every(d => leg[d].accounting),
     overCap: dexes.some(d => leg[d].entryValue > parseUnits(s.cap) * 100_000_000n),
     anchors: both(d => leg[d].anchor), received, allTerminal, unsafe,
     fills: fills.size, pushes: pushes.size, entryFills, exitFills,
     evidence: { current, unsafe, orders: orders.map(({o, status, rows}) => ({dex:o.dex,cloid:o.cloid,status,rows})) },
-    proven, flat, active, toReduce, allEntriesFull: dexes.every(d => leg[d].allEntriesFull), inconsistentPush };
+    proven, flat, active, toReduce, allEntriesFull: dexes.every(d => leg[d].allEntriesFull), inconsistentPush,
+    hardConflict, issue };
 }
 export type Proof = Awaited<ReturnType<typeof inspect>>;

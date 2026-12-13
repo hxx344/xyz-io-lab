@@ -6,10 +6,13 @@ export LC_ALL=C
 unset NODE_OPTIONS NODE_PATH NODE_EXTRA_CA_CERTS NODE_TLS_REJECT_UNAUTHORIZED
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 [[ $EUID == 0 && $# == 1 && -d /run/systemd/system ]] || fail '仅供原机管理员使用'
-case "$1" in
+mode=$1
+upgrade=false
+case "$mode" in
   --activate-nvda-12x3) upgrade=false ;;
   --upgrade-rolling|--upgrade-v2) upgrade=true ;;
-  *) fail '须明确选择首次启用或升级现有执行器' ;;
+  --diagnose|--recover-uncertain) ;;
+  *) fail '须明确选择首次启用、升级、诊断或恢复现有执行器' ;;
 esac
 lab=/opt/xyz-io-lab
 app=/opt/xyz-io-ladder
@@ -20,9 +23,11 @@ for dir in / /opt /etc /run /var /var/lib /etc/systemd /etc/systemd/system "$lab
   [[ -d $dir && ! -L $dir && $(stat -c %u "$dir") == 0 ]] &&
     (( (8#$(stat -c %a "$dir") & 8#022) == 0 )) || fail '原机运行目录无效'
 done
-exec 9>/run/xyz-io-ladder.install.lock
-flock -n 9 || fail '已有安装任务'
-for exe in systemd-run systemctl pgrep curl useradd getent; do command -v "$exe" >/dev/null || fail "缺少 $exe"; done
+if [[ $mode != --diagnose ]]; then
+  exec 9>/run/xyz-io-ladder.install.lock
+  flock -n 9 || fail '已有安装任务'
+fi
+for exe in systemd-run systemctl pgrep curl useradd getent flock; do command -v "$exe" >/dev/null || fail "缺少 $exe"; done
 node=
 for file in "$lab/node" /usr/bin/node; do
   if [[ -f $file && ! -L $file && $(stat -c %u:%a "$file") == 0:755 ]] &&
@@ -39,27 +44,125 @@ mapfile -t rows < "$accounts"
    ${rows[1]} =~ ^XYZ_ACCOUNT=0x[0-9a-fA-F]{40}$ && ${rows[2]} =~ ^IO_ACCOUNT=0x[0-9a-fA-F]{40}$ ]] || fail '账户配置不完整'
 xyz=${rows[1]#*=}; io=${rows[2]#*=}; ref=${rows[0]#*=}
 [[ ${xyz,,} == "${io,,}" && ${xyz,,} != "${ref,,}" && ! $xyz =~ ^0x0+$ && ! $ref =~ ^0x0+$ ]] || fail '原机公开账户不一致'
+old_dex_stopped() {
+  local load active sub main_pid ctrl_pid unit_user ge=0 pg=0
+  load=$(systemctl show -p LoadState --value trading-platform-dex.service)
+  active=$(systemctl show -p ActiveState --value trading-platform-dex.service)
+  sub=$(systemctl show -p SubState --value trading-platform-dex.service)
+  main_pid=$(systemctl show -p MainPID --value trading-platform-dex.service)
+  ctrl_pid=$(systemctl show -p ControlPID --value trading-platform-dex.service)
+  unit_user=$(systemctl show -p User --value trading-platform-dex.service)
+  [[ ($load == loaded || $load == not-found || $load == masked) &&
+     $active == inactive && $sub == dead && $main_pid == 0 && $ctrl_pid == 0 ]] || return 1
+  if [[ $load == loaded && $unit_user != trading-platform-dex ]]; then return 1; fi
+  getent passwd trading-platform-dex >/dev/null || ge=$?
+  if [[ $ge == 0 ]]; then
+    pgrep -u trading-platform-dex >/dev/null || pg=$?
+    [[ $pg == 1 ]] || return 1
+  elif [[ $ge != 2 ]]; then
+    return 1
+  fi
+  return 0
+}
+unpack_work() {
+  work=$(mktemp -d /opt/.xyz-ladder.XXXXXXXX)
+  trap 'rm -rf -- "$work"' EXIT
+  mkdir -p "$work/src" "$work/live" "$work/ladder"
+# EMBED_LADDER
+  printf '{"type":"module"}\n' >"$work/package.json"
+  chmod 755 "$work" "$work"/{src,live,ladder}
+  chmod 644 "$work/package.json" "$work"/*/*.ts
+}
+run_ladder_tool() {
+  local tool_unit=$1 tool_flag=$2 use_flock=$3
+  local cmd=("$node" "$work/ladder/run.ts" "$tool_flag")
+  if [[ $use_flock == true ]]; then
+    cmd=(/usr/bin/flock -n -F .lock "${cmd[@]}")
+  fi
+  systemd-run --quiet --pipe --wait --collect --unit="$tool_unit" -p User=xyz-io-ladder -p Group=xyz-io-ladder \
+    -p StateDirectory=xyz-io-ladder -p StateDirectoryMode=0700 -p WorkingDirectory=/var/lib/xyz-io-ladder \
+    -p ProtectSystem=strict -p PrivateNetwork=yes -p NoNewPrivileges=yes -p LimitCORE=0 -p UMask=0077 \
+    -p "EnvironmentFile=$accounts" -p "LoadCredential=agent:$conf/agent" "${cmd[@]}"
+}
+if [[ $mode == --diagnose ]]; then
+  state=/var/lib/xyz-io-ladder
+  printf '=== xyz-io-ladder.service ===\n'
+  systemctl show -p LoadState,ActiveState,SubState,MainPID,ControlPID,Result,ExecMainStatus "$unit" || true
+  printf '=== trading-platform-dex.service ===\n'
+  systemctl show -p LoadState,ActiveState,SubState,MainPID,ControlPID,User trading-platform-dex.service || true
+  ge=0; getent passwd trading-platform-dex >/dev/null || ge=$?
+  if [[ $ge == 0 ]]; then
+    pg=0; pgrep -u trading-platform-dex >/dev/null || pg=$?
+    printf 'old_dex_proc=%s\n' "$([[ $pg == 0 ]] && echo active || [[ $pg == 1 ]] && echo none || echo error)"
+  else
+    printf 'old_dex_user=%s\n' "$([[ $ge == 2 ]] && echo absent || echo error)"
+  fi
+  printf 'paused=%s upgrading=%s agent=%s\n' \
+    "$([[ -e $conf/paused ]] && echo yes || echo no)" \
+    "$([[ -e $app/.upgrading ]] && echo yes || echo no)" \
+    "$([[ -f $conf/agent && ! -L $conf/agent ]] && echo present || echo missing)"
+  if systemctl is-active --quiet "$unit"; then
+    live=$(curl --noproxy '*' -fsS --max-time 1 -H 'X-XYZ-Lab: 1' http://127.0.0.1:18745/v1/ladder 2>/dev/null || true)
+    if [[ -n $live && $live != *'0x'* ]]; then
+      printf 'live_view=%s\n' "$live"
+    else
+      printf 'live_view=unavailable\n'
+    fi
+  fi
+  if [[ -f $conf/agent && ! -L $conf/agent && -f $state/state.json && ! -L $state/state.json ]] && id -u xyz-io-ladder >/dev/null 2>&1; then
+    unpack_work
+    diag_out=$(run_ladder_tool xyz-io-ladder-diagnose --diagnose false) || fail '无法读取账本诊断'
+    [[ $diag_out != *'0x'* ]] || fail '诊断输出异常'
+    printf 'store_diagnosis=%s\n' "$diag_out"
+  else
+    printf 'store_diagnosis=missing\n'
+  fi
+  printf '=== recent journal ===\n'
+  journalctl -u "$unit" --no-pager -n 30 2>/dev/null || true
+  exit 0
+fi
+if [[ $mode == --recover-uncertain ]]; then
+  state=/var/lib/xyz-io-ladder
+  old_dex_stopped || fail '旧 DEX 还在运行或状态未知，拒绝恢复'
+  [[ -d $app && ! -L $app && $(stat -c %u:%a "$app") == 0:755 ]] || fail '原执行程序目录无效'
+  [[ -d $conf && ! -L $conf && $(stat -c %u:%a "$conf") == 0:755 ]] || fail '独立配置异常'
+  [[ -f $conf/agent && ! -L $conf/agent && $(stat -c %u:%a "$conf/agent") == 0:600 ]] || fail '独立授权缺失'
+  [[ -f $conf/identity && ! -L $conf/identity && $(stat -c %u:%a "$conf/identity") == 0:600 &&
+     $(id -u xyz-io-ladder) != 0 && $(id -Gn xyz-io-ladder) == xyz-io-ladder &&
+     $(getent passwd xyz-io-ladder) == *:/nonexistent:/usr/sbin/nologin ]] &&
+    getent passwd xyz-io-ladder | cmp -s - "$conf/identity" || fail '独立服务身份不符'
+  act_state=$(systemctl show -p ActiveState --value "$unit")
+  sub_state=$(systemctl show -p SubState --value "$unit")
+  [[ ( ( $act_state == inactive && $sub_state == dead ) ||
+       ( $act_state == failed && $sub_state == failed ) ) &&
+     $(systemctl show -p MainPID --value "$unit") == 0 &&
+     $(systemctl show -p ControlPID --value "$unit") == 0 ]] || fail '请先停止 xyz-io-ladder.service 再恢复'
+  pg=0; pgrep -u xyz-io-ladder >/dev/null || pg=$?
+  [[ $pg == 1 ]] || fail '仍有 xyz-io-ladder 活跃进程'
+  [[ -d $state && ! -L $state && $(stat -c %U:%a "$state") == xyz-io-ladder:700 &&
+     -f $state/state.json && ! -L $state/state.json && $(stat -c %U:%a "$state/state.json") == xyz-io-ladder:600 ]] ||
+    fail '没有有效的既有账本'
+  unpack_work
+  rec_out=$(run_ladder_tool xyz-io-ladder-recover --clear-uncertain true) || fail '不满足受控解除条件，保留原有停新与账本'
+  printf '已解除 stop=uncertain：%s\n' "$rec_out"
+  if [[ -e $conf/paused || -L $conf/paused ]]; then
+    printf '保留原有手动停新标记 /etc/xyz-io-ladder/paused。\n'
+  fi
+  exit 0
+fi
 if ! systemctl is-active --quiet "$unit"; then
   env -i PATH="$PATH" "$node" -e 'const s=require("node:net").createServer();s.once("error",()=>process.exit(1));s.listen(18745,"127.0.0.1",()=>s.close())' ||
     fail '执行器回环端口已被占用'
 fi
-[[ $(systemctl show -p ActiveState --value trading-platform-dex.service) == inactive &&
-   $(systemctl show -p LoadState --value trading-platform-dex.service) == loaded ]] || fail '旧 DEX 还在运行或状态未知，未接管'
-if pgrep -u trading-platform-dex >/dev/null; then fail '旧签名进程仍在运行'; else [[ $? == 1 ]] || fail '无法核实旧签名身份'; fi
-work=$(mktemp -d /opt/.xyz-ladder.XXXXXXXX)
-trap 'rm -rf -- "$work"' EXIT
-mkdir -p "$work/src" "$work/live" "$work/ladder"
-# EMBED_LADDER
-printf '{"type":"module"}\n' >"$work/package.json"
-chmod 755 "$work" "$work"/{src,live,ladder}
-chmod 644 "$work/package.json" "$work"/*/*.ts
+old_dex_stopped || fail '旧 DEX 还在运行或状态未知，未接管'
+unpack_work
 cat >"$work/service" <<EOF
 [Unit]
 Description=XYZ IO independent NVDA ladder
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=120
-StartLimitBurst=3
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple
@@ -102,7 +205,8 @@ if [[ -e $app || -L $app ]]; then
     fail '已有其他版本，保留服务和账本，未自动覆盖'
   [[ -d $conf && ! -L $conf && $(stat -c %u:%a "$conf") == 0:755 ]] || fail '独立配置异常'
   if [[ -f $service && ! -L $service ]] && { cmp -s "$work/service" "$service" ||
-      ($upgrade && cmp -s <(sed 's/^MemoryMax=384M$/MemoryMax=256M/' "$work/service") "$service"); }; then
+      ($upgrade && { cmp -s <(sed -e 's/^StartLimitIntervalSec=300$/StartLimitIntervalSec=120/' -e 's/^StartLimitBurst=10$/StartLimitBurst=3/' "$work/service") "$service" ||
+        cmp -s <(sed -e 's/^StartLimitIntervalSec=300$/StartLimitIntervalSec=120/' -e 's/^StartLimitBurst=10$/StartLimitBurst=3/' -e 's/^MemoryMax=384M$/MemoryMax=256M/' "$work/service") "$service"; }); }; then
     [[ -f $conf/agent && ! -L $conf/agent && $(stat -c %u:%a "$conf/agent") == 0:600 ]] || fail '独立授权缺失，拒绝重建'
     if ! $upgrade; then printf '版本一致，保留授权及账本，不重启运行中的服务。\n'; fi
   else
@@ -200,6 +304,7 @@ if $upgrade; then
   r11_hash=72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5
   r17_hash=2c484bddc5523c327aec81be9cb8e8451132d3ab6fd518ddddd9c61588ce953c
   r18_hash=c04ab22f9bd507a5a66b486548feaa8565d0d0d41ecfec572926d73ea7ea671e
+  r19_hash=82ff1d5c3b80f00300a95f68a3dcc45ad504191e334011901a3f7d66d0e270f9
   paused=$conf/paused
   state=/var/lib/xyz-io-ladder
   [[ ! -e $conf/installing && ! -L $conf/installing && $(stat -c %u:%a "$service") == 0:644 &&
@@ -227,8 +332,11 @@ if $upgrade; then
   elif [[ $prior == "$r18_hash" ]]; then
     backup=$app.r18
     prior_policy=carry-v2
+  elif [[ $prior == "$r19_hash" ]]; then
+    backup=$app.r19
+    prior_policy=carry-v2
   else
-    fail '仅支持从正式 r11、r13–r17 或 r18 升级，原程序和备份保留'
+    fail '仅支持从正式 r11、r13–r17、r18 或 r19 升级，原程序和备份保留'
   fi
   [[ ! -e $backup && ! -L $backup ]] || fail '已有对应版本备份，原程序和备份保留'
   baseline=$(flat_report before 0 "$prior_policy") || fail '当前未核实双腿空仓无单或仍有在途，原执行器保持运行'

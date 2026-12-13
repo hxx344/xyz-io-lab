@@ -178,11 +178,13 @@ export type SignerSupervisorOptions = {
   maxRestarts?: number;
   windowMs?: number;
   backoffMs?: readonly number[];
+  maxTimeoutsBeforeRespawn?: number;
   onFatal?: () => void;
+  onEvent?: (code: string, meta?: Record<string, string | number | boolean>) => void;
   spawnClient?: (onExit: () => void) => Promise<SignerClient>;
 };
 
-// 常驻签名子进程守护：子进程意外退出时在有限窗口内自动退避重建并预热 JIT；超出上限抛出 SIGNER_FATAL 交由 systemd 重启。
+// 常驻签名子进程守护：子进程意外退出时在有限窗口内自动退避重建并预热 JIT；SIGN_TIMEOUT 时先核验存活避免单次抖动误杀重建；超出上限抛出 SIGNER_FATAL 交由 systemd 重启。
 export async function createSignerSupervisor(
   signerPath: string,
   agent: string,
@@ -191,6 +193,7 @@ export async function createSignerSupervisor(
   const maxRestarts = opts.maxRestarts ?? 3;
   const windowMs = opts.windowMs ?? 60_000;
   const backoffMs = opts.backoffMs ?? [50, 200, 500];
+  const maxTimeoutsBeforeRespawn = opts.maxTimeoutsBeforeRespawn ?? 3;
   const closeController = new AbortController();
   const trackedClosed = new Set<Promise<void>>();
   const trackClosed = (p?: Promise<void>) => {
@@ -206,9 +209,11 @@ export async function createSignerSupervisor(
   let restartTimes: number[] = [];
   let respawning: Promise<SignerClient> | null = null;
   let restarts = 0;
+  let consecutiveTimeouts = 0;
 
   const handleUnexpectedExit = () => {
     if (closed || fatal || respawning) return;
+    opts.onEvent?.('SIGNER_UNEXPECTED_EXIT');
     void respawn().catch(() => {});
   };
 
@@ -224,11 +229,14 @@ export async function createSignerSupervisor(
       restartTimes = restartTimes.filter(t => now - t <= windowMs);
       if (restartTimes.length >= maxRestarts) {
         fatal = true;
+        opts.onEvent?.('SIGNER_FATAL', { restarts, windowCount: restartTimes.length });
         opts.onFatal?.();
         throw Error('SIGNER_FATAL');
       }
       const delay = backoffMs[Math.min(restartTimes.length, backoffMs.length - 1)] ?? 200;
       restartTimes.push(now);
+      consecutiveTimeouts = 0;
+      opts.onEvent?.('SIGNER_RESPAWN', { attempt: restartTimes.length, delayMs: delay });
       try { current.close(); } catch {}
       if (delay > 0) {
         try { await pause(delay, undefined, { signal: closeController.signal }); }
@@ -241,6 +249,7 @@ export async function createSignerSupervisor(
       } catch {
         if (closed) throw Error('SIGNER_CLOSED');
         fatal = true;
+        opts.onEvent?.('SIGNER_FATAL', { restarts, spawnFailed: true });
         opts.onFatal?.();
         throw Error('SIGNER_FATAL');
       }
@@ -250,6 +259,7 @@ export async function createSignerSupervisor(
         throw Error('SIGNER_CLOSED');
       }
       current = next;
+      consecutiveTimeouts = 0;
       restarts++;
       return current;
     })();
@@ -269,14 +279,40 @@ export async function createSignerSupervisor(
       if (fatal) throw Error('SIGNER_FATAL');
       if (!current.alive()) await respawn();
       try {
-        return await current.sign(group);
+        const payload = await current.sign(group);
+        consecutiveTimeouts = 0;
+        return payload;
       } catch (err) {
         const code = err instanceof Error ? err.message : '';
         if (!recoverable.has(code)) throw err;
+        if (code === 'SIGN_TIMEOUT' && current.alive()) {
+          consecutiveTimeouts++;
+          if (consecutiveTimeouts < maxTimeoutsBeforeRespawn) {
+            opts.onEvent?.('SIGN_TIMEOUT_ALIVE', { consecutive: consecutiveTimeouts, max: maxTimeoutsBeforeRespawn });
+            throw Error('STALE_BOOK');
+          }
+          opts.onEvent?.('SIGN_TIMEOUT_RESPAWN', { consecutive: consecutiveTimeouts });
+        } else {
+          opts.onEvent?.('SIGNER_RECOVER', { code: /^[A-Z_]{2,40}$/.test(code) ? code : 'SIGNER_ERROR' });
+        }
         await respawn();
         // 仅在原订单仍在极短有效窗口内时重试一次签名，否则交由引擎按新盘口重评。
         if (Date.now() - group.nonce >= 800) throw Error('STALE_BOOK');
-        return current.sign(group);
+        try {
+          const retried = await current.sign(group);
+          consecutiveTimeouts = 0;
+          return retried;
+        } catch (retryErr) {
+          const retryCode = retryErr instanceof Error ? retryErr.message : '';
+          if (retryCode === 'SIGN_TIMEOUT') {
+            if (current.alive()) {
+              consecutiveTimeouts = 1;
+              opts.onEvent?.('SIGN_TIMEOUT_ALIVE', { consecutive: consecutiveTimeouts, max: maxTimeoutsBeforeRespawn });
+            }
+            throw Error('STALE_BOOK');
+          }
+          throw retryErr;
+        }
       }
     },
     close() {

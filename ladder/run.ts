@@ -3,40 +3,164 @@ import { existsSync, lstatSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { account, check, Trace, type Group } from '../live/common.ts';
+import { account, check, codeOf, Trace, type Group } from '../live/common.ts';
 import { client } from '../live/network.ts';
 import { agentExpiry } from '../live/venue.ts';
 import { startStream } from '../src/reference-stream.ts';
 import type { LiveBookTick } from '../src/reference-types.ts';
 import { engine } from './engine.ts';
 import { createSignerSupervisor } from './signer.ts';
-import { digest, journal } from './store.ts';
+import { clearUncertain, diagnoseStore, digest, journal } from './store.ts';
 
 const signer = fileURLToPath(new URL('./signer.ts', import.meta.url));
 const syncOpts = { encoding: 'utf8' as const, timeout: 1500, maxBuffer: 8192, stdio: ['ignore', 'pipe', 'ignore'] as ('ignore' | 'pipe')[] };
+const AUTH_ERROR_CODES = new Set([
+  'AGENT_OWNER_MISMATCH', 'AGENT_NOT_LISTED', 'AGENT_EXPIRING', 'API_WALLET_REQUIRED', 'PRIMARY_ACCOUNT_REQUIRED', 'DUPLICATE_AGENT',
+]);
 
-function execAsync(file: string, args: string[], timeout: number, signal?: AbortSignal): Promise<{ code: number; stdout: string }> {
+export type ExecResult = { code: number; stdout: string };
+
+export function execAsync(file: string, args: string[], timeout: number, signal?: AbortSignal): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(Error('ABORTED')); return; }
     execFile(file, args, { encoding: 'utf8', timeout, maxBuffer: 8192, signal }, (err, stdout) => {
       if (!err) { resolve({ code: 0, stdout }); return; }
-      const code = (err as NodeJS.ErrnoException & { code?: number | string }).code;
-      if (typeof code === 'number') { resolve({ code, stdout: stdout ?? '' }); return; }
-      reject(err);
+      const e = err as NodeJS.ErrnoException & { code?: number | string; killed?: boolean; signal?: string | null };
+      if (e.name === 'AbortError' || signal?.aborted) { reject(Error('ABORTED')); return; }
+      if (e.killed || e.code === 'ETIMEDOUT' || e.signal === 'SIGTERM' || e.signal === 'SIGKILL') {
+        reject(Error('GUARD_TIMEOUT'));
+        return;
+      }
+      if (typeof e.code === 'number') { resolve({ code: e.code, stdout: stdout ?? '' }); return; }
+      reject(Error('GUARD_EXEC_FAILED'));
     });
   });
 }
 
-// 非阻塞异步校验旧 DEX 写入服务与进程已完全停止，避免 systemctl/pgrep 同步阻塞热路径事件循环。
-async function guard(signal?: AbortSignal) {
-  const fields = ['LoadState=loaded', 'ActiveState=inactive', 'SubState=dead', 'MainPID=0', 'ControlPID=0', 'User=trading-platform-dex'];
-  const [sys, other] = await Promise.all([
-    execAsync('/usr/bin/systemctl', ['show', 'trading-platform-dex.service', '--all',
-      '--property=LoadState,ActiveState,SubState,MainPID,ControlPID,User'], 1500, signal),
-    execAsync('/usr/bin/pgrep', ['-u', 'trading-platform-dex'], 1000, signal),
-  ]);
-  const lines = sys.stdout.trim().split('\n');
-  check(sys.code === 0 && lines.length === fields.length && fields.every(f => lines.includes(f)) && other.code === 1, 'OLD_WRITER');
+// 允许旧 DEX 单元处于 loaded / not-found / masked，均强制要求无运行中单元且无活跃 trading-platform-dex 进程。
+export function isOldDexStopped(sysCode: number, sysStdout: string, pgrepCode: number, getentCode?: number): boolean {
+  if (sysCode !== 0) return false;
+  const props = new Map<string, string>();
+  for (const line of sysStdout.trim().split('\n')) {
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    props.set(line.slice(0, eq), line.slice(eq + 1));
+  }
+  const loadState = props.get('LoadState');
+  if (loadState !== 'loaded' && loadState !== 'not-found' && loadState !== 'masked') return false;
+  if (props.get('ActiveState') !== 'inactive' || props.get('SubState') !== 'dead') return false;
+  if (props.get('MainPID') !== '0' || props.get('ControlPID') !== '0') return false;
+  if (loadState === 'loaded' && props.get('User') !== 'trading-platform-dex') return false;
+  if (pgrepCode === 0) return false;
+  if (pgrepCode === 1) return true;
+  // 部分 procps 在用户不存在时返回 2；仅当 getent passwd 确认用户不存在（code===2）才放行。
+  return getentCode === 2;
+}
+
+// 非阻塞异步校验旧 DEX 写入服务与进程已完全停止；偶发超时先快速复试 1 次。
+export async function guard(signal?: AbortSignal, runCmd: typeof execAsync = execAsync) {
+  const runCheck = async () => {
+    const [sys, other] = await Promise.all([
+      runCmd('/usr/bin/systemctl', ['show', 'trading-platform-dex.service', '--all',
+        '--property=LoadState,ActiveState,SubState,MainPID,ControlPID,User'], 1500, signal),
+      runCmd('/usr/bin/pgrep', ['-u', 'trading-platform-dex'], 1000, signal),
+    ]);
+    let getentCode: number | undefined;
+    if (other.code !== 0 && other.code !== 1) {
+      const ge = await runCmd('/usr/bin/getent', ['passwd', 'trading-platform-dex'], 1000, signal);
+      getentCode = ge.code;
+    }
+    check(isOldDexStopped(sys.code, sys.stdout, other.code, getentCode), 'OLD_WRITER');
+  };
+  try {
+    await runCheck();
+  } catch (err) {
+    if (codeOf(err) === 'GUARD_TIMEOUT' && !signal?.aborted) {
+      await runCheck();
+      return;
+    }
+    throw err;
+  }
+}
+
+export type ManagedStreamOptions = {
+  onEvent: (event: Record<string, unknown>) => void;
+  onBook: (tick: LiveBookTick) => void;
+  onReset: () => void;
+  log?: (line: string) => void;
+  signal?: AbortSignal;
+  rebuildDelayMs?: number;
+  openStream?: typeof startStream;
+};
+
+// 当 WS 关闭握手超时（onStuck）时，在进程内隔离旧实例回调并重建 startStream，避免直接退出撞穿 systemd 启动限频。
+export function startManagedStream(opts: ManagedStreamOptions): () => void {
+  const openStream = opts.openStream ?? startStream;
+  const rebuildDelayMs = opts.rebuildDelayMs ?? 500;
+  let closed = Boolean(opts.signal?.aborted);
+  let streamGen = 0;
+  let activeClose: (() => void) | null = null;
+  let rebuildTimer: NodeJS.Timeout | undefined;
+  let rebuildCount = 0;
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    streamGen++;
+    if (rebuildTimer) {
+      clearTimeout(rebuildTimer);
+      rebuildTimer = undefined;
+    }
+    const prev = activeClose;
+    activeClose = null;
+    try { prev?.(); } catch {}
+  };
+
+  opts.signal?.addEventListener('abort', cleanup, { once: true });
+
+  const launch = () => {
+    if (closed || opts.signal?.aborted) return;
+    const gen = ++streamGen;
+    let stuckHandled = false;
+    activeClose = openStream(
+      null,
+      event => {
+        if (closed || gen !== streamGen) return;
+        opts.onEvent(event);
+      },
+      () => {
+        if (closed || opts.signal?.aborted || gen !== streamGen || stuckHandled) return;
+        stuckHandled = true;
+        streamGen++;
+        rebuildCount++;
+        opts.log?.(`[ladder-stream] STREAM_STUCK_REBUILD count=${rebuildCount}`);
+        const staleClose = activeClose;
+        activeClose = null;
+        try { staleClose?.(); } catch {}
+        opts.onReset();
+        rebuildTimer = setTimeout(() => {
+          rebuildTimer = undefined;
+          launch();
+        }, rebuildDelayMs);
+        rebuildTimer.unref();
+      },
+      undefined,
+      true,
+      {
+        symbols: ['NVDA'],
+        onBook: tick => {
+          if (closed || gen !== streamGen) return;
+          opts.onBook(tick);
+        },
+      },
+    );
+  };
+
+  launch();
+  return () => {
+    opts.signal?.removeEventListener('abort', cleanup);
+    cleanup();
+  };
 }
 
 export function statusServer(view: () => object) {
@@ -61,20 +185,48 @@ async function run() {
   const user = account(process.env.XYZ_ACCOUNT);
   check(user === account(process.env.IO_ACCOUNT) && user !== account(process.env.XYZ_REFERENCE), 'ACCOUNT_BINDING');
   const agent = account(execFileSync(process.execPath, [signer, '--address'], syncOpts).trim());
-  const store = journal(process.env.STATE_DIRECTORY!, digest(user + '/' + agent));
-  if (process.argv[2] === '--enroll') {
+  const identity = digest(user + '/' + agent);
+  const mode = process.argv[2];
+  const lastRunLogs = new Map<string, number>();
+  const emitRunLog = (key: string, code: string, extra?: Record<string, string | number | boolean>, throttleMs = 60_000) => {
+    const now = Date.now();
+    const dedupeKey = `${key}:${code}`;
+    const prevAt = lastRunLogs.get(dedupeKey) ?? -Infinity;
+    if (throttleMs > 0 && now >= prevAt && now - prevAt < throttleMs) return;
+    lastRunLogs.set(dedupeKey, now);
+    if (lastRunLogs.size > 128) lastRunLogs.delete(lastRunLogs.keys().next().value!);
+    const body = extra ? Object.entries(extra).map(([k, v]) => `${k}=${v}`).join(' ') : '';
+    console.error(`[ladder-run] ${code}${body ? ' ' + body : ''}`);
+  };
+
+  if (mode === '--diagnose') {
+    check(process.env.STATE_DIRECTORY === '/var/lib/xyz-io-ladder', 'EXPLICIT_MODE');
+    process.stdout.write(JSON.stringify(diagnoseStore(process.env.STATE_DIRECTORY!, identity)) + '\n');
+    return;
+  }
+  if (mode === '--clear-uncertain') {
+    check(process.env.STATE_DIRECTORY === '/var/lib/xyz-io-ladder', 'EXPLICIT_MODE');
+    const cleared = clearUncertain(process.env.STATE_DIRECTORY!, identity, line => console.error(line));
+    process.stdout.write(JSON.stringify(cleared) + '\n');
+    return;
+  }
+
+  const store = journal(process.env.STATE_DIRECTORY!, identity, { log: line => console.error(line) });
+  if (mode === '--enroll') {
     if (existsSync(process.env.STATE_DIRECTORY + '/state.json')) store.read();
     else store.init();
     return;
   }
-  check(process.argv[2] === '--nvda-12x3' && process.env.STATE_DIRECTORY === '/var/lib/xyz-io-ladder', 'EXPLICIT_MODE');
+  check(mode === '--nvda-12x3' && process.env.STATE_DIRECTORY === '/var/lib/xyz-io-ladder', 'EXPLICIT_MODE');
   const state = store.read();
   const net = client(new Trace());
   const stopController = new AbortController();
   let stopping = false;
   const signerSupervisor = await createSignerSupervisor(signer, agent, {
+    onEvent: (code, meta) => emitRunLog('signer:' + code, code, meta, 60_000),
     onFatal: () => {
       if (stopping) return;
+      emitRunLog('signer', 'SIGNER_FATAL', undefined, 0);
       console.error('独立签名子进程重建失败，退出以交由 systemd 重启');
       process.exit(1);
     },
@@ -91,6 +243,7 @@ async function run() {
   const tickEpochs = new WeakMap<LiveBookTick, object>();
 
   let approval: 'ready' | 'checking' | 'authorization' | 'blocked' | 'network' = 'checking';
+  let guardTimeouts = 0;
   const app = engine(state, {
     user,
     symbol: 'NVDA',
@@ -100,26 +253,36 @@ async function run() {
     syncWalAsync: store.syncWalAsync,
     preopenWal: store.preopenWal,
     background: true,
+    log: line => console.error(line),
     pause: () => pausedCache,
     valid: tick => tickEpochs.get(tick) === streamEpoch,
     venue: { ...net, feed: { ready: () => false, book: () => undefined, pushes: [], polluted: () => false } },
     verify: async () => {
       try {
         await guard(stopController.signal);
+        guardTimeouts = 0;
         const until = await agentExpiry(net.info, user, agent, Date.now);
+        if (approval !== 'ready') emitRunLog('approval', 'APPROVAL_READY', { from: approval }, 0);
         approval = 'ready';
         return until;
       } catch (err) {
-        const code = err instanceof Error ? err.message : '';
-        approval = code === 'AGENT_OWNER_MISMATCH' || code === 'AGENT_NOT_LISTED' ? 'authorization'
-          : code === 'INFO_UNAVAILABLE' ? 'network' : 'blocked';
+        const code = codeOf(err);
+        if (code === 'GUARD_TIMEOUT') guardTimeouts++;
+        else guardTimeouts = 0;
+        const nextApproval: typeof approval = AUTH_ERROR_CODES.has(code) ? 'authorization'
+          : code === 'INFO_UNAVAILABLE' || code === 'POSITION_UNAVAILABLE' || code === 'OLD_POSITION' ? 'network'
+          : code === 'GUARD_TIMEOUT' && guardTimeouts < 5 ? 'checking'
+          : 'blocked';
+        emitRunLog('approval:' + nextApproval, code, { from: approval, to: nextApproval, guardTimeouts }, nextApproval === approval ? 60_000 : 0);
+        approval = nextApproval;
         throw err;
       }
     },
     sign: (group: Group) => signerSupervisor.sign(group),
-    onFatal: () => {
+    onFatal: err => {
       if (stopping) return;
-      console.error('独立执行器遭遇致命持久化或签名异常，保留原有账本并退出');
+      emitRunLog('fatal', codeOf(err), undefined, 0);
+      console.error('独立执行器遭遇致命持久化或签名异常，原因 ' + codeOf(err) + '，保留原有账本并退出');
       process.exit(1);
     },
   });
@@ -127,7 +290,9 @@ async function run() {
   const server = statusServer(() => {
     pausedCache = checkPaused();
     const result = app.view();
-    return approval === 'ready' ? result : {
+    if (approval === 'ready') return result;
+    if (approval === 'checking' && (result.reason === 'partial' || result.reason === 'loss' || result.reason === 'uncertain')) return result;
+    return {
       ...result,
       state: approval === 'authorization' || approval === 'checking' ? 'waiting' : 'attention',
       reason: approval,
@@ -143,9 +308,10 @@ async function run() {
     draining = true;
     const next = queuedTick;
     queuedTick = null;
-    const job = app.step(next).catch(() => {
+    const job = app.step(next).catch(err => {
       if (stopping) return;
-      console.error('独立执行器中止，保留原有账本');
+      emitRunLog('step', codeOf(err), undefined, 0);
+      console.error('独立执行器中止，原因 ' + codeOf(err) + '，保留原有账本');
       process.exit(1);
     }).finally(() => {
       draining = false;
@@ -159,9 +325,17 @@ async function run() {
     if (event.kind === 'connect' || event.kind === 'disconnect' || (event.kind === 'gap' && !event.symbol)) {
       streamEpoch = {};
       app.onGap(false);
+      if (event.kind === 'disconnect') {
+        const why = typeof event.reason === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(event.reason) ? event.reason.toUpperCase() : 'UNKNOWN';
+        emitRunLog('ws:disconnect', 'WS_DISCONNECT', { reason: why }, 60_000);
+      } else if (event.kind === 'connect') {
+        emitRunLog('ws:connect', 'WS_CONNECT', undefined, 60_000);
+      }
     } else if (event.kind === 'gap' && event.symbol === 'xyz:NVDA|entropy:NVDA') {
       streamEpoch = {};
-      app.onGap(event.reason === 'l2_conflict');
+      const fullReset = event.reason === 'l2_conflict';
+      app.onGap(fullReset);
+      if (fullReset) emitRunLog('ws:conflict', 'WS_L2_CONFLICT', undefined, 60_000);
     }
   };
   const onBook = (tick: LiveBookTick) => {
@@ -171,7 +345,7 @@ async function run() {
     drain();
   };
 
-  const close = startStream(null, onEvent, () => { if (!stopping) process.exit(1); }, undefined, true, { symbols: ['NVDA'], onBook });
+  const close = startManagedStream({ onEvent, onBook, onReset: () => { streamEpoch = {}; queuedTick = null; app.onGap(false); }, log: line => console.error(line), signal: stopController.signal });
   const beginStop = () => {
     if (stopping) return;
     stopping = true;
@@ -225,4 +399,4 @@ async function run() {
   const forceExit = setTimeout(() => process.exit(0), 1000);
   forceExit.unref();
 }
-if (import.meta.main) run().catch(() => { console.error('独立执行器中止，保留原有账本'); process.exit(1); });
+if (import.meta.main) run().catch(err => { console.error('独立执行器中止，原因 ' + codeOf(err) + '，保留原有账本'); process.exit(1); });

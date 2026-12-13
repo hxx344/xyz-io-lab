@@ -154,9 +154,38 @@ function validWalEntry(entry: unknown, expectedIdentity: string): entry is WalEn
 
 // 初装时一次性写入。支持无损读取旧 version:1 账本；停新核账未发生写操作时绝不触碰磁盘 state.json。
 // 热路径通过预打开的 intent.wal 做单次 writeSync（~0.04ms），随后非阻塞 fdatasync；fd 退休等待在途 fdatasync 结束杜绝复用竞态。
-export function journal(dir: string, identity: string) {
+export type JournalOptions = {
+  log?: (line: string) => void;
+};
+
+function emitStoreLog(log: ((line: string) => void) | undefined, code: string, extra?: Record<string, number | string | boolean>) {
+  if (!log) return;
+  const body = extra ? Object.entries(extra).map(([k, v]) => `${k}=${v}`).join(' ') : '';
+  log(`[ladder-store] ${code}${body ? ' ' + body : ''}`);
+}
+
+function validateLoadedState(raw: unknown, identity: string, now = Date.now()): State {
+  const s = raw as State;
+  check(!!s && typeof s === 'object' && !Array.isArray(s), 'WRONG_STATE');
+  check((s.version === 1 || s.version === 2) && s.identity === identity && integer(s.nonce) <= now && integer(s.cycles) >= 0 &&
+    (s.stop === null || s.stop === 'loss' || s.stop === 'partial' || s.stop === 'uncertain') &&
+    (s.cycle === null || (s.cycle.intent.identity === identity &&
+      Math.max(s.cycle.intent.groups.at(-1)?.nonce ?? 0, s.cycle.lastMiss?.nonce ?? 0) === s.nonce)) &&
+    (s.stop || cash(s.total) > -parseUnits('1')), 'WRONG_STATE');
+  if (s.lastFillBook !== undefined) check(validWatermark(s.lastFillBook), 'WRONG_STATE');
+  if (s.circuit !== undefined) check(validCircuit(s.circuit), 'WRONG_STATE');
+  if (s.layersMeta !== undefined) check(Array.isArray(s.layersMeta) && s.layersMeta.every(validLayerMeta), 'WRONG_STATE');
+  if (s.cycleFundingUnits !== undefined) {
+    check(typeof s.cycleFundingUnits === 'string', 'WRONG_STATE');
+    parseUnits(s.cycleFundingUnits);
+  }
+  return s;
+}
+
+export function journal(dir: string, identity: string, opts: JournalOptions = {}) {
   const path = join(dir, 'state.json');
   const walPath = join(dir, 'intent.wal');
+  const log = opts.log;
   let walFd: number | null = null;
   const fdLifecycle = new Map<number, { inFlight: number; pendingClose: boolean }>();
   let flushChain: Promise<void> = Promise.resolve();
@@ -246,23 +275,27 @@ export function journal(dir: string, identity: string) {
     const info = lstatSync(walPath, { throwIfNoEntry: false });
     if (!info?.isFile() || info.size === 0) return;
     const raw = readFileSync(walPath, 'utf8');
+    let corrupt = 0;
+    let replayed = 0;
     for (const line of raw.split('\n')) {
       if (!line.trim()) continue;
       let parsed: { data?: unknown; checksum?: unknown };
-      try { parsed = JSON.parse(line); } catch { s.stop ??= 'uncertain'; continue; }
+      try { parsed = JSON.parse(line); } catch { s.stop ??= 'uncertain'; corrupt++; continue; }
       if (typeof parsed.data !== 'string' || digest(parsed.data) !== parsed.checksum) {
         s.stop ??= 'uncertain';
+        corrupt++;
         continue;
       }
       let rawEntry: unknown;
-      try { rawEntry = JSON.parse(parsed.data); } catch { s.stop ??= 'uncertain'; continue; }
+      try { rawEntry = JSON.parse(parsed.data); } catch { s.stop ??= 'uncertain'; corrupt++; continue; }
       if (!validWalEntry(rawEntry, identity)) {
         s.stop ??= 'uncertain';
+        corrupt++;
         continue;
       }
       if (rawEntry.nonce <= s.nonce) continue;
       if (!s.cycle) {
-        if (!rawEntry.intent) { s.stop ??= 'uncertain'; continue; }
+        if (!rawEntry.intent) { s.stop ??= 'uncertain'; corrupt++; continue; }
         s.cycle = {
           bands: rawEntry.bands ?? { open: [1], close: [0.25] },
           side: rawEntry.side,
@@ -280,24 +313,16 @@ export function journal(dir: string, identity: string) {
       s.nonce = rawEntry.nonce;
       s.action = rawEntry.action;
       s.stop ??= 'uncertain';
+      replayed++;
     }
+    if (corrupt > 0) emitStoreLog(log, 'WAL_REPLAY_CORRUPT', { corrupt, replayed, stop: s.stop ?? 'null' });
+    else if (replayed > 0) emitStoreLog(log, 'WAL_REPLAY_UNCERTAIN', { replayed, stop: s.stop ?? 'null' });
   }
 
   function read(): State {
     const { data, checksum } = JSON.parse(readFileSync(path, 'utf8'));
     check(typeof data === 'string' && digest(data) === checksum, 'BAD_STATE');
-    const s: State = JSON.parse(data);
-    check((s.version === 1 || s.version === 2) && s.identity === identity && integer(s.nonce) <= Date.now() && integer(s.cycles) >= 0 &&
-      (s.cycle === null || (s.cycle.intent.identity === identity &&
-        Math.max(s.cycle.intent.groups.at(-1)?.nonce ?? 0, s.cycle.lastMiss?.nonce ?? 0) === s.nonce)) &&
-      (s.stop || cash(s.total) > -parseUnits('1')), 'WRONG_STATE');
-    if (s.lastFillBook !== undefined) check(validWatermark(s.lastFillBook), 'WRONG_STATE');
-    if (s.circuit !== undefined) check(validCircuit(s.circuit), 'WRONG_STATE');
-    if (s.layersMeta !== undefined) check(Array.isArray(s.layersMeta) && s.layersMeta.every(validLayerMeta), 'WRONG_STATE');
-    if (s.cycleFundingUnits !== undefined) {
-      check(typeof s.cycleFundingUnits === 'string', 'WRONG_STATE');
-      parseUnits(s.cycleFundingUnits);
-    }
+    const s = validateLoadedState(JSON.parse(data), identity);
     // 仅在内存补齐 v2 默认字段，绝不写盘以保持旧 state.json 零篡改。
     const normalized: State = {
       ...s,
@@ -323,4 +348,152 @@ export function journal(dir: string, identity: string) {
     flush: () => flushChain,
     close,
   };
+}
+
+export type StoreDiagnosis = {
+  ok: boolean;
+  stateExists: boolean;
+  version: number | null;
+  stop: State['stop'];
+  action: State['action'];
+  nonce: number | null;
+  cycles: number | null;
+  hasCycle: boolean;
+  cycleHalt: boolean;
+  cycleGroups: number;
+  layersMetaCount: number;
+  cashUsdc: number | null;
+  aboveStopLine: boolean;
+  wal: {
+    exists: boolean;
+    sizeBytes: number;
+    totalLines: number;
+    validLines: number;
+    corruptLines: number;
+    pendingReplayLines: number;
+  };
+  canClearUncertain: boolean;
+  blockers: string[];
+};
+
+// 纯只读诊断账本与 WAL 状态（零写盘、零新建文件、零敏感字段输出）。
+export function diagnoseStore(dir: string, identity: string): StoreDiagnosis {
+  const path = join(dir, 'state.json');
+  const walPath = join(dir, 'intent.wal');
+  const blockers: string[] = [];
+  const stateStat = lstatSync(path, { throwIfNoEntry: false });
+  const walStat = lstatSync(walPath, { throwIfNoEntry: false });
+  const walInfo = {
+    exists: Boolean(walStat),
+    sizeBytes: walStat?.isFile() ? walStat.size : 0,
+    totalLines: 0,
+    validLines: 0,
+    corruptLines: 0,
+    pendingReplayLines: 0,
+  };
+
+  let loaded: State | null = null;
+  if (!stateStat) {
+    blockers.push('MISSING_STATE');
+  } else if (stateStat.isSymbolicLink() || !stateStat.isFile()) {
+    blockers.push('INVALID_STATE_FILE');
+  } else {
+    try {
+      const parsed = JSON.parse(readFileSync(path, 'utf8')) as { data?: unknown; checksum?: unknown };
+      check(typeof parsed.data === 'string' && digest(parsed.data) === parsed.checksum, 'BAD_STATE');
+      loaded = validateLoadedState(JSON.parse(parsed.data), identity);
+    } catch (err) {
+      const code = err instanceof Error && /^[A-Z][A-Z_]{1,50}$/.test(err.message) ? err.message : 'BAD_STATE';
+      blockers.push(code);
+    }
+  }
+
+  let walValid = true;
+  if (walStat) {
+    if (walStat.isSymbolicLink() || !walStat.isFile()) {
+      walValid = false;
+      blockers.push('INVALID_WAL_FILE');
+    } else if (walStat.size > 0) {
+      blockers.push('WAL_NOT_EMPTY');
+      try {
+        const raw = readFileSync(walPath, 'utf8');
+        for (const line of raw.split('\n')) {
+          if (!line.trim()) continue;
+          walInfo.totalLines++;
+          let parsed: { data?: unknown; checksum?: unknown };
+          try { parsed = JSON.parse(line); } catch { walInfo.corruptLines++; continue; }
+          if (typeof parsed.data !== 'string' || digest(parsed.data) !== parsed.checksum) {
+            walInfo.corruptLines++;
+            continue;
+          }
+          let rawEntry: unknown;
+          try { rawEntry = JSON.parse(parsed.data); } catch { walInfo.corruptLines++; continue; }
+          if (!validWalEntry(rawEntry, identity)) {
+            walInfo.corruptLines++;
+            continue;
+          }
+          walInfo.validLines++;
+          if (loaded && rawEntry.nonce > loaded.nonce) walInfo.pendingReplayLines++;
+        }
+      } catch {
+        walValid = false;
+        blockers.push('WAL_READ_FAILED');
+      }
+    }
+  }
+
+  if (loaded) {
+    if (loaded.stop === 'partial') blockers.push('STOP_PARTIAL');
+    else if (loaded.stop === 'loss') blockers.push('STOP_LOSS');
+    else if (loaded.stop !== 'uncertain') blockers.push('NOT_STOPPED');
+    if (loaded.cycle !== null) blockers.push('ACTIVE_CYCLE');
+    if ((loaded.layersMeta?.length ?? 0) > 0) blockers.push('NON_EMPTY_LAYERS_META');
+    if (cash(loaded.total) <= -parseUnits('1')) blockers.push('LOSS_STOP_LINE');
+  }
+
+  const cashUnits = loaded ? cash(loaded.total) : null;
+  return {
+    ok: loaded !== null && walValid,
+    stateExists: Boolean(stateStat),
+    version: loaded ? loaded.version : null,
+    stop: loaded ? loaded.stop : null,
+    action: loaded ? loaded.action : null,
+    nonce: loaded ? (loaded.nonce || null) : null,
+    cycles: loaded ? loaded.cycles : null,
+    hasCycle: loaded ? loaded.cycle !== null : false,
+    cycleHalt: Boolean(loaded?.cycle?.intent.halt),
+    cycleGroups: loaded?.cycle?.intent.groups.length ?? 0,
+    layersMetaCount: loaded?.layersMeta?.length ?? 0,
+    cashUsdc: cashUnits !== null ? Number(cashUnits) / 1e8 : null,
+    aboveStopLine: cashUnits !== null ? cashUnits > -parseUnits('1') : false,
+    wal: walInfo,
+    canClearUncertain: loaded !== null && walValid && blockers.length === 0,
+    blockers,
+  };
+}
+
+// 受控解除 stop='uncertain'：仅在 WAL 为空、无活跃轮次、校验和合法且净现金高于止损线时原子写回；严禁解除 'partial' 与 'loss'。
+export function clearUncertain(dir: string, identity: string, log?: (line: string) => void) {
+  const path = join(dir, 'state.json');
+  const walPath = join(dir, 'intent.wal');
+  const stateStat = lstatSync(path, { throwIfNoEntry: false });
+  check(stateStat && !stateStat.isSymbolicLink() && stateStat.isFile(), 'INVALID_STATE_FILE');
+  const walStat = lstatSync(walPath, { throwIfNoEntry: false });
+  if (walStat) check(!walStat.isSymbolicLink() && walStat.isFile() && walStat.size === 0, 'WAL_NOT_EMPTY');
+  const store = journal(dir, identity, { log });
+  try {
+    const s = store.read();
+    check(s.stop !== 'partial' && s.stop !== 'loss', 'STOP_PERMANENT');
+    check(s.stop === 'uncertain', 'NOT_UNCERTAIN');
+    check(s.cycle === null, 'ACTIVE_CYCLE');
+    check((s.layersMeta?.length ?? 0) === 0, 'NON_EMPTY_LAYERS_META');
+    check(cash(s.total) > -parseUnits('1'), 'LOSS_LIMIT');
+    s.stop = null;
+    store.save(s);
+    const cashUsdc = Number(cash(s.total)) / 1e8;
+    emitStoreLog(log, 'UNCERTAIN_CLEARED', { cycles: s.cycles, cashUsdc });
+    return { cleared: true as const, cycles: s.cycles, cashUsdc };
+  } finally {
+    store.close();
+  }
 }

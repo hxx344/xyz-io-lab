@@ -38,7 +38,10 @@ sudo sed -i 's/^IO_ACCOUNT=.*3$/IO_ACCOUNT=0x00000000000000000000000000000000000
 sed 's/^  systemd-run --quiet/  exit 91\n  systemd-run --quiet/' dist/isolated.sh >dist/interrupted.sh
 if sudo bash dist/interrupted.sh --activate-nvda-12x3 >/dev/null; then exit 1; else [[ $? == 91 ]]; fi
 keyhash=$(sudo sha256sum /etc/xyz-io-ladder/agent)
+# 验证旧 DEX 单元处于 masked 时仍可完成首次安装与接管
+sudo systemctl mask trading-platform-dex.service
 install_ladder
+sudo systemctl unmask trading-platform-dex.service
 [[ $(sudo sha256sum /etc/xyz-io-ladder/agent) == "$keyhash" ]]
 pid=$(systemctl show -p MainPID --value "$unit")
 [[ $pid != 0 ]]
@@ -74,6 +77,7 @@ sudo systemctl reset-failed "$unit"
 sudo systemctl stop "$unit"
 sed -e 's/const until = await agentExpiry(net.info, user, agent, Date.now);/const until = Date.now() + 3600000;/' \
   -e 's/const close = startStream(null, .*);/const close = () => {};/' \
+  -e 's/const close = startManagedStream(.*);/const close = () => {};/' \
   -e '/^  const net = client(new Trace());$/a\  net.info = async q => q.type === "clearinghouseState" ? {time:Date.now(),assetPositions:[]} : [];' \
   -e 's/for attempt in {1..35}/for attempt in {1..9}/' dist/isolated.sh >dist/mock.sh
 # 夹具 1：模拟 r11 旧执行器（无 rolling 字段）。
@@ -84,6 +88,7 @@ grep -Fq 'now - checked >= 1000)' "$app/ladder/engine.ts"
 grep -Fq 'now - checked >= 1000)' dist/mock.sh
 grep -Fq 'const ACCOUNT_REFRESH_MS = 1_000;' "$app/ladder/engine.ts"
 grep -Fq 'c04ab22f9bd507a5a66b486548feaa8565d0d0d41ecfec572926d73ea7ea671e' dist/nvda-ladder.sh
+grep -Fq '82ff1d5c3b80f00300a95f68a3dcc45ad504191e334011901a3f7d66d0e270f9' dist/nvda-ladder.sh
 prior=$(cd "$app" && LC_ALL=C sha256sum ladder/*.ts live/*.ts src/*.ts | sha256sum)
 sed -i "s/72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5/${prior%% *}/" dist/mock.sh
 sed "s/policy: 'carry-v2' as const/policy: 'rejected-v2' as const/" dist/mock.sh >dist/fail-upgrade.sh
@@ -147,12 +152,12 @@ for mark in existing concurrent; do
   [[ -f $conf/paused && ! -e $app/.upgrading ]]
 done
 
-# 夹具 2：模拟原机已存在 $app.r11 且线上运行 r17 (percentile-v1 + 旧版 MemoryMax=256M) -> 升级 carry-v2 (384M) 与失败回滚。
+# 夹具 2：模拟原机已存在 $app.r11 且线上运行 r17 (percentile-v1 + 旧版 MemoryMax=256M & StartLimitBurst=3) -> 升级与失败回滚。
 sudo systemctl reset-failed "$unit"
 sudo systemctl stop "$unit"
 sudo rm -- "$conf/paused"
 [[ -d $app.r11 ]]
-sudo sed -i 's/^MemoryMax=384M$/MemoryMax=256M/' "$app/service" "/etc/systemd/system/$unit"
+sudo sed -i -e 's/^MemoryMax=384M$/MemoryMax=256M/' -e 's/^StartLimitIntervalSec=300$/StartLimitIntervalSec=120/' -e 's/^StartLimitBurst=10$/StartLimitBurst=3/' "$app/service" "/etc/systemd/system/$unit"
 sudo systemctl daemon-reload
 sed -n '/^cat >"\$work\/ladder\/run.ts" /,/^LADDER_CODE$/p' dist/mock.sh | sed '1d;$d' |
   sed '/^    const result = app.view();/a\    return {...result,rolling:{...result.rolling,policy:"percentile-v1"}};' |
@@ -167,6 +172,7 @@ if sudo bash dist/fail17.sh --upgrade-v2; then exit 1; fi
 wait_for '"policy":"percentile-v1"'
 wait_for '"reason":"paused"'
 grep -Fxq 'MemoryMax=256M' "/etc/systemd/system/$unit"
+grep -Fxq 'StartLimitBurst=3' "/etc/systemd/system/$unit"
 [[ -f $conf/paused && -d $app.r11 && ! -e $app.r17 ]]
 sudo rm -- "$conf/paused"
 wait_for '"reason":"ready"'
@@ -175,16 +181,19 @@ sudo bash dist/mock17.sh --upgrade-v2
 wait_for '"policy":"carry-v2"'
 wait_for '"reason":"ready"'
 grep -Fxq 'MemoryMax=384M' "/etc/systemd/system/$unit"
+grep -Fxq 'StartLimitBurst=10' "/etc/systemd/system/$unit"
 [[ ! -e $conf/paused && -d $app.r11 && -d $app.r17 ]]
 pid=$(systemctl show -p MainPID --value "$unit")
 sudo bash dist/mock17.sh --upgrade-rolling
 [[ $(systemctl show -p MainPID --value "$unit") == "$pid" && ! -e $conf/paused ]]
 [[ $(sudo sha256sum /etc/xyz-io-ladder/agent /var/lib/xyz-io-ladder/state.json) == "$before" ]]
 
-# 夹具 3：模拟原机已存在 $app.r11 与 $app.r17 且线上运行 r18 (carry-v2 + MemoryMax=384M) -> 升级 r19 (carry-v2) 与失败回滚。
+# 夹具 3：模拟原机已存在 $app.r11 与 $app.r17 且线上运行 r18 (carry-v2 + MemoryMax=384M & StartLimitBurst=3) -> 升级 r19/r20 与失败回滚。
 sudo systemctl reset-failed "$unit"
 sudo systemctl stop "$unit"
 [[ -d $app.r11 && -d $app.r17 && ! -e $app.r18 ]]
+sudo sed -i -e 's/^StartLimitIntervalSec=300$/StartLimitIntervalSec=120/' -e 's/^StartLimitBurst=10$/StartLimitBurst=3/' "$app/service" "/etc/systemd/system/$unit"
+sudo systemctl daemon-reload
 sed -n '/^cat >"\$work\/ladder\/run.ts" /,/^LADDER_CODE$/p' dist/mock.sh | sed '1d;$d' |
   sed '/^    const result = app.view();/i\    // r18-fixture' |
   sudo tee "$app/ladder/run.ts" >/dev/null
@@ -197,6 +206,7 @@ wait_for '"reason":"ready"'
 if sudo bash dist/fail18.sh --upgrade-v2; then exit 1; fi
 wait_for '"policy":"carry-v2"'
 wait_for '"reason":"paused"'
+grep -Fxq 'StartLimitBurst=3' "/etc/systemd/system/$unit"
 [[ -f $conf/paused && -d $app.r11 && -d $app.r17 && ! -e $app.r18 ]]
 sudo rm -- "$conf/paused"
 wait_for '"reason":"ready"'
@@ -204,8 +214,96 @@ sudo systemctl reset-failed "$unit"
 sudo bash dist/mock18.sh --upgrade-v2
 wait_for '"policy":"carry-v2"'
 wait_for '"reason":"ready"'
+grep -Fxq 'StartLimitBurst=10' "/etc/systemd/system/$unit"
 [[ ! -e $conf/paused && -d $app.r11 && -d $app.r17 && -d $app.r18 ]]
 grep -Fq '// r18-fixture' "$app.r18/ladder/run.ts"
 ! grep -Fq '// r18-fixture' "$app/ladder/run.ts"
 [[ $(sudo sha256sum /etc/xyz-io-ladder/agent /var/lib/xyz-io-ladder/state.json) == "$before" ]]
+
+# 夹具 4：模拟线上运行 r19 (carry-v2 + StartLimitBurst=3) -> 升级 r20 与失败回滚。
+sudo systemctl reset-failed "$unit"
+sudo systemctl stop "$unit"
+[[ -d $app.r11 && -d $app.r17 && -d $app.r18 && ! -e $app.r19 ]]
+sudo sed -i -e 's/^StartLimitIntervalSec=300$/StartLimitIntervalSec=120/' -e 's/^StartLimitBurst=10$/StartLimitBurst=3/' "$app/service" "/etc/systemd/system/$unit"
+sudo systemctl daemon-reload
+sed -n '/^cat >"\$work\/ladder\/run.ts" /,/^LADDER_CODE$/p' dist/mock.sh | sed '1d;$d' |
+  sed '/^    const result = app.view();/i\    // r19-fixture' |
+  sudo tee "$app/ladder/run.ts" >/dev/null
+prior19=$(cd "$app" && LC_ALL=C sha256sum ladder/*.ts live/*.ts src/*.ts | sha256sum)
+sed "s/82ff1d5c3b80f00300a95f68a3dcc45ad504191e334011901a3f7d66d0e270f9/${prior19%% *}/" dist/mock.sh >dist/mock19.sh
+sed "s/policy: 'carry-v2' as const/policy: 'rejected-v2' as const/" dist/mock19.sh >dist/fail19.sh
+sudo systemctl start "$unit"
+wait_for '"policy":"carry-v2"'
+wait_for '"reason":"ready"'
+if sudo bash dist/fail19.sh --upgrade-v2; then exit 1; fi
+wait_for '"policy":"carry-v2"'
+wait_for '"reason":"paused"'
+grep -Fxq 'StartLimitBurst=3' "/etc/systemd/system/$unit"
+[[ -f $conf/paused && -d $app.r11 && -d $app.r17 && -d $app.r18 && ! -e $app.r19 ]]
+sudo rm -- "$conf/paused"
+wait_for '"reason":"ready"'
+sudo systemctl reset-failed "$unit"
+sudo bash dist/mock19.sh --upgrade-v2
+wait_for '"policy":"carry-v2"'
+wait_for '"reason":"ready"'
+grep -Fxq 'StartLimitBurst=10' "/etc/systemd/system/$unit"
+[[ ! -e $conf/paused && -d $app.r11 && -d $app.r17 && -d $app.r18 && -d $app.r19 ]]
+grep -Fq '// r19-fixture' "$app.r19/ladder/run.ts"
+! grep -Fq '// r19-fixture' "$app/ladder/run.ts"
+[[ $(sudo sha256sum /etc/xyz-io-ladder/agent /var/lib/xyz-io-ladder/state.json) == "$before" ]]
+
+# 验证在线 --diagnose 与停机 --recover-uncertain（以及运行中、非空 WAL、partial 拦截）
+diag_live=$(sudo bash dist/isolated.sh --diagnose)
+grep -Fq 'store_diagnosis=' <<<"$diag_live"
+grep -Fq '"canClearUncertain":false' <<<"$diag_live"
+[[ $diag_live != *'0x'* ]]
+if sudo bash dist/isolated.sh --recover-uncertain 2>/dev/null; then exit 1; fi
+sudo systemctl stop "$unit"
+set_stop_state() {
+  sudo systemd-run --quiet --pipe --wait --collect -p User=xyz-io-ladder -p Group=xyz-io-ladder \
+    -p StateDirectory=xyz-io-ladder -p StateDirectoryMode=0700 -p WorkingDirectory=/var/lib/xyz-io-ladder \
+    -p ProtectSystem=strict -p PrivateNetwork=yes -p "EnvironmentFile=$lab/accounts.env" -p "LoadCredential=agent:$conf/agent" \
+    "$lab/node" -e '
+      const { createHash } = require("node:crypto");
+      const { readFileSync, writeFileSync } = require("node:fs");
+      const nextStop = process.argv[1] === "null" ? null : process.argv[1];
+      const raw = JSON.parse(readFileSync("state.json", "utf8"));
+      const s = JSON.parse(raw.data);
+      s.stop = nextStop;
+      const data = JSON.stringify(s);
+      const checksum = createHash("sha256").update(data).digest("hex");
+      writeFileSync("state.json", JSON.stringify({ data, checksum }), { mode: 0o600 });
+    ' "$1"
+}
+set_stop_state partial
+if sudo bash dist/isolated.sh --recover-uncertain 2>/dev/null; then exit 1; fi
+set_stop_state uncertain
+sudo systemd-run --quiet --wait --collect -p User=xyz-io-ladder -p Group=xyz-io-ladder \
+  -p StateDirectory=xyz-io-ladder -p WorkingDirectory=/var/lib/xyz-io-ladder \
+  /bin/sh -c 'printf "bad\n" > intent.wal'
+if sudo bash dist/isolated.sh --recover-uncertain 2>/dev/null; then exit 1; fi
+sudo rm -f /var/lib/xyz-io-ladder/intent.wal
+sudo touch "$conf/paused"
+# 验证 ActiveState=failed && SubState=failed（如 start-limit-hit）时 --recover-uncertain 同样可直接恢复
+cleanup_fail_dropin() {
+  sudo rm -rf "/run/systemd/system/$unit.d" 2>/dev/null || true
+  sudo systemctl daemon-reload 2>/dev/null || true
+  sudo systemctl reset-failed "$unit" 2>/dev/null || true
+}
+trap cleanup_fail_dropin EXIT
+sudo mkdir -p "/run/systemd/system/$unit.d"
+printf '[Service]\nType=oneshot\nRestart=no\nExecStart=\nExecStart=/bin/false\n' | sudo tee "/run/systemd/system/$unit.d/fail-test.conf" >/dev/null
+sudo systemctl daemon-reload
+if sudo systemctl start "$unit" 2>/dev/null; then exit 1; fi
+[[ $(systemctl show -p ActiveState --value "$unit") == failed && $(systemctl show -p SubState --value "$unit") == failed ]]
+diag_stopped=$(sudo bash dist/isolated.sh --diagnose)
+grep -Fq '"canClearUncertain":true' <<<"$diag_stopped"
+sudo bash dist/isolated.sh --recover-uncertain >/dev/null
+cleanup_fail_dropin
+trap - EXIT
+[[ -f $conf/paused ]]
+[[ $(stat -c %U:%a /var/lib/xyz-io-ladder/state.json) == xyz-io-ladder:600 ]]
+diag_after=$(sudo bash dist/isolated.sh --diagnose)
+grep -Fq '"stop":null' <<<"$diag_after"
+sudo rm -f "$conf/paused"
 sudo systemctl disable --now "$unit"

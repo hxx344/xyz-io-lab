@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { both, check, coin, decimal, dexes, list, parallel, record, Trace, type Group } from '../live/common.ts';
+import { both, check, codeOf, coin, decimal, dexes, list, parallel, record, Trace, type Group } from '../live/common.ts';
 import { books, freshPair, type Sample, type Transport } from '../live/network.ts';
 import { inspect, receipts, type Proof } from '../live/reconcile.ts';
 import { formatUnits, parseUnits, planExit, type Dex, type Market, type Pair, type Planned } from '../live/sizing.ts';
@@ -31,6 +31,7 @@ export interface Driver {
   config?: Partial<CarryV2Config>;
   background?: boolean;
   onFatal?: (err: Error) => void;
+  log?: (line: string) => void;
 }
 
 export type PrepMetrics = {
@@ -59,6 +60,17 @@ const CONTEXT_STALE_MS = 300_000;
 const BG_BUDGET_RESERVE = 600;
 const POS_BUDGET_RESERVE = 280;
 const ACCOUNT_DUE_MS = Math.floor(ACCOUNT_REFRESH_MS * 0.85);
+const RECONCILE_BACKOFF_MS = [1000, 2000, 4000, 8000] as const;
+const VERIFY_BACKOFF_MS = [1000, 2000, 4000, 8000, 15_000] as const;
+const RESCUE_BACKOFF_MS = [1000, 2000, 4000] as const;
+const CLOCK_ROLLBACK_GRACE_MS = 10_000;
+const LOGGED_REASONS = new Set(['blocked', 'network', 'unknown', 'external', 'settlement', 'authorization', 'quota', 'circuit', 'liqguard']);
+const STALE_ERROR_CODES = new Set(['STALE_BOOK', 'MOVED', 'INSUFFICIENT_DEPTH', 'BOOK_SKEW', 'UNMARKETABLE_LIMIT', 'INVALID_BOOK']);
+const LIMIT_ERROR_CODES = new Set(['INSUFFICIENT_CAPACITY', 'NOTIONAL_TOO_SMALL', 'LOSS_LIMIT', 'LOW_REQUEST_BUDGET', 'INVALID_SIZE']);
+const NETWORK_ERROR_CODES = new Set(['INFO_UNAVAILABLE', 'POSITION_UNAVAILABLE', 'OLD_POSITION', 'NO_ACK', 'MISSING_RECEIPT']);
+const AUTH_ERROR_CODES = new Set([
+  'AGENT_OWNER_MISMATCH', 'AGENT_NOT_LISTED', 'AGENT_EXPIRING', 'API_WALLET_REQUIRED', 'PRIMARY_ACCOUNT_REQUIRED', 'DUPLICATE_AGENT',
+]);
 
 const round4 = (v: number) => Math.round(v * 1e4) / 1e4;
 
@@ -132,6 +144,67 @@ export function engine(s: State, api: Driver) {
   let awaitingFillCheck = false;
   let fgEpoch = 0;
   let fatalError: Error | null = null;
+  let reconcileRetryAt = 0, reconcileBackoffIdx = 0;
+  let verifyRetryAt = 0, verifyBackoffIdx = 0;
+  let rescueRetryAt = 0, rescueBackoffIdx = 0;
+  let guardTimeouts = 0;
+  let lastRecentActivityAt = 0;
+  let clockWaitingReason: string | null = null;
+
+  const logWriter = api.log ?? (api.background ? (line: string) => console.error(line) : undefined);
+  const lastLogAt = new Map<string, number>();
+  function emitLog(key: string, code: string, extra?: Record<string, string | number | boolean | null>, throttleMs = 60_000) {
+    if (!logWriter) return;
+    const now = Date.now();
+    const dedupeKey = `${key}:${code}`;
+    const prevAt = lastLogAt.get(dedupeKey) ?? -Infinity;
+    if (throttleMs > 0 && now >= prevAt && now - prevAt < throttleMs) return;
+    lastLogAt.set(dedupeKey, now);
+    if (lastLogAt.size > 128) lastLogAt.delete(lastLogAt.keys().next().value!);
+    const parts = extra
+      ? Object.entries(extra).filter(([, v]) => v !== undefined).map(([k, v]) => `${k}=${v}`).join(' ')
+      : '';
+    logWriter(`[ladder] ${code}${parts ? ' ' + parts : ''}`);
+  }
+  function setReason(next: string, causeCode?: string) {
+    const prev = reason;
+    reason = next;
+    const important = LOGGED_REASONS.has(next) || (LOGGED_REASONS.has(prev) && next === 'ready');
+    if (!important) return;
+    const code = causeCode ?? (next === 'ready' ? 'RECOVERED_READY' : next.toUpperCase());
+    const changed = next !== prev;
+    emitLog(`reason:${next}`, code, { from: prev, to: next, stop: s.stop ?? 'null', layers: s.cycle ? levels(s.cycle).layers : 0 }, changed ? 0 : 60_000);
+  }
+  function setStop(next: State['stop'], causeCode: string) {
+    const prev = s.stop;
+    s.stop = next;
+    if (prev !== next) {
+      emitLog('stop', causeCode, { from: prev ?? 'null', to: next ?? 'null', cycles: s.cycles }, 0);
+    }
+  }
+  function scheduleReconcileBackoff() {
+    const delayMs = RECONCILE_BACKOFF_MS[Math.min(reconcileBackoffIdx, RECONCILE_BACKOFF_MS.length - 1)];
+    reconcileBackoffIdx = Math.min(reconcileBackoffIdx + 1, RECONCILE_BACKOFF_MS.length);
+    reconcileRetryAt = Date.now() + delayMs;
+    return delayMs;
+  }
+  function resetReconcileBackoff() {
+    failures = 0;
+    reconcileBackoffIdx = 0;
+    reconcileRetryAt = 0;
+  }
+  function scheduleVerifyBackoff() {
+    const delayMs = VERIFY_BACKOFF_MS[Math.min(verifyBackoffIdx, VERIFY_BACKOFF_MS.length - 1)];
+    verifyBackoffIdx = Math.min(verifyBackoffIdx + 1, VERIFY_BACKOFF_MS.length);
+    verifyRetryAt = Date.now() + delayMs;
+    return delayMs;
+  }
+  function scheduleRescueBackoff() {
+    const delayMs = RESCUE_BACKOFF_MS[Math.min(rescueBackoffIdx, RESCUE_BACKOFF_MS.length - 1)];
+    rescueBackoffIdx = Math.min(rescueBackoffIdx + 1, RESCUE_BACKOFF_MS.length);
+    rescueRetryAt = Date.now() + delayMs;
+    return delayMs;
+  }
 
   // 后台保鲜内存缓存（热路径零 REST 查询）。
   let cachedMarkets: Pair<Market> | null = null, marketsAt = 0;
@@ -180,7 +253,7 @@ export function engine(s: State, api: Driver) {
   function uncertain(g: Group) {
     return !g.ack || g.ack.length !== g.orders.length || g.ack.some(a => a.state === 'unknown' || a.state === 'resting');
   }
-  if (s.cycle?.intent.groups.some(uncertain) && !s.stop) { s.stop = 'uncertain'; save(); }
+  if (s.cycle?.intent.groups.some(uncertain) && !s.stop) { setStop('uncertain', 'INIT_UNCERTAIN_GROUP'); save(); }
 
   function save() {
     // 写盘异常不可在内存状态上继续下单。
@@ -224,7 +297,10 @@ export function engine(s: State, api: Driver) {
   }
 
   function triggerFatal(err: Error) {
-    if (!fatalError) fatalError = err;
+    if (!fatalError) {
+      fatalError = err;
+      emitLog('fatal', codeOf(err), { stop: s.stop ?? 'null' }, 0);
+    }
     stopBackground();
     api.onFatal?.(err);
   }
@@ -235,9 +311,15 @@ export function engine(s: State, api: Driver) {
       try {
         expiry = await api.verify();
         inspected = Date.now();
+        verifyBackoffIdx = 0;
+        verifyRetryAt = 0;
+        guardTimeouts = 0;
       } catch (err) {
         expiry = 0;
         fgEpoch++;
+        scheduleVerifyBackoff();
+        if (codeOf(err) === 'GUARD_TIMEOUT') guardTimeouts++;
+        else guardTimeouts = 0;
         throw err;
       }
     }
@@ -252,10 +334,13 @@ export function engine(s: State, api: Driver) {
       await api.guard();
       guardOk = true;
       cachedGuardAt = Date.now();
+      guardTimeouts = 0;
     } catch (err) {
       guardOk = false;
       cachedGuardAt = 0;
       fgEpoch++;
+      if (codeOf(err) === 'GUARD_TIMEOUT') guardTimeouts++;
+      else guardTimeouts = 0;
       throw err;
     }
   }
@@ -332,6 +417,18 @@ export function engine(s: State, api: Driver) {
   // 所有 reconcile() 调用均必须在 busy === true 互斥锁下执行，绝不允许并发重入。
   async function reconcile() {
     fgEpoch++;
+    const prevChecked = checked;
+    const prevSnapshotAt = snapshotAt;
+    const prevExternal = external;
+    const prevProof = proof;
+    const prevTotals = totals;
+    const restoreSnapshot = () => {
+      checked = prevChecked;
+      snapshotAt = prevSnapshotAt;
+      proof = prevProof;
+      totals = prevTotals;
+    };
+
     checked = 0;
     snapshotAt = 0;
     external = false;
@@ -339,13 +436,36 @@ export function engine(s: State, api: Driver) {
     totals = null;
     const cycle = s.cycle;
     if (!cycle) {
-      const flat = await positions(t.info, user, Date.now, true, false, symbol);
+      let flat;
+      try {
+        flat = await positions(t.info, user, Date.now, true, false, symbol);
+      } catch (err) {
+        const code = codeOf(err);
+        if (code === 'INFO_UNAVAILABLE' || code === 'POSITION_UNAVAILABLE' || code === 'OLD_POSITION') {
+          restoreSnapshot();
+          external = prevExternal;
+          const retryMs = scheduleReconcileBackoff();
+          setReason('network', code);
+          emitLog('reconcile', code, { retryMs });
+          return;
+        }
+        if (code === 'NOT_FLAT') {
+          restoreSnapshot();
+          external = true;
+          reconcileRetryAt = Date.now() + 5000;
+          setReason('external', code);
+          return;
+        }
+        throw err;
+      }
       snapshotAt = Math.min(flat.xyz.time, flat.io.time);
       cachedLiqDistPct = null;
       cachedIsolated = Boolean(cachedContext?.aIsolated || cachedContext?.bIsolated);
       cachedSettlement = null;
       cycleFundingTracked = 0n;
       totals = s.total;
+      if (Date.now() - lastRecentActivityAt < 35_000 && prevExternal) external = true;
+      resetReconcileBackoff();
     } else {
       const intent = cycle.intent;
       let p: Proof;
@@ -364,7 +484,20 @@ export function engine(s: State, api: Driver) {
         },
       };
       try { p = await inspect(intent, venue, user, new Trace()); }
-      finally { save(); }
+      catch (err) {
+        save();
+        const code = codeOf(err);
+        if (code === 'INFO_UNAVAILABLE' || code === 'POSITION_UNAVAILABLE' || code === 'OLD_POSITION') {
+          restoreSnapshot();
+          external = prevExternal;
+          const retryMs = scheduleReconcileBackoff();
+          setReason('network', code);
+          emitLog('reconcile', code, { retryMs });
+          return;
+        }
+        throw err;
+      }
+      save();
       snapshotAt = Math.min(p.current.xyz.time, p.current.io.time);
 
       // 增量更新逐仓强平距离（仅 isolated / noCross 腿纳入强平守卫，绝不误伤 cross 腿）。
@@ -385,7 +518,7 @@ export function engine(s: State, api: Driver) {
           (!o.status && !o.rows.length && items[i].ack?.state === 'rejected'));
       if (!p.proven) {
         if (onlyRejectedMissing) {
-          s.stop = 'partial';
+          setStop('partial', 'SINGLE_LEG_REJECTED');
           intent.halt = true;
           pending = true;
           awaitingFillCheck = false;
@@ -393,11 +526,23 @@ export function engine(s: State, api: Driver) {
           estimator.recordReject(Date.now(), 'singleLeg');
           syncCircuitState();
           checked = Date.now();
+          resetReconcileBackoff();
           save();
           return;
         }
-        if (++failures >= 3 && !s.stop) { s.stop = 'uncertain'; save(); }
-        reason = 'unknown';
+        const retryMs = scheduleReconcileBackoff();
+        if (p.hardConflict) {
+          failures++;
+          if (!s.stop) {
+            setStop('uncertain', p.issue ?? 'RECONCILE_CONFLICT');
+            save();
+          }
+          emitLog('reconcile', p.issue ?? 'RECONCILE_CONFLICT', { hardConflict: true, failures, retryMs, stop: s.stop ?? 'null' });
+        } else {
+          // 瞬时缺数/索引延迟绝不误锁 uncertain，通过冷却退避等待接口收敛。
+          emitLog('reconcile', p.issue ?? 'RECONCILE_PENDING', { hardConflict: false, retryMs });
+        }
+        setReason('unknown', p.issue ?? 'RECONCILE_UNPROVEN');
         return;
       }
       failures = 0;
@@ -430,7 +575,7 @@ export function engine(s: State, api: Driver) {
 
       const lastGroupFilled = !missedLast && lastSlice.length > 0 && lastSlice.every(o => o.status && o.status.qty > 0n);
       if (p.fills && (partial || activeOverCap || p.net.xyz !== -p.net.io)) {
-        s.stop = 'partial';
+        setStop('partial', partial ? 'PARTIAL_FILL' : activeOverCap ? 'OVER_CAP' : 'IMBALANCED_POSITION');
         intent.halt = true;
         estimator.recordReject(Date.now(), 'singleLeg');
         syncCircuitState();
@@ -462,7 +607,7 @@ export function engine(s: State, api: Driver) {
       if (funding !== null && (!p.flat || p.accounting)) {
         if (!p.flat) syncLayersFunding(funding);
         totals = accountTotals(s.total, p, funding);
-        if (cash(totals) <= stopLine) s.stop ??= 'loss';
+        if (cash(totals) <= stopLine && s.stop !== 'partial') setStop('loss', 'CASH_STOP_LINE');
         if (p.flat) {
           if (p.fills) s.cycles++;
           s.total = totals;
@@ -471,12 +616,18 @@ export function engine(s: State, api: Driver) {
           cachedSettlement = null;
           cycleFundingTracked = 0n;
           s.cycleFundingUnits = '0';
+          // 只有 100% 证明订单终态闭环、双腿归零、资金费与损益核账完成、无 halt/冲突且高于停开线时，才自动自愈 uncertain。
+          if (s.stop === 'uncertain' && p.proven && !intent.halt && cash(totals) > stopLine && !dexes.some(d => intent.conflicts[d])) {
+            setStop(null, 'UNCERTAIN_HEALED');
+          }
         }
       }
+      if (!totals) scheduleReconcileBackoff();
+      else resetReconcileBackoff();
       save();
     }
     checked = Date.now();
-    reason = external ? 'external' : totals ? 'ready' : 'settlement';
+    setReason(external ? 'external' : totals ? 'ready' : 'settlement', totals ? undefined : 'SETTLEMENT_PENDING');
   }
 
   // 后台定时保鲜：绝不无锁调用 reconcile() 或修改 s/totals/proof！
@@ -489,11 +640,21 @@ export function engine(s: State, api: Driver) {
     const startNonce = s.nonce;
     paused = api.pause();
     const verifyNow = Date.now();
-    if ((expiry - verifyNow < 120_000 || verifyNow - inspected >= VERIFY_REFRESH_MS) && t.budget?.waitFor(180)) {
+    if (verifyNow < Math.max(s.nonce, checked, inspected)) return;
+    const needVerifyBg = expiry - verifyNow < 120_000 || verifyNow - inspected >= VERIFY_REFRESH_MS;
+    if (needVerifyBg) {
+      if (verifyNow < verifyRetryAt) return;
+      if (t.budget?.waitFor(180)) return;
+    }
+    try {
+      await verify();
+      await runGuard();
+    } catch (err) {
+      const code = codeOf(err);
+      if (code === 'JOURNAL_FAILED' || code === 'SIGNER_FATAL') throw err;
+      classifyEngineError(err, false);
       return;
     }
-    await verify();
-    await runGuard();
     if (stopped || busy || pending) return;
     const now = Date.now();
     if (!paused && !s.stop && !walPreopened) {
@@ -521,11 +682,13 @@ export function engine(s: State, api: Driver) {
             quiet(t.info, user, quietFrom, symbol)
               .then(() => {
                 lastQuietAt = Date.now();
+                lastRecentActivityAt = 0;
                 quietState.outcome = 'ok';
               })
               .catch(err => {
-                if (err instanceof Error && err.message === 'RECENT_ACTIVITY') {
+                if (codeOf(err) === 'RECENT_ACTIVITY') {
                   lastQuietAt = Date.now();
+                  lastRecentActivityAt = lastQuietAt;
                   quietState.outcome = 'recent';
                 } else {
                   quietState.outcome = 'error';
@@ -540,23 +703,31 @@ export function engine(s: State, api: Driver) {
     // 刷新账户快照（扣除网络 RTT 宽容窗口，避免 setInterval(ACCOUNT_REFRESH_MS) 漏刷跌落热路径同步 reconcile）。
     if (fatalError) throw fatalError;
     if (stopped || busy || pending) return;
-    if ((external || !checked || Date.now() - checked >= ACCOUNT_DUE_MS) && !t.budget?.waitFor(POS_BUDGET_RESERVE)) {
+    const snapNow = Date.now();
+    if (snapNow < Math.max(s.nonce, checked, inspected)) return;
+    if ((external || reason === 'network' || reason === 'settlement' || !checked || snapNow - checked >= ACCOUNT_DUE_MS) && snapNow >= reconcileRetryAt && !t.budget?.waitFor(POS_BUDGET_RESERVE)) {
       if (!s.cycle) {
         // 空仓只读刷新：绝不清空现有 checked/totals，返回后严格核验零并发状态变动、fgEpoch 与唯一写者守卫有效再提交。
         let flat;
         try {
           flat = await positions(t.info, user, Date.now, true, false, symbol);
         } catch (err) {
-          if (err instanceof Error && err.message === 'NOT_FLAT' &&
-              !stopped && !fatalError && !busy && !pending && !s.cycle && s.nonce === startNonce && fgEpoch === startEpoch) {
-            external = true;
-            reason = 'external';
+          const code = codeOf(err);
+          if (!stopped && !fatalError && !busy && !pending && !s.cycle && s.nonce === startNonce && fgEpoch === startEpoch) {
+            if (code === 'NOT_FLAT') {
+              external = true;
+              setReason('external', code);
+            } else if (code === 'INFO_UNAVAILABLE' || code === 'POSITION_UNAVAILABLE' || code === 'OLD_POSITION') {
+              scheduleReconcileBackoff();
+              setReason('network', code);
+            }
           }
           return;
         }
         const commitNow = Date.now();
         if (!stopped && !fatalError && !busy && !pending && !s.cycle && s.nonce === startNonce &&
-            fgEpoch === startEpoch && guardOk && expiry > commitNow + 120_000) {
+            fgEpoch === startEpoch && guardOk && expiry > commitNow + 120_000 &&
+            commitNow >= Math.max(s.nonce, checked, inspected)) {
           if (quietState.outcome === 'recent') external = true;
           else if (quietState.outcome === 'ok' || paused || commitNow - s.nonce <= 5000) external = false;
           snapshotAt = Math.min(flat.xyz.time, flat.io.time);
@@ -565,7 +736,8 @@ export function engine(s: State, api: Driver) {
           cycleFundingTracked = 0n;
           totals = s.total;
           checked = commitNow;
-          reason = external ? 'external' : 'ready';
+          resetReconcileBackoff();
+          setReason(external ? 'external' : 'ready');
         }
       } else {
         // 持仓态必须先同步获取 busy 互斥锁，杜绝与 step()/housekeep() 并发重入 reconcile()。
@@ -574,7 +746,7 @@ export function engine(s: State, api: Driver) {
         try {
           if (!stopped && !pending && s.cycle) await reconcile();
         } catch (err) {
-          const code = err instanceof Error ? err.message : '';
+          const code = codeOf(err);
           if (code === 'JOURNAL_FAILED' || code === 'SIGNER_FATAL') {
             triggerFatal(err instanceof Error ? err : Error(code));
           }
@@ -586,7 +758,7 @@ export function engine(s: State, api: Driver) {
     } else if (quietState.outcome === 'recent' && !stopped && !fatalError && !busy && !pending && !s.cycle &&
         s.nonce === startNonce && fgEpoch === startEpoch && guardOk) {
       external = true;
-      reason = 'external';
+      setReason('external', 'RECENT_ACTIVITY');
     }
   }
 
@@ -621,9 +793,11 @@ export function engine(s: State, api: Driver) {
           const quietFrom = Math.max(s.nonce ? s.nonce + 4_500 : 0, Date.now() - 5000);
           jobs.push(quiet(t.info, user, quietFrom, symbol).then(() => {
             lastQuietAt = Date.now();
+            lastRecentActivityAt = 0;
           }).catch(err => {
-            if (err instanceof Error && err.message === 'RECENT_ACTIVITY') {
+            if (codeOf(err) === 'RECENT_ACTIVITY') {
               lastQuietAt = Date.now();
+              lastRecentActivityAt = lastQuietAt;
               external = true;
             }
           }));
@@ -655,7 +829,10 @@ export function engine(s: State, api: Driver) {
     if (opening && (!cachedFunds || now - fundsAt > FUNDS_STALE_MS)) tasks.push(refreshFunds(true));
     if (!s.cycle && opening && now - s.nonce > 5000) {
       const quietFrom = Math.max(s.nonce ? s.nonce + 4_500 : 0, now - 5000);
-      tasks.push(quiet(t.info, user, quietFrom, symbol));
+      tasks.push(quiet(t.info, user, quietFrom, symbol).then(() => {
+        lastQuietAt = Date.now();
+        lastRecentActivityAt = 0;
+      }));
     }
     if (tasks.length) await Promise.all(tasks);
     if (!checked || Date.now() - checked > ACCOUNT_STALE_MS || !snapshotAt || Date.now() - snapshotAt > ACCOUNT_STALE_MS) {
@@ -802,10 +979,10 @@ export function engine(s: State, api: Driver) {
         syncCircuitState();
       }
       g.ack = receipts(rawReply, g);
-    } catch {
-      s.stop ??= 'uncertain';
+    } catch (err) {
+      setStop(s.stop ?? 'uncertain', codeOf(err));
     }
-    if (uncertain(g)) s.stop ??= 'uncertain';
+    if (uncertain(g)) setStop(s.stop ?? 'uncertain', 'UNCERTAIN_ACK');
     save();
     await reconcile();
     if (!stopped && !paused && !s.stop) void refreshFunds(true).catch(() => {});
@@ -814,22 +991,53 @@ export function engine(s: State, api: Driver) {
   async function actRescue() {
     const c = s.cycle;
     if (!c?.intent.halt || !proof || proof.flat || c.rescues >= 3) return;
-    await ensureCaches(false);
-    if (!checked || c !== s.cycle || !proof || proof.flat || !cachedMarkets) return;
-    const quotes = await Promise.all(proof.toReduce.map(d => t.snapshot(d)));
-    const now = Date.now();
-    const rawOrders = proof.toReduce.map((d, i) =>
-      planExit(d, cachedMarkets![d], quotes[i].data, now, formatUnits(proof!.net[d]), c.rescues));
-    check(rawOrders.length, 'NO_POSITION');
-    const orders = orderBuyFirst(rawOrders);
-    const t0 = performance.now();
-    await sendHot(orders, cachedMarkets, null, null, t0, t0);
+    if (Date.now() < rescueRetryAt) return;
+    try {
+      await ensureCaches(false);
+      if (!checked || c !== s.cycle || !proof || proof.flat || !cachedMarkets) return;
+      const quotes = await Promise.all(proof.toReduce.map(d => t.snapshot(d)));
+      const now = Date.now();
+      if (now <= s.nonce) {
+        const retryMs = scheduleRescueBackoff();
+        setReason('stale', 'RESCUE_NONCE_WAIT');
+        emitLog('rescue', 'RESCUE_NONCE_WAIT', { retryMs, rescues: c.rescues });
+        return;
+      }
+      const rawOrders = proof.toReduce.map((d, i) =>
+        planExit(d, cachedMarkets![d], quotes[i].data, now, formatUnits(proof!.net[d]), c.rescues));
+      check(rawOrders.length, 'NO_POSITION');
+      const orders = orderBuyFirst(rawOrders);
+      const t0 = performance.now();
+      await sendHot(orders, cachedMarkets, null, null, t0, t0);
+      if (!s.cycle || proof?.flat || reason === 'ready' || reason === 'settlement') {
+        rescueRetryAt = 0;
+        rescueBackoffIdx = 0;
+      } else if (reason === 'stale') {
+        scheduleRescueBackoff();
+      }
+    } catch (err) {
+      const code = codeOf(err);
+      if (code === 'JOURNAL_FAILED' || code === 'SIGNER_FATAL') throw err;
+      if (STALE_ERROR_CODES.has(code)) {
+        const retryMs = scheduleRescueBackoff();
+        setReason('stale', code);
+        emitLog('rescue', code, { retryMs, rescues: c.rescues });
+        return;
+      }
+      if (NETWORK_ERROR_CODES.has(code)) {
+        const retryMs = scheduleRescueBackoff();
+        setReason('network', code);
+        emitLog('rescue', code, { retryMs, rescues: c.rescues });
+        return;
+      }
+      throw err;
+    }
   }
 
   function updateViewTick(tick: LiveBookTick) {
-    lastTick = tick;
     const m = carryV2BookMetrics(tick);
     if (m && Math.abs(m.sellXyzTop) <= 1000 && Math.abs(m.buyXyzTop) <= 1000) {
+      lastTick = tick;
       lastSourceAt = Math.min(tick.aAt, tick.bAt);
       lastSellXyz = round4(m.sellXyzTop);
       lastBuyXyz = round4(m.buyXyzTop);
@@ -847,6 +1055,59 @@ export function engine(s: State, api: Driver) {
     return tick;
   }
 
+  function classifyEngineError(err: unknown, countMoved = false) {
+    const code = codeOf(err);
+    if (code === 'JOURNAL_FAILED' || code === 'SIGNER_FATAL') {
+      triggerFatal(err instanceof Error ? err : Error(code));
+      throw err;
+    }
+    if (code === 'CASH_COST') {
+      counts.cost++;
+      setReason('cost', code);
+      return;
+    }
+    if (STALE_ERROR_CODES.has(code)) {
+      if (countMoved) counts.moved++;
+      setReason('stale', code);
+      return;
+    }
+    if (LIMIT_ERROR_CODES.has(code)) {
+      setReason('limit', code);
+      return;
+    }
+    if (NETWORK_ERROR_CODES.has(code)) {
+      fgEpoch++;
+      scheduleReconcileBackoff();
+      setReason('network', code);
+      return;
+    }
+    if (code === 'NOT_FLAT' || code === 'RECENT_ACTIVITY') {
+      fgEpoch++;
+      external = true;
+      if (code === 'RECENT_ACTIVITY') lastRecentActivityAt = Date.now();
+      setReason('external', code);
+      return;
+    }
+    if (AUTH_ERROR_CODES.has(code)) {
+      fgEpoch++;
+      setReason('authorization', code);
+      return;
+    }
+    if (code === 'GUARD_TIMEOUT') {
+      fgEpoch++;
+      reconcileRetryAt = Date.now() + 2000;
+      if (guardTimeouts < 5) {
+        emitLog('guard', code, { guardTimeouts, retryMs: 2000 });
+        setReason('checking', code);
+        return;
+      }
+    }
+    fgEpoch++;
+    setReason('blocked', code);
+    checked = 0;
+    totals = null;
+  }
+
   async function housekeep() {
     if (fatalError) throw fatalError;
     if (stopped || busy) return;
@@ -854,16 +1115,33 @@ export function engine(s: State, api: Driver) {
     try {
       paused = api.pause();
       const now = Date.now();
-      check(now >= s.nonce && now >= checked && now >= inspected, 'CLOCK');
+      const watermark = Math.max(s.nonce, checked, inspected);
+      if (now < watermark) {
+        const rollbackMs = watermark - now;
+        if (rollbackMs <= CLOCK_ROLLBACK_GRACE_MS) {
+          emitLog('clock', 'CLOCK_ROLLBACK_WAIT', { rollbackMs });
+          if (clockWaitingReason === null) clockWaitingReason = reason;
+          if (!s.stop && !external) setReason('checking', 'CLOCK_ROLLBACK_WAIT');
+          return;
+        }
+        throw Error('CLOCK');
+      }
+      if (clockWaitingReason !== null) {
+        const prevReason = clockWaitingReason;
+        clockWaitingReason = null;
+        if (reason === 'checking') setReason(prevReason, 'CLOCK_RECOVERED');
+      }
       const needVerify = expiry - now < 120_000 || now - inspected >= VERIFY_REFRESH_MS;
-      const needReconcile = !checked || now - checked >= 20000;
-      const needRescue = Boolean(s.cycle?.intent.halt && proof && !proof.flat && s.cycle.rescues < 3);
-      if ((needVerify || needReconcile || needRescue) && t.budget?.waitFor(180)) {
-        reason = 'quota';
+      const needReconcile = !checked || !guardOk || reason === 'network' || reason === 'settlement' || now - checked >= 20000;
+      const needRescue = Boolean(s.cycle?.intent.halt && proof && !proof.flat && s.cycle.rescues < 3 && now >= rescueRetryAt);
+      if (((needVerify && now >= verifyRetryAt) || (needReconcile && now >= reconcileRetryAt) || needRescue) && t.budget?.waitFor(180)) {
+        setReason('quota', 'LOW_BUDGET');
         return;
       }
+      if (needVerify && now < verifyRetryAt) return;
       await verify();
-      if (!checked || now - checked >= 20000) {
+      if (needReconcile) {
+        if (now < reconcileRetryAt) return;
         const before = s.cycle;
         await runGuard();
         await reconcile();
@@ -886,15 +1164,7 @@ export function engine(s: State, api: Driver) {
         }
       }
     } catch (err) {
-      const code = err instanceof Error ? err.message : '';
-      if (code === 'JOURNAL_FAILED' || code === 'SIGNER_FATAL') {
-        triggerFatal(err instanceof Error ? err : Error(code));
-        throw err;
-      }
-      fgEpoch++;
-      reason = 'blocked';
-      checked = 0;
-      totals = null;
+      classifyEngineError(err, false);
     } finally {
       busy = false;
     }
@@ -910,15 +1180,38 @@ export function engine(s: State, api: Driver) {
       const t0 = performance.now();
       paused = api.pause();
       const now = Date.now();
-      check(now >= s.nonce && now >= checked && now >= inspected, 'CLOCK');
+      // 阻塞、停新、冷却或核账期只要当前 WS 帧有效且不晚于本机时钟，即轻量刷新视图行情时间，防止误报「行情源时间暂无」。
+      const tickValid = api.valid(rawTick);
+      if (tickValid && rawTick.symbol === symbol && rawTick.observedAt <= now && rawTick.aAt <= now && rawTick.bAt <= now &&
+          (!lastTick || rawTick.observedAt >= lastTick.observedAt)) {
+        updateViewTick(enrichTick(rawTick, now));
+      }
+      const watermark = Math.max(s.nonce, checked, inspected);
+      if (now < watermark) {
+        const rollbackMs = watermark - now;
+        if (rollbackMs <= CLOCK_ROLLBACK_GRACE_MS) {
+          emitLog('clock', 'CLOCK_ROLLBACK_WAIT', { rollbackMs });
+          if (clockWaitingReason === null) clockWaitingReason = reason;
+          if (!s.stop && !external) setReason('checking', 'CLOCK_ROLLBACK_WAIT');
+          return;
+        }
+        throw Error('CLOCK');
+      }
+      if (clockWaitingReason !== null) {
+        const prevReason = clockWaitingReason;
+        clockWaitingReason = null;
+        if (reason === 'checking') setReason(prevReason, 'CLOCK_RECOVERED');
+      }
 
       // 仅在缺失或超期时同步补齐认证与核账；常态下依赖后台保鲜缓存实现零 REST 热路径。
       if (expiry - now < 120_000 || now - inspected >= VERIFY_REFRESH_MS) {
-        if (t.budget?.waitFor(180)) { reason = 'quota'; return; }
+        if (now < verifyRetryAt) return;
+        if (t.budget?.waitFor(180)) { setReason('quota', 'LOW_BUDGET'); return; }
         await verify();
       }
-      if (!checked || now - checked >= 20000) {
-        if (t.budget?.waitFor(180)) { reason = 'quota'; return; }
+      if (!checked || !guardOk || reason === 'network' || reason === 'settlement' || now - checked >= 20000) {
+        if (now < reconcileRetryAt) return;
+        if (t.budget?.waitFor(180)) { setReason('quota', 'LOW_BUDGET'); return; }
         const before = s.cycle;
         await runGuard();
         await reconcile();
@@ -933,9 +1226,8 @@ export function engine(s: State, api: Driver) {
         walPreopened = true;
       }
 
-      if (!api.valid(rawTick)) return;
+      if (!tickValid) return;
       const tick = enrichTick(rawTick, now);
-      updateViewTick(tick);
 
       if (pending || (proof?.flat && s.cycle) || tick.observedAt <= lastFrame ||
           Math.min(tick.aAt, tick.bAt) <= s.nonce) {
@@ -960,21 +1252,21 @@ export function engine(s: State, api: Driver) {
       if (bands) lastBands = bands;
 
       if (!eligibleTick(tick, now, symbol)) {
-        reason = 'stale';
+        if (!external) reason = 'stale';
         return;
       }
       if (totals) {
-        if (external) reason = 'external';
-        else if (decision.reason === 'circuit') reason = 'circuit';
-        else if (decision.reason === 'liqguard') reason = 'liqguard';
-        else if (decision.reason === 'holding_for_funding') reason = 'holding_for_funding';
-        else if (decision.reason === 'warming') reason = 'warming';
+        if (external) setReason('external');
+        else if (decision.reason === 'circuit') setReason('circuit', 'CIRCUIT');
+        else if (decision.reason === 'liqguard') setReason('liqguard', 'LIQGUARD');
+        else if (decision.reason === 'holding_for_funding') setReason('holding_for_funding');
+        else if (decision.reason === 'warming') setReason('warming');
         else if (decision.reason === 'cash_floor' || decision.reason === 'structural_gate') {
           counts.reached++;
           counts.cost++;
-          reason = 'cost';
+          setReason('cost');
         } else {
-          reason = 'ready';
+          setReason('ready');
         }
       }
 
@@ -1027,23 +1319,7 @@ export function engine(s: State, api: Driver) {
       const tDecision = performance.now();
       await sendHot(orders, cachedMarkets!, signal, rawTick, t0, tDecision);
     } catch (err) {
-      const code = err instanceof Error ? err.message : '';
-      if (code === 'JOURNAL_FAILED' || code === 'SIGNER_FATAL') {
-        triggerFatal(err instanceof Error ? err : Error(code));
-        throw err;
-      }
-      if (code === 'CASH_COST') { counts.cost++; reason = 'cost'; }
-      else if (['STALE_BOOK', 'MOVED', 'INSUFFICIENT_DEPTH', 'BOOK_SKEW', 'UNMARKETABLE_LIMIT'].includes(code)) {
-        if (entry && counts.submitted === submittedBefore) counts.moved++;
-        reason = 'stale';
-      } else if (['INSUFFICIENT_CAPACITY', 'NOTIONAL_TOO_SMALL', 'LOSS_LIMIT', 'LOW_REQUEST_BUDGET', 'INVALID_SIZE'].includes(code)) {
-        reason = 'limit';
-      } else {
-        fgEpoch++;
-        reason = 'blocked';
-        checked = 0;
-        totals = null;
-      }
+      classifyEngineError(err, entry && counts.submitted === submittedBefore);
     } finally {
       busy = false;
     }
@@ -1097,7 +1373,8 @@ export function engine(s: State, api: Driver) {
       at - lastTick.observedAt <= 60_000 && lastSellXyz !== null && lastBuyXyz !== null &&
       Math.abs(lastSellXyz) <= 1000 && Math.abs(lastBuyXyz) <= 1000;
     const activeBands = c?.bands ?? lastBands;
-    const state = reason === 'blocked' || reason === 'unknown' || external || c?.intent.halt ? 'attention'
+    const state = reason === 'blocked' || reason === 'network' || reason === 'unknown' || external || c?.intent.halt ? 'attention'
+      : reason === 'authorization' ? 'waiting'
       : !known ? 'checking' : s.stop || isPaused ? 'halted' : c ? 'holding'
       : reason === 'ready' && lastTick !== null && eligibleTick(lastTick, at, symbol) && activeBands ? 'watching' : 'waiting';
 
@@ -1112,7 +1389,7 @@ export function engine(s: State, api: Driver) {
       symbol,
       state,
       reason: effectiveReason,
-      checkedAt: checked || null,
+      checkedAt: checked && checked <= at ? checked : null,
       rolling: {
         policy: 'carry-v2' as const,
         samples: snap.samples,
@@ -1146,7 +1423,7 @@ export function engine(s: State, api: Driver) {
       ioQty: known ? (c ? Number(proof!.net.io) / 1e8 : 0) : null,
       ...amounts(known ? totals : null),
       lastAction: s.action,
-      lastAt: s.nonce || null,
+      lastAt: s.nonce && s.nonce <= at ? s.nonce : null,
     };
   }
 
