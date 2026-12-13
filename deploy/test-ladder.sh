@@ -17,7 +17,7 @@ sudo chmod 600 "$lab/accounts.env"
 # 缩短离线重试和核账时间，首次安装的旧版和待升级的新版必须使用相同的测试周期。
 sed -e 's|/opt|/var/lib/lab-ci|g' -e 's/^RestartSec=10$/RestartSec=1/' \
   -e 's/now - checked >= 20000/now - checked >= 1000/g' \
-  -e 's/const ACCOUNT_REFRESH_MS = 5_000;/const ACCOUNT_REFRESH_MS = 1_000;/' \
+  -e 's/const ACCOUNT_REFRESH_MS = 16_000;/const ACCOUNT_REFRESH_MS = 1_000;/' \
   -e "s/String(approval) !== 'ready' ? 20000/String(approval) !== 'ready' ? 1000/" \
   -e '/^Type=simple$/a IPAddressDeny=any\nIPAddressAllow=localhost\nRestrictNetworkInterfaces=lo' \
   dist/nvda-ladder.sh >dist/isolated.sh
@@ -82,6 +82,8 @@ sed -n '/^cat >"\$work\/ladder\/run.ts" /,/^LADDER_CODE$/p' dist/mock.sh | sed '
   sudo tee "$app/ladder/run.ts" >/dev/null
 grep -Fq 'now - checked >= 1000)' "$app/ladder/engine.ts"
 grep -Fq 'now - checked >= 1000)' dist/mock.sh
+grep -Fq 'const ACCOUNT_REFRESH_MS = 1_000;' "$app/ladder/engine.ts"
+grep -Fq 'c04ab22f9bd507a5a66b486548feaa8565d0d0d41ecfec572926d73ea7ea671e' dist/nvda-ladder.sh
 prior=$(cd "$app" && LC_ALL=C sha256sum ladder/*.ts live/*.ts src/*.ts | sha256sum)
 sed -i "s/72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5/${prior%% *}/" dist/mock.sh
 sed "s/policy: 'carry-v2' as const/policy: 'rejected-v2' as const/" dist/mock.sh >dist/fail-upgrade.sh
@@ -177,5 +179,33 @@ grep -Fxq 'MemoryMax=384M' "/etc/systemd/system/$unit"
 pid=$(systemctl show -p MainPID --value "$unit")
 sudo bash dist/mock17.sh --upgrade-rolling
 [[ $(systemctl show -p MainPID --value "$unit") == "$pid" && ! -e $conf/paused ]]
+[[ $(sudo sha256sum /etc/xyz-io-ladder/agent /var/lib/xyz-io-ladder/state.json) == "$before" ]]
+
+# 夹具 3：模拟原机已存在 $app.r11 与 $app.r17 且线上运行 r18 (carry-v2 + MemoryMax=384M) -> 升级 r19 (carry-v2) 与失败回滚。
+sudo systemctl reset-failed "$unit"
+sudo systemctl stop "$unit"
+[[ -d $app.r11 && -d $app.r17 && ! -e $app.r18 ]]
+sed -n '/^cat >"\$work\/ladder\/run.ts" /,/^LADDER_CODE$/p' dist/mock.sh | sed '1d;$d' |
+  sed '/^    const result = app.view();/i\    // r18-fixture' |
+  sudo tee "$app/ladder/run.ts" >/dev/null
+prior18=$(cd "$app" && LC_ALL=C sha256sum ladder/*.ts live/*.ts src/*.ts | sha256sum)
+sed "s/c04ab22f9bd507a5a66b486548feaa8565d0d0d41ecfec572926d73ea7ea671e/${prior18%% *}/" dist/mock.sh >dist/mock18.sh
+sed "s/policy: 'carry-v2' as const/policy: 'rejected-v2' as const/" dist/mock18.sh >dist/fail18.sh
+sudo systemctl start "$unit"
+wait_for '"policy":"carry-v2"'
+wait_for '"reason":"ready"'
+if sudo bash dist/fail18.sh --upgrade-v2; then exit 1; fi
+wait_for '"policy":"carry-v2"'
+wait_for '"reason":"paused"'
+[[ -f $conf/paused && -d $app.r11 && -d $app.r17 && ! -e $app.r18 ]]
+sudo rm -- "$conf/paused"
+wait_for '"reason":"ready"'
+sudo systemctl reset-failed "$unit"
+sudo bash dist/mock18.sh --upgrade-v2
+wait_for '"policy":"carry-v2"'
+wait_for '"reason":"ready"'
+[[ ! -e $conf/paused && -d $app.r11 && -d $app.r17 && -d $app.r18 ]]
+grep -Fq '// r18-fixture' "$app.r18/ladder/run.ts"
+! grep -Fq '// r18-fixture' "$app/ladder/run.ts"
 [[ $(sudo sha256sum /etc/xyz-io-ladder/agent /var/lib/xyz-io-ladder/state.json) == "$before" ]]
 sudo systemctl disable --now "$unit"

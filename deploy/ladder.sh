@@ -199,6 +199,7 @@ restore_ladder() {
 if $upgrade; then
   r11_hash=72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5
   r17_hash=2c484bddc5523c327aec81be9cb8e8451132d3ab6fd518ddddd9c61588ce953c
+  r18_hash=c04ab22f9bd507a5a66b486548feaa8565d0d0d41ecfec572926d73ea7ea671e
   paused=$conf/paused
   state=/var/lib/xyz-io-ladder
   [[ ! -e $conf/installing && ! -L $conf/installing && $(stat -c %u:%a "$service") == 0:644 &&
@@ -223,8 +224,11 @@ if $upgrade; then
   elif [[ $prior == "$r17_hash" ]]; then
     backup=$app.r17
     prior_policy=percentile-v1
+  elif [[ $prior == "$r18_hash" ]]; then
+    backup=$app.r18
+    prior_policy=carry-v2
   else
-    fail '仅支持从正式 r11 或 r13–r17 升级，原程序和备份保留'
+    fail '仅支持从正式 r11、r13–r17 或 r18 升级，原程序和备份保留'
   fi
   [[ ! -e $backup && ! -L $backup ]] || fail '已有对应版本备份，原程序和备份保留'
   baseline=$(flat_report before 0 "$prior_policy") || fail '当前未核实双腿空仓无单或仍有在途，原执行器保持运行'

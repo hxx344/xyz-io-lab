@@ -9,9 +9,11 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { account, type Group } from '../live/common.ts';
+import { requestBudget } from '../live/network.ts';
 import type { Proof } from '../live/reconcile.ts';
 import { addressOf, signedOrders } from '../live/sign.ts';
 import { formatUnits, parseUnits, topLimit, type Dex } from '../live/sizing.ts';
+import { agentExpiry } from '../live/venue.ts';
 import { publicExecution } from '../src/reference-capture.ts';
 import { rollingBands } from '../src/reference-replay.ts';
 import type { CarryV2Config, LiveBookTick, PairContext } from '../src/reference-types.ts';
@@ -699,13 +701,14 @@ test('持久意图丢回执时不再加仓，仍能核实后平仓', async t => 
   assert.equal((await tick(0, 1500)).layers, 0);
 });
 
-test('单独发行，不包含旧导入、旧账本、自动更新和实测入口，且包含双基线升级入口', () => {
+test('单独发行，不包含旧导入、旧账本、自动更新和实测入口，且包含三基线升级入口', () => {
   const { script } = ladderPackage();
   assert.doesNotMatch(script, /live-keys\.json|openImport\(|nvda-one\.sh|lab-update\.ts|--capture/);
   assert.match(script, /--activate-nvda-12x3/);
   assert.match(script, /--upgrade-v2/);
   assert.match(script, /2c484bddc5523c327aec81be9cb8e8451132d3ab6fd518ddddd9c61588ce953c/);
   assert.match(script, /72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5/);
+  assert.match(script, /c04ab22f9bd507a5a66b486548feaa8565d0d0d41ecfec572926d73ea7ea671e/);
 });
 
 test('端到端热路径实测（真实 --serve 隔离签名子进程 + 真实 intent.wal）：P50 < 2.0ms 且 P95 < 3.0ms', async t => {
@@ -877,7 +880,7 @@ test('R3 P0 #1 回归：后台 backgroundTick 与 step 平仓/开仓重叠绝不
       return origGuard();
     };
   });
-  delay(6000);
+  delay(17_000);
   const bgPromise = instance().backgroundTick();
   await guardReached;
 
@@ -1132,14 +1135,14 @@ test('R3 二轮 P1 #1 回归：空仓偶发 external=true 后，后续 backgroun
     return origInfo(q);
   };
 
-  delay(6000);
+  delay(17_000);
   await instance().backgroundTick();
   assert.equal(instance().view().reason, 'external');
   assert.equal(instance().view().state, 'attention');
 
-  // 外部活动消失后，下一次 5s backgroundTick（quiet 通过 + positions 空仓无单）必须自愈清除 external，不再永久饿死 reconcile
+  // 外部活动消失后，下一次 backgroundTick（quiet 通过 + positions 空仓无单）必须自愈清除 external，不再永久饿死 reconcile
   recentExternalFill = false;
-  delay(6000);
+  delay(17_000);
   await instance().backgroundTick();
   assert.equal(instance().view().reason, 'ready');
   assert.equal((await tick(14, 1500)).layers, 1);
@@ -1154,7 +1157,7 @@ test('R3 二轮 P1 #2 回归：后台 backgroundTick 持仓核账触发 JOURNAL_
 
   // 模拟磁盘满导致持仓后台核账 save() 抛 JOURNAL_FAILED
   api.save = () => { throw Error('ENOSPC'); };
-  delay(6000);
+  delay(17_000);
   await assert.rejects(() => instance().backgroundTick(), /JOURNAL_FAILED/);
   assert.ok(fatalSeen !== null && (fatalSeen as Error).message === 'JOURNAL_FAILED');
 
@@ -1182,7 +1185,7 @@ test('R3 二轮 P1 #3 回归：OLD_WRITER 失败立即清 guardOk，在途 backg
     };
   });
 
-  delay(6000);
+  delay(17_000);
   const bgPromise = instance().backgroundTick();
   await posEntered;
 
@@ -1433,4 +1436,302 @@ test('CI 回归：signerSupervisor.close() 在重建竞态下无僵尸子进程�
   assert.ok(stopMs < 1500, `优雅停机耗时 ${stopMs.toFixed(1)}ms >= 1500ms`);
   assert.equal(isAlive(started.signerPid), false, '--serve 签名子进程必须已完全退出');
   assert.deepEqual(readFileSync(statePath), stateBefore, '停机期间 state.json 不得发生变化');
+});
+
+test('r19 P0 #1 回归：真实 WeakMap api.valid + cachedContext 浅拷贝注入下正常积累样本、开平仓与世代轮换拒单', async t => {
+  const { sim, api, instance, delay, now } = setup(t);
+  const origInfo = api.venue.info;
+  api.venue.info = async q => {
+    if (q.type === 'metaAndAssetCtxs') {
+      const d = q.dex as Dex;
+      return [
+        { universe: [{ name: `${d}:NVDA`, onlyIsolated: false, growthMode: 'enabled' }] },
+        [{ markPx: '120', oraclePx: '120', funding: d === 'io' ? '0.0001' : '-0.00005' }],
+      ];
+    }
+    return origInfo(q);
+  };
+
+  // 完全复刻 ladder/run.ts 的 WeakMap 世代校验（原 r18 中 enrichTick 返回新对象会导致 api.valid 100% 为 false）。
+  let streamEpoch = {};
+  const tickEpochs = new WeakMap<LiveBookTick, object>();
+  api.valid = tk => tickEpochs.get(tk) === streamEpoch;
+
+  // 预加载 cachedContext，确保后续 context=null 的原始行情帧必然走 enrichTick 浅拷贝注入路径。
+  await instance().refresh(true);
+
+  let lastCtxRefresh = now();
+  const feedTick = async (basisBp: number, dt = 1500) => {
+    delay(dt);
+    // 模拟生产态后台每 65s 保鲜 cachedContext，确保 320s 预热及后续开平仓全程命中 enrichTick 浅拷贝路径。
+    if (now() - lastCtxRefresh >= 65_000) {
+      await instance().backgroundTick();
+      lastCtxRefresh = now();
+    }
+    const rawTick = makeBookTick(now(), basisBp, { context: null });
+    tickEpochs.set(rawTick, streamEpoch);
+    await instance().step(rawTick);
+    // 绝不原地 mutate rawTick。
+    assert.equal(rawTick.context, null);
+    return instance().view();
+  };
+
+  let view = instance().view();
+  for (let i = 0; i < 32; i++) {
+    view = await feedTick(0, 10_000);
+  }
+  assert.equal(view.rolling.samples, 32);
+  assert.equal(view.rolling.book, 'l2');
+  assert.ok(view.rolling.fairBasisBp !== null);
+  assert.ok(Math.abs(view.rolling.carryBph - 1.5) < 0.01, `expected carryBph ~1.5 from cachedContext, got ${view.rolling.carryBph}`);
+  assert.ok(view.bands !== null);
+
+  // 强信号开仓 + 回归平仓（依次穿过 step() 入口/盘口与 sendHot() 全部 api.valid(rawTick) 校验）。
+  const opened = await feedTick(14, 1500);
+  assert.equal(opened.layers, 1);
+  assert.equal(sim.orders().length, 1);
+
+  const closed = await feedTick(0, 1500);
+  assert.equal(closed.layers, 0);
+  assert.equal(closed.cycles, 1);
+  assert.equal(sim.orders().length, 2);
+
+  // 1) step() 入口前发生断线/世代轮换：旧帧被丢弃且不发单。
+  delay(7000);
+  const staleRaw = makeBookTick(now(), 16, { context: null });
+  tickEpochs.set(staleRaw, streamEpoch);
+  streamEpoch = {};
+  const samplesBefore = instance().view().rolling.samples;
+  await instance().step(staleRaw);
+  assert.equal(instance().view().rolling.samples, samplesBefore);
+  assert.equal(sim.orders().length, 2);
+
+  // 2) 签名期间发生世代轮换：sendHot(rawTick) 内 api.valid(rawTick) 必须拦截发单。
+  const origSign = api.sign;
+  api.sign = g => {
+    streamEpoch = {};
+    return origSign(g);
+  };
+  const aborted = await feedTick(16, 1500);
+  assert.equal(aborted.layers, 0);
+  assert.equal(aborted.reason, 'stale');
+  assert.equal(sim.orders().length, 2);
+});
+
+test('r19 P0 #2 回归：360 秒真实 requestBudget()（含主钱包 webData2=160、跨整点三层持仓与 ceil(rows/20) 附权）全程 waitFor(400)===0', async t => {
+  const wireBudget = (
+    ctx: ReturnType<typeof setup>,
+    opts: { primaryWallet?: boolean; fundingAt?: number } = {},
+  ) => {
+    const budget = requestBudget(ctx.now);
+    const agent = addressOf(ctx.sim.args().key).toLowerCase();
+    const counts = new Map<string, number>();
+    const origInfo = ctx.api.venue.info;
+    ctx.api.venue.budget = budget;
+    ctx.api.venue.info = async q => {
+      const typ = String(q.type);
+      budget.add(typ);
+      counts.set(typ, (counts.get(typ) ?? 0) + 1);
+      let res: unknown;
+      if (typ === 'metaAndAssetCtxs') {
+        const d = q.dex as Dex;
+        res = [
+          { universe: [{ name: `${d}:NVDA`, onlyIsolated: false, growthMode: 'enabled' }] },
+          [{ markPx: '120', oraclePx: '120', funding: '0' }],
+        ];
+      } else if (opts.primaryWallet && typ === 'extraAgents') {
+        res = [];
+      } else if (opts.primaryWallet && typ === 'webData2') {
+        res = { user: ctx.sim.user, agentAddress: agent, agentValidUntil: ctx.now() + 600_000 };
+      } else if (typ === 'userFunding' && opts.fundingAt !== undefined && ctx.now() >= opts.fundingAt && ctx.sim.positions.xyz !== 0n) {
+        res = [
+          { time: opts.fundingAt, delta: { type: 'funding', coin: 'xyz:NVDA', szi: formatUnits(ctx.sim.positions.xyz), usdc: '0.001' } },
+          { time: opts.fundingAt, delta: { type: 'funding', coin: 'io:NVDA', szi: formatUnits(ctx.sim.positions.io), usdc: '0.001' } },
+        ];
+      } else {
+        res = await origInfo(q);
+      }
+      // 对齐 live/network.ts:80-81 的响应分页附权。
+      if ((typ === 'userFillsByTime' || typ === 'userFunding') && Array.isArray(res) && res.length) {
+        budget.add(typ, Math.ceil(res.length / 20));
+      }
+      return res;
+    };
+    ctx.api.verify = () => agentExpiry(ctx.api.venue.info, ctx.sim.user, agent, ctx.now);
+    return { budget, counts };
+  };
+
+  // 1. 360 秒空仓稳态压测（每秒 housekeep + 每 16 秒 backgroundTick，含主钱包 webData2 160 权重 agentExpiry）
+  const flatCtx = setup(t);
+  const { budget: flatBudget, counts: flatCounts } = wireBudget(flatCtx, { primaryWallet: true });
+  const flatApp = flatCtx.instance();
+  const startFlat = flatCtx.now();
+
+  for (let sec = 0; sec <= 360; sec++) {
+    flatCtx.setNow(startFlat + sec * 1000);
+    await flatApp.housekeep();
+    if (sec > 0 && sec % 16 === 0) {
+      await flatApp.backgroundTick();
+    }
+    const v = flatApp.view();
+    assert.equal(flatBudget.waitFor(400), 0, `flat sec=${sec} waitFor(400)=${flatBudget.waitFor(400)}`);
+    assert.equal(flatBudget.waitFor(180), 0, `flat sec=${sec} waitFor(180)=${flatBudget.waitFor(180)}`);
+    assert.notEqual(v.reason, 'quota', `flat sec=${sec} hit quota`);
+    assert.ok(v.checkedAt !== null && flatCtx.now() - v.checkedAt <= 28_000, `flat sec=${sec} stale checkedAt`);
+  }
+  assert.ok((flatCounts.get('webData2') ?? 0) >= 2, '主钱包 agentExpiry(webData2=160w) 必须按 180s 周期实际执行');
+  assert.ok((flatCounts.get('perpDexs') ?? 0) >= 2, 'markets 必须按 180s 周期实际执行');
+  assert.ok((flatCounts.get('userAbstraction') ?? 0) >= 5 && (flatCounts.get('userAbstraction') ?? 0) <= 8,
+    `availability 360s 应约 6 次，实际 ${flatCounts.get('userAbstraction')}`);
+  assert.ok((flatCounts.get('metaAndAssetCtxs') ?? 0) >= 10, 'pairContext 必须按 65s 周期实际执行');
+  assert.ok((flatCounts.get('userFillsByTime') ?? 0) >= 10 && (flatCounts.get('userFillsByTime') ?? 0) <= 16,
+    `quiet 360s 应约 11 次，实际 ${flatCounts.get('userFillsByTime')}`);
+
+  // 2. 预算保护门限验证：推进超过 MARKETS_REFRESH_MS(180s) 使四类非关键缓存全部到期，
+  //    注入突发权重使剩余余量 580（< BG_BUDGET_RESERVE 600 且 > 400），验证 markets/funds/context/quiet 全部主动让路。
+  const guardCtx = setup(t);
+  const { budget: guardBudget, counts: guardCounts } = wireBudget(guardCtx);
+  const guardApp = guardCtx.instance();
+  await guardApp.housekeep(); // t=0: 初始化全部缓存
+  // 推进 181s 后在预算紧缺状态下仅刷新 verify（阻止 markets/funds/context 刷新），再推进 65s 清空旧窗口：
+  // 此时 inspected 仅 65s（未到期），而 markets(246s)/funds(246s)/context(246s)/quiet(从未执行) 全部超期！
+  guardCtx.delay(181_000);
+  for (let i = 0; i < 24; i++) guardBudget.add('meta'); // +480 -> waitFor(600) > 0
+  await guardApp.housekeep();
+  guardCtx.delay(65_000);
+  for (let i = 0; i < 24; i++) guardBudget.add('meta'); // +480 -> 剩余 580: waitFor(400)===0, waitFor(600)>0
+  assert.equal(guardBudget.waitFor(400), 0);
+  assert.ok(guardBudget.waitFor(600) > 0);
+  const beforeNonCrit = {
+    markets: guardCounts.get('perpDexs') ?? 0,
+    funds: guardCounts.get('userAbstraction') ?? 0,
+    ctx: guardCounts.get('metaAndAssetCtxs') ?? 0,
+    quiet: guardCounts.get('userFillsByTime') ?? 0,
+  };
+  await guardApp.backgroundTick();
+  assert.equal(guardCounts.get('perpDexs') ?? 0, beforeNonCrit.markets, '超期 markets 必须受 BG_BUDGET_RESERVE=600 保护让路');
+  assert.equal(guardCounts.get('userAbstraction') ?? 0, beforeNonCrit.funds, '超期 funds 必须受 BG_BUDGET_RESERVE=600 保护让路');
+  assert.equal(guardCounts.get('metaAndAssetCtxs') ?? 0, beforeNonCrit.ctx, '超期 context 必须受 BG_BUDGET_RESERVE=600 保护让路');
+  assert.equal(guardCounts.get('userFillsByTime') ?? 0, beforeNonCrit.quiet, '超期 quiet 必须受 BG_BUDGET_RESERVE=600 保护让路');
+  assert.equal(guardBudget.waitFor(400), 0);
+
+  // 3. 360 秒跨 UTC 整点三层持仓稳态压测（主钱包 webData2=160 + ceil(rows/20) 附权 + 整点 settle 缓存 + 满仓跳过 refreshFunds）
+  const baseHour = 1_800_000_000_000;
+  const settleHour = baseHour + 3_600_000;
+  const holdCtx = setup(t, { startTime: baseHour + 52 * 60_000 });
+  const { budget: holdBudget, counts: holdCounts } = wireBudget(holdCtx, { primaryWallet: true, fundingAt: settleHour });
+  await holdCtx.warm();
+  assert.equal((await holdCtx.tick(18, 1500)).layers, 1);
+  assert.equal((await holdCtx.tick(18, 1500)).layers, 2);
+  assert.equal((await holdCtx.tick(18, 1500)).layers, 3);
+  // 跳过开仓突发 65s 窗口进入 :58:30，随后 360s 跨过 UTC 整点至 +1:04:30。
+  holdCtx.delay(65_000);
+  const holdApp = holdCtx.instance();
+  const startHold = holdCtx.now();
+  const fundsBeforeHold = holdCounts.get('userAbstraction') ?? 0;
+  for (let sec = 0; sec <= 360; sec++) {
+    holdCtx.setNow(startHold + sec * 1000);
+    await holdApp.housekeep();
+    if (sec > 0 && sec % 16 === 0) {
+      await holdApp.backgroundTick();
+    }
+    const v = holdApp.view();
+    assert.equal(holdBudget.waitFor(400), 0, `hold-3L cross-hour sec=${sec} waitFor(400)=${holdBudget.waitFor(400)}`);
+    assert.equal(holdBudget.waitFor(180), 0, `hold-3L cross-hour sec=${sec} waitFor(180)=${holdBudget.waitFor(180)}`);
+    assert.notEqual(v.reason, 'quota', `hold-3L cross-hour sec=${sec} hit quota`);
+    assert.equal(v.layers, 3);
+  }
+  assert.equal(holdCounts.get('userFunding'), 1, '跨整点后同一小时 settle() 必须命中缓存，仅查 1 次 userFunding');
+  assert.ok((holdCounts.get('webData2') ?? 0) >= 2, '跨整点持仓期间主钱包 webData2(160w) 必须实际执行');
+  assert.equal(holdCounts.get('userAbstraction') ?? 0, fundsBeforeHold, '满仓 3 层期间后台不得重复刷新 availability');
+});
+
+test('r19 复审 P1 #2 & P2 回归：150ms 网络 RTT 下后台 16s 零漏刷不跌落热路径；fundsPending 去重与 fundsSeq++ 防旧响应覆写', async t => {
+  // 1. 模拟真实 150ms 网络 RTT：验证 ACCOUNT_DUE_MS 宽容窗确保 360s 内每次 16s backgroundTick 稳定刷新 checked，
+  //    step() 热路径零次触发同步 reconcile()，状态绝不闪现 checking。
+  const rttCtx = setup(t);
+  const origInfo = rttCtx.api.venue.info;
+  let caller: 'none' | 'bg' | 'hk' | 'step' = 'none';
+  let bgPositions = 0, hkPositions = 0, stepPositions = 0;
+  rttCtx.api.venue.info = async q => {
+    if (q.type === 'clearinghouseState' && q.dex === 'xyz') {
+      if (caller === 'bg') bgPositions++;
+      else if (caller === 'hk') hkPositions++;
+      else if (caller === 'step') stepPositions++;
+      rttCtx.delay(150); // 模拟 150ms REST RTT，导致 checked 打戳为 T + 150ms
+    }
+    return origInfo(q);
+  };
+  const rttApp = rttCtx.instance();
+  const tStart = rttCtx.now();
+  // t=0 冷启动核账
+  caller = 'hk';
+  await rttApp.housekeep();
+  caller = 'none';
+  assert.equal(hkPositions, 1);
+
+  for (let sec = 1; sec <= 360; sec++) {
+    rttCtx.setNow(tStart + sec * 1000);
+    if (sec % 16 === 0) {
+      caller = 'bg';
+      await rttApp.backgroundTick();
+      caller = 'none';
+    }
+    caller = 'hk';
+    await rttApp.housekeep();
+    caller = 'none';
+    caller = 'step';
+    await rttApp.step(makeBookTick(rttCtx.now(), 0));
+    caller = 'none';
+    assert.notEqual(rttApp.view().state, 'checking', `sec=${sec} 不得跌落 checking`);
+  }
+  assert.equal(bgPositions, Math.floor(360 / 16), '每次 16s backgroundTick 在 150ms RTT 下均须命中刷新');
+  assert.equal(stepPositions, 0, 'step() 热路径绝不可跌落同步 reconcile()');
+  assert.equal(hkPositions, 1, '除 t=0 冷启动外 housekeep() 不得接管账户刷新');
+
+  // 2. fundsPending 在途去重 + sendHot fundsSeq++ 防发单前慢速旧响应覆写发单后新余额。
+  const raceCtx = setup(t);
+  await raceCtx.warm();
+  let releaseStaleFunds!: () => void;
+  let staleFundsStarted!: () => void;
+  const onStaleStart = new Promise<void>(r => { staleFundsStarted = r; });
+  let fundsCalls = 0;
+  const origRaceInfo = raceCtx.api.venue.info;
+  raceCtx.api.venue.info = async q => {
+    if (q.type === 'spotClearinghouseState') {
+      fundsCalls++;
+      if (fundsCalls === 1) {
+        // 第 1 次（发单前后台非 force）：挂起并在发单完成后返回极低过期余额 5 USDC（若误覆写将导致下一笔开仓报 limit）
+        staleFundsStarted();
+        await new Promise<void>(r => { releaseStaleFunds = r; });
+        return { balances: [{ coin: 'USDC', token: 0, total: '5', hold: '0' }] };
+      }
+      // 第 2 次（发单后 force=true）：立即返回正常充足余额 945 USDC
+      return { balances: [{ coin: 'USDC', token: 0, total: '950', hold: '5' }] };
+    }
+    return origRaceInfo(q);
+  };
+
+  // 先推进 65s 让 funds 到期，启动后台非 force refreshFunds(false) 并挂起在途
+  raceCtx.delay(65_000);
+  const bgPromise = raceCtx.instance().backgroundTick();
+  await onStaleStart;
+  assert.equal(fundsCalls, 1);
+
+  // 在途期间调用 housekeep()：必须命中 fundsPending 去重，不再发起重复 availability 请求
+  await raceCtx.instance().housekeep();
+  assert.equal(fundsCalls, 1, 'fundsPending 在途期间不得发起重复非 force availability 请求');
+
+  // 触发真实第 1 档开仓：sendHot 递增 fundsSeq++ 并在成交后立刻触发 refreshFunds(true)（fundsCalls -> 2，写入 945 USDC）
+  const l1 = await raceCtx.tick(18, 1500);
+  assert.equal(l1.layers, 1);
+  assert.ok(fundsCalls >= 2, '发单后 force=true refreshFunds 不得被旧 fundsPending 短路');
+
+  // 此时放行发单前慢速旧响应（5 USDC）：必须被 fundsSeq 校验丢弃，绝不覆写发单后 945 USDC
+  releaseStaleFunds();
+  await bgPromise;
+
+  // 验证 cachedFunds 仍为 945 USDC（第 2 档正常开仓成功，未被 5 USDC 阻断为 limit）
+  const l2 = await raceCtx.tick(18, 1500);
+  assert.equal(l2.layers, 2, '发单前慢速旧 refreshFunds 响应绝不可覆写发单后新余额');
 });

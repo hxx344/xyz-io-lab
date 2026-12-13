@@ -46,12 +46,19 @@ export type PrepMetrics = {
 const stopLine = -parseUnits('1');
 const MAX_CYCLE_CAP_UNITS = BigInt(MAX_CYCLE_CAP_USD) * 10n ** 16n;
 const HOUR = 3_600_000;
-const MARKETS_REFRESH_MS = 60_000;
+const VERIFY_REFRESH_MS = 180_000;
+const MARKETS_REFRESH_MS = 180_000;
 const MARKETS_STALE_MS = 300_000;
-const ACCOUNT_REFRESH_MS = 5_000;
-const ACCOUNT_STALE_MS = 15_000;
-const CONTEXT_REFRESH_MS = 60_000;
+const ACCOUNT_REFRESH_MS = 16_000;
+const ACCOUNT_STALE_MS = 28_000;
+const FUNDS_REFRESH_MS = 61_000;
+const FUNDS_STALE_MS = 130_000;
+const QUIET_REFRESH_MS = 25_000;
+const CONTEXT_REFRESH_MS = 65_000;
 const CONTEXT_STALE_MS = 300_000;
+const BG_BUDGET_RESERVE = 600;
+const POS_BUDGET_RESERVE = 280;
+const ACCOUNT_DUE_MS = Math.floor(ACCOUNT_REFRESH_MS * 0.85);
 
 const round4 = (v: number) => Math.round(v * 1e4) / 1e4;
 
@@ -131,7 +138,13 @@ export function engine(s: State, api: Driver) {
   let cachedFunds: Awaited<ReturnType<typeof availability>> | null = null, fundsAt = 0;
   let cachedGuardAt = 0, guardOk = false;
   let cachedContext: PairContext | null = null, contextAt = 0;
+  let lastQuietAt = 0;
+  let marketsPending: Promise<void> | null = null, marketsSeq = 0;
+  let fundsPending: Promise<void> | null = null, fundsSeq = 0;
+  let contextPending: Promise<void> | null = null, contextSeq = 0;
+  let cachedSettlement: { key: string; funding: bigint } | null = null;
   let cachedLiqDistPct: number | null = null, cachedIsolated = false;
+  const atMaxLayers = () => !!s.cycle && levels(s.cycle).layers >= cfg.maxLayers;
 
   // 重启时从持久化定点字段（或已有层资金费之和）还原已归属资费，防止跨整点重启重复累加。
   let cycleFundingTracked = s.cycle
@@ -218,7 +231,7 @@ export function engine(s: State, api: Driver) {
 
   async function verify() {
     const now = Date.now();
-    if (expiry - now < 120_000 || now - inspected >= 60_000) {
+    if (expiry - now < 120_000 || now - inspected >= VERIFY_REFRESH_MS) {
       try {
         expiry = await api.verify();
         inspected = Date.now();
@@ -250,29 +263,50 @@ export function engine(s: State, api: Driver) {
   async function refreshMarkets(force = false) {
     const now = Date.now();
     if (!force && cachedMarkets && now - marketsAt < MARKETS_REFRESH_MS) return;
-    const m = await markets(t.info, symbol);
-    if (s.cycle) check(sameMarkets(s.cycle.intent.markets, m), 'MARKETS_CHANGED');
-    cachedMarkets = m;
-    marketsAt = Date.now();
+    if (!force && marketsPending) return marketsPending;
+    const seq = ++marketsSeq;
+    const job = (async () => {
+      const m = await markets(t.info, symbol);
+      if (seq !== marketsSeq) return;
+      if (s.cycle) check(sameMarkets(s.cycle.intent.markets, m), 'MARKETS_CHANGED');
+      cachedMarkets = m;
+      marketsAt = Date.now();
+    })();
+    marketsPending = job;
+    try { await job; } finally { if (marketsPending === job) marketsPending = null; }
   }
 
   async function refreshFunds(force = false) {
     const now = Date.now();
-    if (!force && cachedFunds && now - fundsAt < ACCOUNT_REFRESH_MS) return;
-    const f = await availability(t.info, user, symbol);
-    cachedFunds = f;
-    fundsAt = Date.now();
+    if (!force && cachedFunds && now - fundsAt < FUNDS_REFRESH_MS) return;
+    if (!force && fundsPending) return fundsPending;
+    const seq = ++fundsSeq;
+    const job = (async () => {
+      const f = await availability(t.info, user, symbol);
+      if (seq !== fundsSeq) return;
+      cachedFunds = f;
+      fundsAt = Date.now();
+    })();
+    fundsPending = job;
+    try { await job; } finally { if (fundsPending === job) fundsPending = null; }
   }
 
   async function refreshContext(force = false) {
     const now = Date.now();
     if (!force && cachedContext && now - contextAt < CONTEXT_REFRESH_MS) return;
-    const ctx = await pairContext(t.info, symbol, Date.now);
-    if (ctx) {
-      cachedContext = ctx;
-      contextAt = Date.now();
-      if (!s.cycle) cachedIsolated = Boolean(ctx.aIsolated || ctx.bIsolated);
-    }
+    if (!force && contextPending) return contextPending;
+    const seq = ++contextSeq;
+    const job = (async () => {
+      const ctx = await pairContext(t.info, symbol, Date.now);
+      if (seq !== contextSeq) return;
+      if (ctx) {
+        cachedContext = ctx;
+        contextAt = Date.now();
+        if (!s.cycle) cachedIsolated = Boolean(ctx.aIsolated || ctx.bIsolated);
+      }
+    })();
+    contextPending = job;
+    try { await job; } finally { if (contextPending === job) contextPending = null; }
   }
 
   function syncLayersFunding(fundingUnits: bigint) {
@@ -309,6 +343,7 @@ export function engine(s: State, api: Driver) {
       snapshotAt = Math.min(flat.xyz.time, flat.io.time);
       cachedLiqDistPct = null;
       cachedIsolated = Boolean(cachedContext?.aIsolated || cachedContext?.bIsolated);
+      cachedSettlement = null;
       cycleFundingTracked = 0n;
       totals = s.total;
     } else {
@@ -411,7 +446,19 @@ export function engine(s: State, api: Driver) {
         s.layersMeta.length = activeCount;
       }
       proof = p;
-      const funding = await settle(t.info, user, p, Date.now(), symbol).catch(() => null);
+      const settleNow = Date.now();
+      const fillsSig = p.evidence.orders
+        .flatMap(o => o.rows)
+        .map(f => `${f.coin}/${f.oid}/${f.tid}`)
+        .join(',');
+      const settleKey = `${intent.at}:${Math.floor(settleNow / HOUR)}:${p.fills}:${fillsSig}`;
+      let funding: bigint | null;
+      if (!p.flat && cachedSettlement?.key === settleKey) {
+        funding = cachedSettlement.funding;
+      } else {
+        funding = await settle(t.info, user, p, settleNow, symbol).catch(() => null);
+        cachedSettlement = !p.flat && funding !== null ? { key: settleKey, funding } : null;
+      }
       if (funding !== null && (!p.flat || p.accounting)) {
         if (!p.flat) syncLayersFunding(funding);
         totals = accountTotals(s.total, p, funding);
@@ -421,6 +468,7 @@ export function engine(s: State, api: Driver) {
           s.total = totals;
           s.cycle = null;
           s.layersMeta = [];
+          cachedSettlement = null;
           cycleFundingTracked = 0n;
           s.cycleFundingUnits = '0';
         }
@@ -440,6 +488,10 @@ export function engine(s: State, api: Driver) {
     const startEpoch = fgEpoch;
     const startNonce = s.nonce;
     paused = api.pause();
+    const verifyNow = Date.now();
+    if ((expiry - verifyNow < 120_000 || verifyNow - inspected >= VERIFY_REFRESH_MS) && t.budget?.waitFor(180)) {
+      return;
+    }
     await verify();
     await runGuard();
     if (stopped || busy || pending) return;
@@ -451,16 +503,33 @@ export function engine(s: State, api: Driver) {
     const quietState: { outcome: 'ok' | 'recent' | 'error' | 'skipped' } = { outcome: 'skipped' };
     const jobs: Promise<unknown>[] = [];
     if (!(paused && !s.cycle)) {
-      jobs.push(refreshMarkets(false).catch(() => {}));
-      jobs.push(refreshContext(false).catch(() => {}));
+      if ((!cachedMarkets || now - marketsAt >= MARKETS_REFRESH_MS) && !marketsPending && !t.budget?.waitFor(BG_BUDGET_RESERVE)) {
+        jobs.push(refreshMarkets(false).catch(() => {}));
+      }
+      if ((!cachedContext || now - contextAt >= CONTEXT_REFRESH_MS) && !contextPending && !t.budget?.waitFor(BG_BUDGET_RESERVE)) {
+        jobs.push(refreshContext(false).catch(() => {}));
+      }
       if (!paused && !s.stop) {
-        jobs.push(refreshFunds(false).catch(() => {}));
-        if (!s.cycle && !busy && !pending && now - s.nonce > 5000) {
+        if (!atMaxLayers() && (!cachedFunds || now - fundsAt >= FUNDS_REFRESH_MS) && !fundsPending && !t.budget?.waitFor(BG_BUDGET_RESERVE)) {
+          jobs.push(refreshFunds(false).catch(() => {}));
+        }
+        if (!s.cycle && !busy && !pending && now - s.nonce > 5000 &&
+            (external || !lastQuietAt || now - lastQuietAt >= QUIET_REFRESH_MS) &&
+            !t.budget?.waitFor(BG_BUDGET_RESERVE)) {
+          const quietFrom = Math.max(s.nonce ? s.nonce + 4_500 : 0, now - 35_000);
           jobs.push(
-            quiet(t.info, user, now - 5000, symbol)
-              .then(() => { quietState.outcome = 'ok'; })
+            quiet(t.info, user, quietFrom, symbol)
+              .then(() => {
+                lastQuietAt = Date.now();
+                quietState.outcome = 'ok';
+              })
               .catch(err => {
-                quietState.outcome = err instanceof Error && err.message === 'RECENT_ACTIVITY' ? 'recent' : 'error';
+                if (err instanceof Error && err.message === 'RECENT_ACTIVITY') {
+                  lastQuietAt = Date.now();
+                  quietState.outcome = 'recent';
+                } else {
+                  quietState.outcome = 'error';
+                }
               }),
           );
         }
@@ -468,10 +537,10 @@ export function engine(s: State, api: Driver) {
     }
     if (jobs.length) await Promise.all(jobs);
 
-    // 刷新账户快照（保持 checked/snapshotAt 在 15s 热路径容忍窗内，并允许 external 偶发误报自愈）。
+    // 刷新账户快照（扣除网络 RTT 宽容窗口，避免 setInterval(ACCOUNT_REFRESH_MS) 漏刷跌落热路径同步 reconcile）。
     if (fatalError) throw fatalError;
     if (stopped || busy || pending) return;
-    if (external || !checked || Date.now() - checked >= ACCOUNT_REFRESH_MS) {
+    if ((external || !checked || Date.now() - checked >= ACCOUNT_DUE_MS) && !t.budget?.waitFor(POS_BUDGET_RESERVE)) {
       if (!s.cycle) {
         // 空仓只读刷新：绝不清空现有 checked/totals，返回后严格核验零并发状态变动、fgEpoch 与唯一写者守卫有效再提交。
         let flat;
@@ -549,8 +618,14 @@ export function engine(s: State, api: Driver) {
       if (!paused && !s.stop) {
         jobs.push(refreshFunds(force).catch(() => {}));
         if (!s.cycle && Date.now() - s.nonce > 5000) {
-          jobs.push(quiet(t.info, user, Date.now() - 5000, symbol).catch(err => {
-            if (err instanceof Error && err.message === 'RECENT_ACTIVITY') external = true;
+          const quietFrom = Math.max(s.nonce ? s.nonce + 4_500 : 0, Date.now() - 5000);
+          jobs.push(quiet(t.info, user, quietFrom, symbol).then(() => {
+            lastQuietAt = Date.now();
+          }).catch(err => {
+            if (err instanceof Error && err.message === 'RECENT_ACTIVITY') {
+              lastQuietAt = Date.now();
+              external = true;
+            }
           }));
         }
       }
@@ -567,7 +642,7 @@ export function engine(s: State, api: Driver) {
     if (!snapshotAt || now - snapshotAt > ACCOUNT_STALE_MS || snapshotAt > now + 500) return false;
     if (!guardOk || now - cachedGuardAt > ACCOUNT_STALE_MS) return false;
     if (expiry <= now + 60_000) return false;
-    if (opening && (!cachedFunds || now - fundsAt > ACCOUNT_STALE_MS)) return false;
+    if (opening && (!cachedFunds || now - fundsAt > FUNDS_STALE_MS)) return false;
     return true;
   }
 
@@ -577,9 +652,10 @@ export function engine(s: State, api: Driver) {
     if (!guardOk || now - cachedGuardAt > ACCOUNT_STALE_MS) await runGuard();
     const tasks: Promise<unknown>[] = [];
     if (!cachedMarkets || now - marketsAt > MARKETS_STALE_MS) tasks.push(refreshMarkets(true));
-    if (opening && (!cachedFunds || now - fundsAt > ACCOUNT_STALE_MS)) tasks.push(refreshFunds(true));
+    if (opening && (!cachedFunds || now - fundsAt > FUNDS_STALE_MS)) tasks.push(refreshFunds(true));
     if (!s.cycle && opening && now - s.nonce > 5000) {
-      tasks.push(quiet(t.info, user, now - 5000, symbol));
+      const quietFrom = Math.max(s.nonce ? s.nonce + 4_500 : 0, now - 5000);
+      tasks.push(quiet(t.info, user, quietFrom, symbol));
     }
     if (tasks.length) await Promise.all(tasks);
     if (!checked || Date.now() - checked > ACCOUNT_STALE_MS || !snapshotAt || Date.now() - snapshotAt > ACCOUNT_STALE_MS) {
@@ -641,6 +717,7 @@ export function engine(s: State, api: Driver) {
         conflicts: both(() => false),
       };
       createdIntent = newIntent;
+      cachedSettlement = null;
       s.cycle = { bands: signal.bands, side: signal.side, rescues: 0, intent: newIntent };
     }
     s.cycle.intent.groups.push(g);
@@ -708,6 +785,7 @@ export function engine(s: State, api: Driver) {
     pending = true;
     awaitingFillCheck = true;
     fgEpoch++;
+    fundsSeq++;
     checked = 0;
     proof = undefined;
     totals = null;
@@ -777,7 +855,13 @@ export function engine(s: State, api: Driver) {
       paused = api.pause();
       const now = Date.now();
       check(now >= s.nonce && now >= checked && now >= inspected, 'CLOCK');
-      if (t.budget?.waitFor(180)) { reason = 'quota'; return; }
+      const needVerify = expiry - now < 120_000 || now - inspected >= VERIFY_REFRESH_MS;
+      const needReconcile = !checked || now - checked >= 20000;
+      const needRescue = Boolean(s.cycle?.intent.halt && proof && !proof.flat && s.cycle.rescues < 3);
+      if ((needVerify || needReconcile || needRescue) && t.budget?.waitFor(180)) {
+        reason = 'quota';
+        return;
+      }
       await verify();
       if (!checked || now - checked >= 20000) {
         const before = s.cycle;
@@ -791,9 +875,15 @@ export function engine(s: State, api: Driver) {
       }
       if (!stopped && !paused && !s.stop) {
         if (!walPreopened) { api.preopenWal?.(); walPreopened = true; }
-        if (!cachedMarkets || now - marketsAt >= MARKETS_REFRESH_MS) void refreshMarkets().catch(() => {});
-        if (!cachedFunds || now - fundsAt >= ACCOUNT_REFRESH_MS) void refreshFunds().catch(() => {});
-        if (!cachedContext || now - contextAt >= CONTEXT_REFRESH_MS) void refreshContext().catch(() => {});
+        if ((!cachedMarkets || now - marketsAt >= MARKETS_REFRESH_MS) && !marketsPending && !t.budget?.waitFor(BG_BUDGET_RESERVE)) {
+          void refreshMarkets().catch(() => {});
+        }
+        if (!atMaxLayers() && (!cachedFunds || now - fundsAt >= FUNDS_REFRESH_MS) && !fundsPending && !t.budget?.waitFor(BG_BUDGET_RESERVE)) {
+          void refreshFunds().catch(() => {});
+        }
+        if ((!cachedContext || now - contextAt >= CONTEXT_REFRESH_MS) && !contextPending && !t.budget?.waitFor(BG_BUDGET_RESERVE)) {
+          void refreshContext().catch(() => {});
+        }
       }
     } catch (err) {
       const code = err instanceof Error ? err.message : '';
@@ -822,8 +912,8 @@ export function engine(s: State, api: Driver) {
       const now = Date.now();
       check(now >= s.nonce && now >= checked && now >= inspected, 'CLOCK');
 
-      // 仅在缺失或超期时同步补齐认证与核账；常态下依赖后台 5s 保鲜缓存实现零 REST 热路径。
-      if (expiry - now < 120_000 || now - inspected >= 60_000) {
+      // 仅在缺失或超期时同步补齐认证与核账；常态下依赖后台保鲜缓存实现零 REST 热路径。
+      if (expiry - now < 120_000 || now - inspected >= VERIFY_REFRESH_MS) {
         if (t.budget?.waitFor(180)) { reason = 'quota'; return; }
         await verify();
       }
@@ -843,8 +933,8 @@ export function engine(s: State, api: Driver) {
         walPreopened = true;
       }
 
+      if (!api.valid(rawTick)) return;
       const tick = enrichTick(rawTick, now);
-      if (!api.valid(tick)) return;
       updateViewTick(tick);
 
       if (pending || (proof?.flat && s.cycle) || tick.observedAt <= lastFrame ||
@@ -914,12 +1004,13 @@ export function engine(s: State, api: Driver) {
       // 优先零 REST 直接使用新鲜 WS 双腿盘口下单；仅在 WS 盘口尺寸异常时退回 snapshot。
       const nowOrder = Date.now();
       let booksPair: Pair<ReturnType<typeof tickToBooks>['xyz']>;
-      if (eligibleTick(tick, nowOrder, symbol) && api.valid(tick) &&
+      if (eligibleTick(tick, nowOrder, symbol) && api.valid(rawTick) &&
           tick.aBid0Sz > 0 && tick.aAsk0Sz > 0 && tick.bBid0Sz > 0 && tick.bAsk0Sz > 0) {
         booksPair = tickToBooks(tick);
       } else {
+        check(api.valid(rawTick), 'STALE_BOOK');
         const pair = await parallel(d => t.snapshot(d));
-        check(freshPair(pair, Date.now(), 1050) && api.valid(tick), 'STALE_BOOK');
+        check(freshPair(pair, Date.now(), 1050) && api.valid(rawTick), 'STALE_BOOK');
         booksPair = books(pair);
       }
 
@@ -934,7 +1025,7 @@ export function engine(s: State, api: Driver) {
         cfg,
       );
       const tDecision = performance.now();
-      await sendHot(orders, cachedMarkets!, signal, tick, t0, tDecision);
+      await sendHot(orders, cachedMarkets!, signal, rawTick, t0, tDecision);
     } catch (err) {
       const code = err instanceof Error ? err.message : '';
       if (code === 'JOURNAL_FAILED' || code === 'SIGNER_FATAL') {
