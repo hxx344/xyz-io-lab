@@ -4,7 +4,7 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { exportServer, PORT, tailAddress } from '../src/reference-capture.ts';
+import { exportServer, parseMarketContext, PORT, progressServer, progressState, publicExecution, tailAddress } from '../src/reference-capture.ts';
 import { listSegments, openSpool, readSegment } from '../src/reference-spool.ts';
 import { sync } from '../tools/lab-sync.ts';
 import { windowReport } from '../tools/lab-window.ts';
@@ -158,4 +158,91 @@ test('采集启动核实签名和内容，坏版退回旧版并在停止时封�
   writeFileSync(good, JSON.stringify(active));
   (await recorder(dir, publicKey))();
   assert.equal(readFileSync(join(dir, 'segments.closed'), 'utf8'), '4');
+});
+
+test('GET /v1/shadow 仅限专网对端、不含地址、拒绝回环，且支持 shadow-v1.json 持久化和 metaAndAssetCtxs 解析', t => {
+  const dir = fixture(t);
+  const spool = openSpool(dir, 18);
+  spool.write({ kind: 'connect' });
+  spool.close();
+  const state = progressState(dir, 18, spool.reader);
+  const now = Date.now();
+  state.shadow.onTick({
+    symbol: 'NVDA', observedAt: now, aAt: now, bAt: now, aReceivedAt: now, bReceivedAt: now,
+    aBid0: 100, aAsk0: 100.01, aBid0Sz: 5, aAsk0Sz: 5, aBid1k: 100, aAsk1k: 100.01,
+    bBid0: 100, bAsk0: 100.01, bBid0Sz: 5, bAsk0Sz: 5, bBid1k: 100, bAsk1k: 100.01,
+    book: 'l2', context: null,
+  });
+  state.saveShadow();
+  assert.equal(existsSync(join(dir, 'shadow-v1.json')), true);
+  const reloaded = progressState(dir, 18, spool.reader);
+  assert.equal(reloaded.shadow.view(now).restarts, 1);
+  assert.equal(reloaded.shadow.view(now).ticks, 1);
+
+  const server = exportServer(dir, 18, host, peer, spool.reader, undefined, reloaded);
+  const query = (url: string, remoteAddress = peer, method = 'GET') => {
+    const req = { url, method, socket: { localAddress: host, remoteAddress },
+      headers: { 'x-xyz-lab': '1', host: host + ':' + PORT } };
+    let data: unknown, status = 200;
+    const res = { setHeader() {}, writeHead(n: number) { status = n; return res; }, end(b: unknown) { data = b; } };
+    server.emit('request', req, res);
+    return { status, data };
+  };
+  assert.equal(query('/v1/shadow', '100.72.1.3').status, 403);
+  assert.equal(query('/v1/shadow', peer, 'POST').status, 403);
+  const ok = query('/v1/shadow');
+  assert.equal(ok.status, 200);
+  const body = String(ok.data);
+  assert.ok(!body.includes('0x'));
+  const parsed = JSON.parse(body);
+  assert.equal(parsed.policy, 'carry-v2');
+  assert.equal(parsed.conservative.symbols.length, 11);
+
+  // 回环 progressServer 绝不开放 /v1/shadow
+  const localSrv = progressServer(reloaded);
+  let localStatus = 200;
+  localSrv.emit('request', {
+    url: '/v1/shadow', method: 'GET',
+    socket: { localAddress: '127.0.0.1', remoteAddress: '127.0.0.1' },
+    headers: { 'x-xyz-lab': '1', host: '127.0.0.1:18744' },
+  }, { setHeader() {}, writeHead(n: number) { localStatus = n; return this; }, end() {} });
+  assert.equal(localStatus, 403);
+
+  // metaAndAssetCtxs 解析
+  const ctxs = parseMarketContext(
+    [{ universe: [{ name: 'xyz:NVDA', onlyIsolated: false, growthMode: 'enabled' }, { name: 'xyz:MU' }] },
+      [{ markPx: '120.5', oraclePx: '120.4', funding: '0.0001' }, { markPx: '0', oraclePx: '-5', funding: '0' }]],
+    [{ universe: [{ name: 'io:NVDA', marginMode: 'noCross' }] }, [{ markPx: '120.6', oraclePx: '120.5', funding: '0.00025' }]],
+    ['NVDA', 'MU'],
+    now,
+  );
+  assert.equal(ctxs.size, 2);
+  const nv = ctxs.get('NVDA')!;
+  assert.deepEqual([nv.aOracle, nv.bOracle, nv.aFund, nv.bFund, nv.aIsolated, nv.bIsolated, nv.aGrowth],
+    [120.4, 120.5, 0.0001, 0.00025, false, true, true]);
+  const muCtx = ctxs.get('MU')!;
+  assert.deepEqual([muCtx.aMark, muCtx.aOracle, muCtx.aFund], [null, null, 0]);
+});
+
+test('publicExecution 支持 carry-v2 5 档、负平仓底线、可选资费垫/延迟字段并拒绝非法输入', () => {
+  const now = Date.now();
+  const base = {
+    schema: 1, at: now - 100, symbol: 'AAPL', state: 'holding', reason: 'holding_for_funding', checkedAt: now - 200,
+    rolling: {
+      policy: 'carry-v2', samples: 50_000, sourceAt: now - 150, book: 'l2', sellXyz: -1.5, buyXyz: 4.8,
+      since: now - 600_000, peakSell: 3.0, peakBuy: 7.5, reached: 10, cost: 2, moved: 1, submitted: 4,
+      fairBasisBp: 0.35, sigmaBp: 1.9, carryBph: 2.2, minsToSettle: 10.5, settleCushionBp: 2.2,
+      holdingForFunding: true, confirmCount: 2, cbUntil: now + 15_000, liqDistPct: 24.5,
+      prepMs: { last: 9.1, p50: 8.4 },
+    },
+    side: 'buyXyz', layers: 5, bands: { open: [4.2, 5.5, 6.8, 8.1, 9.4], close: [2.0, 1.7, 1.4, 0.2, -0.8] },
+    cycles: 12, xyzQty: 2.5, ioQty: -2.5, cashUsdc: 1.2, feeUsdc: 0.5, fundingUsdc: 0.3,
+    expectedRebateUsdc: 0.32, selfUsdc: 0.2, referralUsdc: 0.12, receivedUsdc: null,
+    lastAction: 'open', lastAt: now - 1000,
+  };
+  assert.deepEqual(publicExecution(base, now), base);
+  assert.equal(publicExecution({ ...base, layers: 6 }, now), null);
+  assert.equal(publicExecution({ ...base, rolling: { ...base.rolling, extra: 1 } }, now), null);
+  assert.equal(publicExecution({ ...base, rolling: { ...base.rolling, prepMs: { last: 1, p50: 2, bad: 3 } } }, now), null);
+  assert.equal(publicExecution({ ...base, rolling: { ...base.rolling, cbUntil: now + 90_000_000 } }, now), null);
 });

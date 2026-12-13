@@ -6,9 +6,9 @@ import { createInterface } from 'node:readline';
 import { readHistory, readRates } from './reference-history.ts';
 import { analyzeInventory } from './reference-inventory.ts';
 import { observe } from './reference-observe.ts';
-import { replayReference } from './reference-replay.ts';
+import { carryV2Costs, carryV2FundingCushion, createCarryV2Shadow, replayReference } from './reference-replay.ts';
 import { observeTiming, startCapture } from './reference-capture.ts';
-import { ReferenceDataError, type ReferenceSample } from './reference-types.ts';
+import { ReferenceDataError, type LiveBookTick, type ReferenceSample } from './reference-types.ts';
 
 function address(value?: string) {
   if (!value || !/^0x[0-9a-fA-F]{40}$/.test(value)) throw Error('公开地址无效');
@@ -27,6 +27,37 @@ async function selfTest() {
   if (r.entries !== 1 || !r.forcedExit || r.netUsd !== -0.12) throw Error('离线回放失败');
   const empty = await observe({ reference: '0x' + '1'.repeat(40) }, async () => []);
   if (!empty.readOnly || empty.followAllowed || empty.recent.length) throw Error('观察模式自检失败');
+  // carry-v2 离线确定性自检（零网络、纯只读）
+  const costs = carryV2Costs();
+  if (Math.abs(costs.rtCashBp - 3.456) > 1e-9 || Math.abs(costs.rtNetBp - 1.2096) > 1e-9) throw Error('carry-v2 费率口径自检失败');
+  const hour = 3_600_000;
+  const near = carryV2FundingCushion(hour - 10 * 60_000, 3.0);
+  const far = carryV2FundingCushion(hour - 40 * 60_000, 3.0);
+  if (near.wSettle !== 1 || near.settleCushionBp !== 3.0 || near.imminentFundingBp !== 3.0 || far.wSettle !== 0 || far.settleCushionBp !== 0) {
+    throw Error('carry-v2 资费安全垫自检失败');
+  }
+  const shadow = createCarryV2Shadow(['NVDA'], { startedAt: 1_800_000_000_000 });
+  const base = 1_800_000_000_000;
+  const makeTick = (at: number, ioMid: number): LiveBookTick => ({
+    symbol: 'NVDA', observedAt: at, aAt: at, bAt: at, aReceivedAt: at, bReceivedAt: at,
+    aBid0: 99.995, aAsk0: 100.005, aBid0Sz: 5, aAsk0Sz: 5, aBid1k: 99.995, aAsk1k: 100.005,
+    bBid0: ioMid - 0.005, bAsk0: ioMid + 0.005, bBid0Sz: 5, bAsk0Sz: 5, bBid1k: ioMid - 0.005, bAsk1k: ioMid + 0.005,
+    book: 'l2', context: { at, aMark: 100, bMark: ioMid, aOracle: 100, bOracle: ioMid, aFund: 0, bFund: 0,
+      aIsolated: false, bIsolated: false, aGrowth: true, bGrowth: true },
+  });
+  for (let i = 0; i < 32; i++) shadow.onTick(makeTick(base + i * 10_000, 100));
+  const spikeAt = base + 320_000;
+  shadow.onTick(makeTick(spikeAt, 100.12));
+  shadow.onTick(makeTick(spikeAt + 250, 100.12));
+  shadow.onTick(makeTick(spikeAt + 1_000, 99.98));
+  shadow.onTick(makeTick(spikeAt + 1_250, 99.98));
+  const sv = shadow.view(spikeAt + 1_250);
+  const raw = shadow.exportState();
+  const restored = createCarryV2Shadow(['NVDA']);
+  if (sv.ideal.entries < 1 || sv.ideal.naturalCloses < 1 || sv.ideal.expectedRebateUsd <= 0
+    || Buffer.byteLength(raw) > 16 * 1024 || !restored.importState(raw)) {
+    throw Error('carry-v2 影子引擎自检失败');
+  }
   return { readOnly: true };
 }
 

@@ -187,3 +187,126 @@ test('同一来源拒绝重叠同步，锁释放后恢复，单片的字段 null
   readWindow(dir, T, T + 1, r => rows.push(r));
   assert.deepEqual(rows.map(r => [Object.hasOwn(r, 'x'), r.x]), [[true, null], [false, undefined], [true, 3]]);
 });
+
+test('新增采样可选字段与旧分片混合冷热归档零破坏，字段缺省与数值完整保真', t => {
+  const dir = makeTempDir('lab-optional-fields-', t);
+  const s1 = openSpool(dir, 17);
+  s1.write(quote('NVDA', T));
+  s1.close();
+  assert.equal(archiveSegments(dir).added, 1);
+
+  const s2 = openSpool(dir, 18);
+  const enriched = {
+    ...quote('NVDA', T + 1000),
+    aIndex: 100.5, bIndex: 100.4,
+    aMark: 100.55, bMark: 100.45,
+    aFund: 0.00001, bFund: 0.000025,
+    aBid0Sz: 42.5, aAsk0Sz: 38.2,
+    bBid0Sz: 19.1, bAsk0Sz: 15.8,
+    ctxAt: T + 950,
+  };
+  s2.write(enriched);
+  s2.close();
+  assert.equal(archiveSegments(dir, { retained: new Set(), targetBytes: 0 }).added, 1);
+
+  const rows: LabRow[] = [];
+  readWindow(dir, T, T + 2000, r => rows.push(r));
+  const samples = rows.filter(r => r.kind === 'sample');
+  assert.equal(samples.length, 2);
+  assert.equal(Object.hasOwn(samples[0], 'aMark'), false);
+  assert.equal(Object.hasOwn(samples[0], 'bFund'), false);
+  assert.equal(samples[0].aIndex, null);
+  assert.equal(samples[1].aMark, 100.55);
+  assert.equal(samples[1].bMark, 100.45);
+  assert.equal(samples[1].aFund, 0.00001);
+  assert.equal(samples[1].bFund, 0.000025);
+  assert.equal(samples[1].aBid0Sz, 42.5);
+  assert.equal(samples[1].aAsk0Sz, 38.2);
+  assert.equal(samples[1].bBid0Sz, 19.1);
+  assert.equal(samples[1].bAsk0Sz, 15.8);
+  assert.equal(samples[1].ctxAt, T + 950);
+});
+
+test('盘口 stale/skew/l2_fallback/missingLeg 缺口不清空 reduceOnly 标记，账户断口与会话重连仍清空', t => {
+  const dir = makeTempDir('lab-flags-preserve-', t);
+  const base = Math.floor(T / 3_600_000) * 3_600_000 + 100_000;
+  const spool = openSpool(dir, 16);
+  spool.write(quote('EWY', base));
+  // 先收到双腿 orderUpdates (reduceOnly: false)
+  spool.write({ kind: 'order', observedAt: base + 10, at: base + 10, coin: 'xyz:EWY', oid: 101, reduceOnly: false });
+  spool.write({ kind: 'order', observedAt: base + 10, at: base + 10, coin: 'io:EWY', oid: 102, reduceOnly: false });
+  // 中间插入各类盘口缺口（stale/skew/l2_fallback/l2_start/missingLeg）
+  for (const [k, reason] of ['stale', 'skew', 'l2_fallback', 'l2_start', 'missingLeg'].entries()) {
+    spool.write({ kind: 'gap', observedAt: base + 20 + k, symbol: 'xyz:EWY|entropy:EWY', reason });
+  }
+  // 紧接着成交到达（成交价与盘口一致，避免 guarded 劣化拦截），应完整保留 reduceOnly: false，不再退化为 unknown
+  spool.write({ kind: 'fill', observedAt: base + 40, at: base + 40, isSnapshot: false, coin: 'xyz:EWY',
+    oid: 101, tid: 1001, pos: 0, qty: 2, price: 101, feeUsd: 0.01, realizedPnlUsd: 0, side: 'buy' });
+  spool.write({ kind: 'fill', observedAt: base + 40, at: base + 40, isSnapshot: false, coin: 'io:EWY',
+    oid: 102, tid: 1002, pos: 0, qty: 2, price: 99, feeUsd: 0.01, realizedPnlUsd: 0, side: 'sell' });
+  spool.write(quote('EWY', base + 100));
+
+  // 再测试 disconnect 之后旧订单标记必须清空为 unknown
+  spool.write({ kind: 'order', observedAt: base + 120, at: base + 120, coin: 'xyz:EWY', oid: 201, reduceOnly: true });
+  spool.write({ kind: 'order', observedAt: base + 120, at: base + 120, coin: 'io:EWY', oid: 202, reduceOnly: true });
+  spool.write({ kind: 'disconnect', observedAt: base + 130, reason: 'ws_close' });
+  spool.write({ kind: 'fill', observedAt: base + 140, at: base + 140, isSnapshot: false, coin: 'xyz:EWY',
+    oid: 201, tid: 2001, pos: 2, qty: 2, price: 100, feeUsd: 0.01, realizedPnlUsd: 0, side: 'sell' });
+  spool.write({ kind: 'fill', observedAt: base + 140, at: base + 140, isSnapshot: false, coin: 'io:EWY',
+    oid: 202, tid: 2002, pos: -2, qty: 2, price: 100, feeUsd: 0.01, realizedPnlUsd: 0, side: 'buy' });
+  spool.write(quote('EWY', base + 200));
+  spool.close();
+
+  const r = windowReport(dir, 'EWY', base, base + 250);
+  // 第一对成交 (oid 101/102) 保留 reduceOnly: false -> guarded 模式成功识别并入场 1 次
+  assert.equal(r.orders.regular, 2);
+  // 第二对成交 (oid 201/202) 跨 disconnect 标记被清空 -> unknown = 2
+  assert.equal(r.orders.unknown, 2);
+  // gaps 仍如实累计（5 次盘口缺口 + 1 次 disconnect）
+  assert.equal(r.gaps, 6);
+  const guarded = r.variants.find(v => v.mode === 'guarded' && v.slipBps === 1)!;
+  assert.equal(guarded.entries, 1);
+  // 因存在缺口，netUsd 仍谨慎返回 null
+  assert.equal(guarded.netUsd, null);
+});
+
+test('windowReports 支持注入 fundingBySymbol 与 130% IO 返佣拆解且默认无参完全兼容', t => {
+  const dir = makeTempDir('lab-funding-rebate-', t);
+  const hour = Math.floor(T / 3_600_000) * 3_600_000;
+  const from = hour - 1000;
+  const to = hour + 1500;
+  const spool = openSpool(dir, 17);
+  spool.write(quote('MU', from + 100));
+  spool.write({ kind: 'order', observedAt: from + 200, at: from + 200, coin: 'xyz:MU', oid: 1, reduceOnly: false });
+  spool.write({ kind: 'order', observedAt: from + 200, at: from + 200, coin: 'io:MU', oid: 2, reduceOnly: false });
+  spool.write({ kind: 'fill', observedAt: from + 200, at: from + 200, isSnapshot: false, coin: 'xyz:MU',
+    oid: 1, tid: 1, pos: 0, qty: 1, price: 100, feeUsd: 0, realizedPnlUsd: 0, side: 'buy' });
+  spool.write({ kind: 'fill', observedAt: from + 200, at: from + 200, isSnapshot: false, coin: 'io:MU',
+    oid: 2, tid: 2, pos: 0, qty: 1, price: 100, feeUsd: 0, realizedPnlUsd: 0, side: 'sell' });
+  spool.write(quote('MU', from + 300));
+  spool.write(quote('MU', hour));
+  spool.write(quote('MU', to - 100));
+  spool.close();
+
+  // 默认不传 options：跨整点缺少 funding，netUsd 为 null 且无额外 rebate 字段
+  const plain = windowReport(dir, 'MU', from, to);
+  assert.equal(Object.hasOwn(plain, 'fundingPoints'), false);
+  assert.equal(plain.variants[0].fundingUsd, null);
+  assert.equal(Object.hasOwn(plain.variants[0], 'rebate130Usd'), false);
+
+  // 注入整点 funding（带 17ms 抖动测试归一化）并开启 includeRebate
+  const withFund = windowReport(dir, 'MU', from, to, {
+    fundingBySymbol: { MU: [{ at: hour + 17, aRate: 0.0001, bRate: 0.0005 }] },
+    includeRebate: true,
+  });
+  assert.equal(withFund.fundingPoints, 1);
+  const v = withFund.variants[0] as typeof withFund.variants[0] & {
+    ioFeeUsd?: number; rebate130Usd?: number; netWithRebateUsd?: number | null;
+  };
+  assert.equal(v.fundingHours, 1);
+  assert.ok(v.fundingUsd !== null && v.fundingUsd > 0);
+  assert.ok(typeof v.ioFeeUsd === 'number' && v.ioFeeUsd > 0);
+  assert.ok(typeof v.rebate130Usd === 'number' && Math.abs(v.rebate130Usd - v.ioFeeUsd * 1.3) < 1e-12);
+  assert.ok(v.netUsd !== null && typeof v.netWithRebateUsd === 'number');
+  assert.ok(Math.abs(v.netWithRebateUsd - (v.netUsd + v.rebate130Usd)) < 1e-12);
+});

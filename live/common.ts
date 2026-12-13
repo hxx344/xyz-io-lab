@@ -7,7 +7,7 @@ export async function parallel<T>(f: (d: Dex) => Promise<T>): Promise<Pair<T>> {
   const [xyz, io] = await Promise.all(dexes.map(f));
   return { xyz, io };
 }
-export const coin = (d: Dex) => d + ':NVDA';
+export const coin = (d: Dex, symbol = 'NVDA') => d + ':' + symbol;
 export function check(value: unknown, code: string): asserts value {
   if (!value) throw Error(code);
 }
@@ -43,7 +43,11 @@ export type Fill = {
   oid: number; tid: number; coin: string; time: number; side: 'A' | 'B'; sz: string;
   px: string; fee: string; startPosition: string; closedPnl: string;
 };
-export type Position = { time: number; qty: bigint; open: string[]; unavailable?: true };
+export type Position = {
+  time: number; qty: bigint; open: string[]; unavailable?: true;
+  liquidationPx?: string | null; marginUsed?: string | null;
+  leverageType?: 'cross' | 'isolated' | null; liqDistPct?: number | null;
+};
 export type BookStamp = { at: number; us: number };
 export const markNames = [
   'oneXCross', 'oneXIsolated', 'oneXReadback', 'oneXSkipped', 'oneXFinal', 'oneXRejected',

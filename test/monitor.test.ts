@@ -148,3 +148,52 @@ test('采集试算在两秒边界自动隐藏，缺口、异常时间与断线�
   show();
   assert.match(nodes.feeCheck.textContent, /费用缺口/);
 });
+
+test('monitorPage 兼容 carry-v2 执行器回报与影子面板，缺省 shadow 时隐藏', () => {
+  const { draw, nodes } = monitorFixture();
+  const nvda = { symbol: 'NVDA', sellXyz: 2, buyXyz: -3, samples: 65, sourceAt: 1,
+    bands: { open: [1.5], close: [0.38] } };
+  draw({ at: 2000, pairs: [nvda], live: null });
+  assert.equal(nodes.shadowPanel.className, 'panel hide');
+
+  const v2Live = {
+    state: 'holding', reason: 'holding_for_funding', side: 'buyXyz', layers: 2, xyzQty: 1, ioQty: -1,
+    bands: { open: [4.2, 5.1], close: [2.0, 1.7] }, cycles: 3, cashUsdc: 1.25, feeUsdc: 0.4, fundingUsdc: 0.12,
+    expectedRebateUsdc: 0.26, selfUsdc: 0.16, referralUsdc: 0.10, checkedAt: 1900, lastAction: 'open', lastAt: 1800,
+    rolling: {
+      policy: 'carry-v2', book: 'l2', samples: 5000, sourceAt: 1900, sellXyz: -2.1, buyXyz: 4.5,
+      peakSell: 3.1, peakBuy: 6.2, reached: 12, cost: 2, moved: 1, submitted: 4,
+      fairBasisBp: 0.4, sigmaBp: 1.8, carryBph: 2.5, minsToSettle: 9.5, settleCushionBp: 2.5,
+      holdingForFunding: true, prepMs: { last: 8.2, p50: 7.5 },
+    },
+  };
+  const shadow = {
+    schema: 1, policy: 'carry-v2', at: 2000, startedAt: 1000, restarts: 0, gapMs: 0, ticks: 120,
+    contextAt: 1950, minsToSettle: 9.5,
+    conservative: { entries: 4, naturalCloses: 3, legAborts: 0, openLayers: 1, inventoryUsd: 100,
+      turnoverUsd: 800, fundingUsd: 0.05, cashNetUsd: 0.12, expectedRebateUsd: 0.09,
+      netWithRebateUsd: 0.21, mtmWithRebateUsd: 0.23, maxDrawdownWithRebateUsd: 0.04 },
+    ideal: { mtmWithRebateUsd: 0.31 },
+    symbols: [],
+  };
+  draw({ at: 2000, pairs: [nvda], live: v2Live, shadow });
+  assert.equal(nodes.shadowPanel.className, 'panel');
+  assert.match(nodes.targets.textContent, /Carry-v2 自适应/);
+  assert.match(nodes.status.textContent, /暂留收息/);
+  assert.match(nodes.counts.textContent, /资费垫 2\.5 bp.*距整点 9\.5m.*收息暂留.*p50 7\.5 ms/);
+  assert.match(nodes.shadowMeta.textContent, /帧数 120.*距整点 9\.5 分钟/);
+  assert.equal(nodes.shadowConsMtm.textContent, '0.23');
+  assert.equal(nodes.shadowConsMtm.className, 'pos');
+  assert.equal(nodes.shadowIdealMtm.textContent, '0.31');
+
+  // 结构正基差下 carry-v2 距首档必须扣除 fairBasisBp（不误显“达到首档”）
+  const flatV2 = {
+    ...v2Live, state: 'watching', reason: 'ready', side: null, layers: 0, xyzQty: 0, ioQty: 0,
+    bands: { open: [5.0], close: [2.0] },
+    rolling: { ...v2Live.rolling, sellXyz: -11.0, buyXyz: 9.0, fairBasisBp: 8.0 },
+  };
+  draw({ at: 2000, pairs: [nvda], live: flatV2 });
+  assert.doesNotMatch(nodes.quotes.textContent, /达到首档/);
+  assert.match(nodes.quotes.textContent, /距首档 3\.00 bp/);
+  assert.equal(nodes.shadowPanel.className, 'panel hide');
+});

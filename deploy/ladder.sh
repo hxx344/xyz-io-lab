@@ -8,7 +8,7 @@ fail() { printf '%s\n' "$1" >&2; exit 1; }
 [[ $EUID == 0 && $# == 1 && -d /run/systemd/system ]] || fail '仅供原机管理员使用'
 case "$1" in
   --activate-nvda-12x3) upgrade=false ;;
-  --upgrade-rolling) upgrade=true ;;
+  --upgrade-rolling|--upgrade-v2) upgrade=true ;;
   *) fail '须明确选择首次启用或升级现有执行器' ;;
 esac
 lab=/opt/xyz-io-lab
@@ -89,7 +89,7 @@ ProtectKernelTunables=yes
 ProtectControlGroups=yes
 InaccessiblePaths=-/etc/trading-platform -/etc/trading-platform-dex -/var/lib/trading-platform -/var/lib/trading-platform-dex -/var/lib/xyz-io-once-guard -/var/lib/xyz-io-lab
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
-MemoryMax=256M
+MemoryMax=384M
 TasksMax=48
 
 [Install]
@@ -101,7 +101,8 @@ if [[ -e $app || -L $app ]]; then
   $upgrade || diff -qr "$work" "$app" >/dev/null ||
     fail '已有其他版本，保留服务和账本，未自动覆盖'
   [[ -d $conf && ! -L $conf && $(stat -c %u:%a "$conf") == 0:755 ]] || fail '独立配置异常'
-  if [[ -f $service && ! -L $service ]] && cmp -s "$work/service" "$service"; then
+  if [[ -f $service && ! -L $service ]] && { cmp -s "$work/service" "$service" ||
+      ($upgrade && cmp -s <(sed 's/^MemoryMax=384M$/MemoryMax=256M/' "$work/service") "$service"); }; then
     [[ -f $conf/agent && ! -L $conf/agent && $(stat -c %u:%a "$conf/agent") == 0:600 ]] || fail '独立授权缺失，拒绝重建'
     if ! $upgrade; then printf '版本一致，保留授权及账本，不重启运行中的服务。\n'; fi
   else
@@ -138,13 +139,13 @@ flat_report() {
   pid=$(systemctl show -p MainPID --value "$unit") || return 1
   [[ $pid =~ ^[1-9][0-9]*$ ]] && systemctl is-active --quiet "$unit" || return 1
   env -i PATH="$PATH" "$node" -e '
-    const [pid,phase,since] = process.argv.slice(1);
+    const [pid,phase,since,policy] = process.argv.slice(1);
     const reject = () => process.exit(1);
     const req = require("node:http").get({ hostname:"127.0.0.1", port:18745, path:"/v1/ladder",
       headers:{"X-XYZ-Lab":"1"}, signal:AbortSignal.timeout(1200), agent:false }, res=>{
       if(res.statusCode!==200 || res.headers["x-worker-pid"]!==pid || res.headers["content-type"]!=="application/json") reject();
       let body="";
-      res.on("error",reject).on("data",chunk=>{ body+=chunk; if(body.length>2048) reject() }).on("end",()=>{
+      res.on("error",reject).on("data",chunk=>{ body+=chunk; if(body.length>16384) reject() }).on("end",()=>{
         const r=JSON.parse(body), now=Date.now();
         if(!res.complete || r.schema!==1 || r.symbol!=="NVDA" || !Number.isSafeInteger(r.at) ||
           r.at>now || now-r.at>3000 || !Number.isSafeInteger(r.checkedAt) || r.checkedAt>r.at ||
@@ -153,18 +154,19 @@ flat_report() {
           ![r.cashUsdc,r.feeUsdc,r.fundingUsdc].every(Number.isFinite)) reject();
         const paused = r.state==="halted" && r.reason==="paused";
         if(phase==="before" ? !(paused || ["waiting","watching"].includes(r.state)) : !paused) reject();
-        if(phase==="after" ? r.rolling?.policy!=="percentile-v1" : "rolling" in r) reject();
+        if(policy==="legacy") { if("rolling" in r) reject(); }
+        else if(r.rolling?.policy!==policy) reject();
         const state=[r.cycles,r.cashUsdc,r.feeUsdc,r.fundingUsdc,r.lastAt,r.lastAction];
         console.log(require("node:crypto").createHash("sha256").update(JSON.stringify(state)).digest("hex"));
       });
     });
     req.on("error", reject).on("upgrade", reject);
-  ' "$pid" "$1" "$2" 2>/dev/null
+  ' "$pid" "$1" "$2" "$3" 2>/dev/null
 }
 wait_flat() {
   local value attempt
   for attempt in {1..35}; do
-    if value=$(flat_report "$1" "$2") && [[ $value == "$baseline" ]]; then return 0; fi
+    if value=$(flat_report "$1" "$2" "$3") && [[ $value == "$baseline" ]]; then return 0; fi
     sleep 1
   done
   return 1
@@ -172,26 +174,31 @@ wait_flat() {
 restore_ladder() {
   trap - EXIT HUP INT TERM
   printf '切换未完成，保留停新和原有账本。\n' >&2
-  # 已把安装器的临时标记移开时，回退仍须先确保 r11 能识别停新。
+  # 已把安装器的临时标记移开时，回退仍须先确保旧版能识别停新。
   if [[ ! -e $paused && ! -L $paused ]]; then (set -C; : >"$paused") || exit 1; fi
   [[ -f $paused && ! -L $paused && $(stat -c %u "$paused") == 0 ]] || exit 1
   if [[ -d $backup ]]; then
     systemctl stop "$unit" || exit 1
     if [[ -d $app ]]; then mv -T "$app" "$work" || exit 1; fi
     mv -T "$backup" "$app" || exit 1
+    if [[ -f $app/service ]] && ! cmp -s "$app/service" "$service"; then
+      install -m 644 "$app/service" "$service" || exit 1
+      systemctl daemon-reload || exit 1
+    fi
   fi
   # 新程序连续退出可能已耗尽本单元的启动次数。只对原执行器清理失败状态。
   systemctl reset-failed "$unit" || [[ $(systemctl show -p ActiveState --value "$unit") == inactive ]] || exit 1
   local restarted
   restarted=$(date +%s%3N)
   systemctl start "$unit" || exit 1
-  wait_flat paused "$restarted" || fail '旧程序尚未完成暂停核账，请检查服务，保留暂停'
+  wait_flat paused "$restarted" "$prior_policy" || fail '旧程序尚未完成暂停核账，请检查服务，保留暂停'
   printf '已恢复旧程序，保持停新，请核对执行器状态。\n' >&2
   rm -rf -- "$work"
   exit 1
 }
 if $upgrade; then
-  backup=$app.r11
+  r11_hash=72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5
+  r17_hash=2c484bddc5523c327aec81be9cb8e8451132d3ab6fd518ddddd9c61588ce953c
   paused=$conf/paused
   state=/var/lib/xyz-io-ladder
   [[ ! -e $conf/installing && ! -L $conf/installing && $(stat -c %u:%a "$service") == 0:644 &&
@@ -205,13 +212,22 @@ if $upgrade; then
   [[ -z $invalid ]] && cmp -s "$app/service" "$service" && cmp -s "$app/package.json" "$work/package.json" ||
     fail '原程序或权限不匹配，未升级'
   if diff -qr "$work" "$app" >/dev/null; then
-    printf '已安装相同动态版本，未重启或修改停新状态。\n'
+    printf '已安装相同 carry-v2 版本，未重启或修改停新状态。\n'
     exit 0
   fi
   prior=$(cd "$app" && sha256sum ladder/*.ts live/*.ts src/*.ts | sha256sum)
-  [[ ${prior%% *} == 72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5 &&
-     ! -e $backup && ! -L $backup ]] || fail '仅支持从正式 r11 升级，原程序和备份保留'
-  baseline=$(flat_report before 0) || fail '当前未核实双腿空仓无单或仍有在途，原执行器保持运行'
+  prior=${prior%% *}
+  if [[ $prior == "$r11_hash" ]]; then
+    backup=$app.r11
+    prior_policy=legacy
+  elif [[ $prior == "$r17_hash" ]]; then
+    backup=$app.r17
+    prior_policy=percentile-v1
+  else
+    fail '仅支持从正式 r11 或 r13–r17 升级，原程序和备份保留'
+  fi
+  [[ ! -e $backup && ! -L $backup ]] || fail '已有对应版本备份，原程序和备份保留'
+  baseline=$(flat_report before 0 "$prior_policy") || fail '当前未核实双腿空仓无单或仍有在途，原执行器保持运行'
   [[ $baseline =~ ^[0-9a-f]{64}$ ]] || fail '原核账回报不完整'
   token=
   : >"$work/.upgrading"
@@ -224,7 +240,7 @@ if $upgrade; then
   fi
   [[ -f $paused && ! -L $paused && $(stat -c %u "$paused") == 0 ]] || fail '暂停标记不符，未升级'
   printf '正在停新并等待原执行器再次核实空仓无单，保留原账户、授权及账本。\n'
-  wait_flat paused "$(date +%s%3N)" || fail '未取得暂停后的空仓证明，保留原进程及停新标记'
+  wait_flat paused "$(date +%s%3N)" "$prior_policy" || fail '未取得暂停后的空仓证明，保留原进程及停新标记'
   journal_stamp=$(stat -c '%d:%i:%y:%z' "$state/state.json")
   trap restore_ladder EXIT
   trap 'exit 1' HUP INT TERM
@@ -233,6 +249,10 @@ if $upgrade; then
      $(stat -c '%d:%i:%y:%z' "$state/state.json") == "$journal_stamp" ]] || fail '停止期间状态发生变化'
   mv -T "$app" "$backup"
   mv -T "$work" "$app"
+  if ! cmp -s "$app/service" "$service"; then
+    install -m 644 "$app/service" "$service"
+    systemctl daemon-reload
+  fi
   if [[ -n $token ]]; then
     # 进程已停。先移走再确认，管理员同时 touch 的标记留在原处或恢复原件。
     mv -T "$paused" "$token"
@@ -246,14 +266,14 @@ if $upgrade; then
   fi
   start=$(date +%s%3N)
   systemctl start "$unit"
-  wait_flat after "$start" || fail '新程序未能在停新状态核实原账户与账本'
+  wait_flat after "$start" carry-v2 || fail '新程序未能在停新状态核实原账户与账本'
   [[ $(stat -c '%d:%i:%y:%z' "$state/state.json") == "$journal_stamp" ]] || fail '升级期间原账本发生变化'
   trap - EXIT HUP INT TERM
   rm -- "$app/.upgrading"
   if [[ ! -e $paused && ! -L $paused ]]; then
-    printf '滚动分位已生效，恢复原有运行状态。先积累至少 30 组、跨 5 分钟的新行情。\n'
+    printf 'carry-v2 已生效，恢复原有运行状态。先积累至少 30 组、跨 5 分钟的新行情。\n'
   else
-    printf '滚动分位已生效，保留管理员停新状态。\n'
+    printf 'carry-v2 已生效，保留管理员停新状态。\n'
   fi
   exit 0
 fi

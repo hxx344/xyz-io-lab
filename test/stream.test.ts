@@ -762,3 +762,61 @@ test('先开的快照连接的限频不能影响共同观察期，两路均可�
   assert.deepEqual(pairs.MU, { l2Book: 5, l2: 4 });
   assert.equal(routing.MU.l2Book, 4);
 });
+
+test('第 6 可选参数支持 Expand11、250ms 落盘、PairContext 附着与 0ms onBook 推送', t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: NOW });
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket')!;
+  const sockets: { onopen?: () => void; onmessage?: (e: { data: string }) => void; sent: { method: string; subscription?: { type: string; coin?: string; c?: string } }[]; close(): void; frame(ch: string, d: unknown): void }[] = [];
+  class Socket {
+    onopen?: () => void;
+    onclose?: () => void;
+    onerror?: () => void;
+    onmessage?: (e: { data: string }) => void;
+    sent: { method: string; subscription?: { type: string; coin?: string; c?: string } }[] = [];
+    static CLOSED = 3;
+    readyState = 1;
+    constructor() { sockets.push(this); }
+    close() { this.onclose?.(); }
+    send(payload: string) { this.sent.push(JSON.parse(payload)); }
+    frame(channel: string, data: unknown) { this.onmessage?.({ data: JSON.stringify({ channel, data }) }); }
+  }
+  Object.defineProperty(globalThis, 'WebSocket', { value: Socket, configurable: true });
+  t.after(() => { Object.defineProperty(globalThis, 'WebSocket', original); });
+
+  const rows: Record<string, unknown>[] = [];
+  const ticks: unknown[] = [];
+  const ctxMap = new Map([['AAPL', {
+    at: NOW, aMark: 200.1, bMark: 200.2, aOracle: 200.0, bOracle: 200.05,
+    aFund: 0.0001, bFund: 0.0003, aIsolated: false, bIsolated: true, aGrowth: true, bGrowth: true,
+  }]]);
+  const stop = startStream(user, r => rows.push(r), undefined, undefined, false, {
+    symbols: ['NVDA', 'AAPL'],
+    sampleIntervalMs: 250,
+    context: () => ctxMap,
+    onBook: tick => ticks.push(tick),
+  });
+  t.after(stop);
+  const ws = sockets[0];
+  ws.onopen!();
+  const coins = ws.sent.filter(m => m.subscription?.type === 'l2Book').map(m => m.subscription!.coin).sort();
+  assert.deepEqual(coins, ['io:AAPL', 'io:NVDA', 'xyz:AAPL', 'xyz:NVDA']);
+
+  ws.frame('l2Book', { coin: 'xyz:AAPL', time: NOW, levels });
+  ws.frame('l2Book', { coin: 'io:AAPL', time: NOW, levels });
+  assert.equal(ticks.length, 1);
+  assert.equal(rows.filter(r => r.kind === 'sample').length, 1);
+  const s = rows.find(r => r.kind === 'sample')!;
+  assert.deepEqual([s.aIndex, s.bIndex, s.aFund, s.bFund, s.aBid0Sz, s.bAsk0Sz], [200.0, 200.05, 0.0001, 0.0003, 2, 20]);
+
+  // 50ms 后单腿推进：onBook 立即 0ms 触发，但 sample 受 250ms 限频暂不落盘
+  t.mock.timers.tick(50);
+  ws.frame('l2Book', { coin: 'xyz:AAPL', time: NOW + 50, levels });
+  assert.equal(ticks.length, 2);
+  assert.equal(rows.filter(r => r.kind === 'sample').length, 1);
+
+  // 满 250ms 且双腿刷新：sample 落盘第 2 条
+  t.mock.timers.tick(200);
+  ws.frame('l2Book', { coin: 'xyz:AAPL', time: NOW + 250, levels });
+  ws.frame('l2Book', { coin: 'io:AAPL', time: NOW + 250, levels });
+  assert.equal(rows.filter(r => r.kind === 'sample').length, 2);
+});

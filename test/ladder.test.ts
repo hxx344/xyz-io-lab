@@ -1,355 +1,1200 @@
 import assert from 'node:assert/strict';
-import test, { type TestContext } from 'node:test';
-import { writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { engine, type Driver } from '../ladder/engine.ts';
-import { coversFees, decide } from '../ladder/strategy.ts';
-import { journal } from '../ladder/store.ts';
-import { amounts, settle } from '../ladder/accounting.ts';
-import { signedOrders } from '../live/sign.ts';
-import { formatUnits, parseUnits, topLimit, type Dex } from '../live/sizing.ts';
+import test, { type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { account, type Group } from '../live/common.ts';
 import type { Proof } from '../live/reconcile.ts';
-import { rollingBands, type BandRow } from '../src/reference-replay.ts';
+import { addressOf, signedOrders } from '../live/sign.ts';
+import { formatUnits, parseUnits, topLimit, type Dex } from '../live/sizing.ts';
 import { publicExecution } from '../src/reference-capture.ts';
+import { rollingBands } from '../src/reference-replay.ts';
+import type { CarryV2Config, LiveBookTick, PairContext } from '../src/reference-types.ts';
+import { amounts, settle } from '../ladder/accounting.ts';
+import { engine, type Driver } from '../ladder/engine.ts';
+import { createSignerSupervisor, startSignerClient } from '../ladder/signer.ts';
+import { digest, journal } from '../ladder/store.ts';
+import {
+  coversFees, createLadderEstimator, decideCarryV2, IO_LIMIT_BPS, LADDER_CARRY_V2_CONFIG, limitUnits, orderBuyFirst,
+  prepare, XYZ_LIMIT_BPS,
+} from '../ladder/strategy.ts';
 import { ladderPackage } from '../tools/ladder-package.ts';
 import { simulator } from './helpers/live-sim.ts';
 
 test('三档按同品种过去的样本估计，当前尖峰、重发、断线及已撤回的深度不参与', () => {
-  const bank = rollingBands(['NVDA','MU']);
+  const bank = rollingBands(['NVDA', 'MU']);
   const row = (t: number, x = 100) => ({
-    kind:'sample', symbol:'xyz:NVDA|entropy:NVDA', observedAt:t, t, receivedAt:t, ratio:1,
-    aAt:t-200, aDepthAt:t-200, bAt:t-100, bDepthAt:t-100,
-    aBid0:x,aBid1k:x,aAsk0:x+0.01,aAsk1k:x+0.01,bBid0:99.99,bBid1k:99.99,bAsk0:100,bAsk1k:100,
+    kind: 'sample', symbol: 'xyz:NVDA|entropy:NVDA', observedAt: t, t, receivedAt: t, ratio: 1,
+    aAt: t - 200, aDepthAt: t - 200, bAt: t - 100, bDepthAt: t - 100,
+    aBid0: x, aBid1k: x, aAsk0: x + 0.01, aAsk1k: x + 0.01, bBid0: 99.99, bBid1k: 99.99, bAsk0: 100, bAsk1k: 100,
   });
-  for (let i=1;i<=30;i++) {
-    const v = row(10000*i, i <= 24 ? 100.0252 : i <= 28 ? 100.0293 : 100.0316);
+  for (let i = 1; i <= 30; i++) {
+    const v = row(10000 * i, i <= 24 ? 100.0252 : i <= 28 ? 100.0293 : 100.0316);
     bank.record(v); bank.record(v);
   }
-  assert.equal(bank.view(300000).pairs[0].bands,null);
-  bank.record(row(310000,101));
+  assert.equal(bank.view(300000).pairs[0].bands, null);
+  bank.record(row(310000, 101));
   const current = bank.view(310000).pairs[0];
-  assert.equal(current.samples,30);
-  assert.deepEqual(current.bands,{open:[2.52,2.93,3.16],close:[0.63,1.26,1.89]});
+  assert.equal(current.samples, 30);
+  assert.deepEqual(current.bands, { open: [2.52, 2.93, 3.16], close: [0.63, 1.26, 1.89] });
   assert.ok(current.peakSell! < 3.17 && current.peakBuy! < 0 && bank.valid(current));
   assert.ok(current.sellXyz! > 99);
-  assert.equal(bank.view(310000).pairs[1].samples,0);
-  bank.record({ ...row(320000), aAt:310000 });
-  assert.equal(bank.view(320000).pairs[0].observedAt,310000);
-  bank.record({ kind:'gap',symbol:'xyz:MU|entropy:MU',reason:'l2_transport' });
+  assert.equal(bank.view(310000).pairs[1].samples, 0);
+  bank.record({ ...row(320000), aAt: 310000 });
+  assert.equal(bank.view(320000).pairs[0].observedAt, 310000);
+  bank.record({ kind: 'gap', symbol: 'xyz:MU|entropy:MU', reason: 'l2_transport' });
   assert.ok(bank.valid(current));
-  bank.record({ kind:'gap',symbol:row(1).symbol,reason:'l2_transport' });
-  assert.equal(bank.valid(current),false);
-  assert.equal(bank.view(320000).pairs[0].sourceAt,null);
-  bank.record(row(321000,100.04));
+  bank.record({ kind: 'gap', symbol: row(1).symbol, reason: 'l2_transport' });
+  assert.equal(bank.valid(current), false);
+  assert.equal(bank.view(320000).pairs[0].sourceAt, null);
+  bank.record(row(321000, 100.04));
   const fresh = bank.view(321000).pairs[0];
-  assert.equal(fresh.samples,31);
+  assert.equal(fresh.samples, 31);
   assert.ok(bank.valid(fresh) && !bank.valid(current));
-  bank.record({ kind:'gap',symbol:row(1).symbol,reason:'depth' });
-  assert.equal(bank.valid(fresh),false);
-  bank.record({ kind:'gap', symbol:row(1).symbol, reason:'l2_conflict' });
+  bank.record({ kind: 'gap', symbol: row(1).symbol, reason: 'depth' });
+  assert.equal(bank.valid(fresh), false);
+  bank.record({ kind: 'gap', symbol: row(1).symbol, reason: 'l2_conflict' });
   assert.ok(!bank.valid(current));
-  assert.equal(bank.view(320000).pairs[0].bands,null);
+  assert.equal(bank.view(320000).pairs[0].bands, null);
   bank.record(row(330000));
-  bank.record({kind:'disconnect'});
-  assert.equal(bank.view(330000).pairs[0].observedAt,null);
-  for (let j=1;j<=31;j++) bank.record(row(330000+j*10000,100.022));
-  assert.deepEqual(bank.view(640000).pairs[0].bands,{open:[2.2],close:[0.55]});
+  bank.record({ kind: 'disconnect' });
+  assert.equal(bank.view(330000).pairs[0].observedAt, null);
+  for (let j = 1; j <= 31; j++) bank.record(row(330000 + j * 10000, 100.022));
+  assert.deepEqual(bank.view(640000).pairs[0].bands, { open: [2.2], close: [0.55] });
   bank.record(row(701000));
-  assert.equal(bank.view(701000).pairs[0].samples,0);
-  for (let j=1;j<=31;j++) bank.record(row(701000+j*10000));
-  assert.equal(bank.view(1011000).pairs[0].bands,null);
-  for (let j=1;j<=65;j++) bank.record({ ...row(1011000+j*60000,99.96),bookSource:'l2' });
+  assert.equal(bank.view(701000).pairs[0].samples, 0);
+  for (let j = 1; j <= 31; j++) bank.record(row(701000 + j * 10000));
+  assert.equal(bank.view(1011000).pairs[0].bands, null);
+  for (let j = 1; j <= 65; j++) bank.record({ ...row(1011000 + j * 60000, 99.96), bookSource: 'l2' });
   const reversed = bank.view(4911000).pairs[0];
-  assert.equal(reversed.samples,60);
-  assert.equal(reversed.book,'l2');
+  assert.equal(reversed.samples, 60);
+  assert.equal(reversed.book, 'l2');
   assert.ok(reversed.peakBuy! > 2 && reversed.peakSell! < 0);
-  assert.deepEqual(reversed.bands?.open,[2]);
+  assert.deepEqual(reversed.bands?.open, [2]);
 });
-function setup(t: TestContext) {
+
+const round2px = (v: number) => Math.round(v * 100) / 100;
+
+function makeBookTick(now: number, basisBp: number, extra: {
+  halfSpreadBp?: number;
+  aSz?: number;
+  bSz?: number;
+  ioSlip1kBp?: number;
+  aAt?: number;
+  bAt?: number;
+  context?: PairContext | null;
+} = {}): LiveBookTick {
+  const base = 120;
+  const half = base * ((extra.halfSpreadBp ?? 0.4) / 10_000);
+  const aMid = base;
+  const bMid = base * (1 + basisBp / 10_000);
+  const aBid0 = round2px(aMid - half), aAsk0 = round2px(aMid + half);
+  const bBid0 = round2px(bMid - half), bAsk0 = round2px(bMid + half);
+  const ioSlip = bMid * ((extra.ioSlip1kBp ?? 0) / 10_000);
+  const aAt = extra.aAt ?? now - 30;
+  const bAt = extra.bAt ?? now - 25;
+  const aSz = extra.aSz ?? 20;
+  const bSz = extra.bSz ?? 20;
+  return {
+    symbol: 'NVDA',
+    observedAt: now,
+    aAt,
+    bAt,
+    aReceivedAt: now - 5,
+    bReceivedAt: now - 5,
+    aBid0,
+    aAsk0: Math.max(aAsk0, round2px(aBid0 + 0.01)),
+    aBid0Sz: aSz,
+    aAsk0Sz: aSz,
+    aBid1k: aBid0,
+    aAsk1k: Math.max(aAsk0, round2px(aBid0 + 0.01)),
+    bBid0,
+    bAsk0: Math.max(bAsk0, round2px(bBid0 + 0.01)),
+    bBid0Sz: bSz,
+    bAsk0Sz: bSz,
+    bBid1k: round2px(bBid0 - ioSlip),
+    bAsk1k: round2px(Math.max(bAsk0, round2px(bBid0 + 0.01)) + ioSlip),
+    book: 'l2',
+    context: extra.context ?? null,
+  };
+}
+
+function setup(t: TestContext, opts: { config?: Partial<CarryV2Config>; startTime?: number } = {}) {
   const sim = simulator(t), { key, transport } = sim.args();
   const clock = Date.now;
-  let now = 1_800_000_900_000;
+  // 固定在一个整点后 15 分钟（minsToSettle = 45 min，常规非结算窗），除非用例显式调整。
+  let now = opts.startTime ?? (1_800_000_000_000 + 15 * 60_000);
   Date.now = () => now;
   t.after(() => { Date.now = clock; });
-  const log = journal(sim.dir,'synthetic');
+  const log = journal(sim.dir, 'synthetic');
   log.init();
-  const flags = { paused:false, flip:false, stopped:true, stale:false };
+  t.after(() => log.close());
+  const flags = {
+    paused: false,
+    stopped: true,
+    stale: false,
+    valid: true,
+    rejectError: null as string | null,
+    isolatedLeg: null as null | { dex: Dex; liqPx: string; posVal: string },
+  };
+  let lastTick: LiveBookTick | null = null;
   const api: Driver = {
-    user: sim.user, verify: async () => now + 1e7, pause: () => flags.paused, valid: () => true,
+    user: sim.user,
+    symbol: 'NVDA',
+    config: opts.config,
+    verify: async () => now + 1e7,
+    pause: () => flags.paused,
+    valid: () => flags.valid,
     guard() { if (!flags.stopped) throw Error('OLD_WRITER'); },
-    sign: g => signedOrders(g.orders,g.nonce,g.expiresAfter,key),
+    sign: g => signedOrders(g.orders, g.nonce, g.expiresAfter, key),
     save: log.save,
+    appendWal: log.appendWal,
+    syncWalAsync: log.syncWalAsync,
+    preopenWal: log.preopenWal,
     venue: {
-      ...transport, feed:{pushes:[],ready:()=>false,polluted:()=>false,book:()=>undefined},
+      ...transport,
+      feed: { pushes: [], ready: () => false, polluted: () => false, book: () => undefined },
       info: async q => {
         const out = await transport.info(q);
+        if (q.type === 'clearinghouseState' && flags.isolatedLeg && q.dex === flags.isolatedLeg.dex) {
+          const rec = out as { time: number; assetPositions: Array<{ position: Record<string, unknown> }> };
+          for (const item of rec.assetPositions) {
+            item.position.liquidationPx = flags.isolatedLeg.liqPx;
+            item.position.positionValue = flags.isolatedLeg.posVal;
+            item.position.leverage = { type: 'isolated', value: 1 };
+          }
+          return rec;
+        }
         if (q.type !== 'userFillsByTime') return out;
-        return (out as {time:number}[]).filter(f => f.time >= Number(q.startTime));
+        return (out as { time: number }[]).filter(f => f.time >= Number(q.startTime));
       },
       async exchange(payload, seq) {
         if (log.read().cycle?.intent.groups.at(-1)?.nonce !== now) throw Error('missing intent');
-        return transport.exchange(payload,seq);
+        if (flags.rejectError) {
+          const batch = payload as { action: { orders: Array<{ a: number; b: boolean; p: string; s: string; c: string; r: boolean }> } };
+          sim.calls.push(payload as never);
+          const statuses = batch.action.orders.map(o => {
+            const d: Dex = o.a === 130001 ? 'xyz' : 'io';
+            const oid = sim.statuses.size + 101;
+            sim.statuses.set(o.c, {
+              order: { cloid: o.c, oid, coin: d + ':NVDA', timestamp: now, side: o.b ? 'B' : 'A', origSz: o.s, sz: o.s, limitPx: o.p, reduceOnly: o.r },
+              status: flags.rejectError === 'oracleRejected' ? 'oracleRejected' : 'iocCancelRejected',
+              statusTimestamp: now,
+            });
+            return { error: flags.rejectError };
+          });
+          return { status: 'ok', response: { type: 'order', data: { statuses } } };
+        }
+        return transport.exchange(payload, seq);
       },
       async snapshot(d: Dex) {
-        const p = (d === 'xyz') === flags.flip ? 121 : 120;
-        return { stamp:{at:now,us:1}, data:{ time:now-(flags.stale?2500:50),at:now,bid:String(p),ask:String(p+0.1),bidSize:'20',askSize:'20' } };
+        const ref = lastTick ?? makeBookTick(now, 0);
+        const bid = d === 'xyz' ? String(ref.aBid0) : String(ref.bBid0);
+        const ask = d === 'xyz' ? String(ref.aAsk0) : String(ref.bAsk0);
+        return {
+          stamp: { at: now, us: 1 },
+          data: { time: now - (flags.stale ? 2500 : 30), at: now, bid, ask, bidSize: '20', askSize: '20' },
+        };
       },
     },
   };
-  let instance = engine(log.read(),api);
-  const start = { open:[8,11,15], close:[1,2,3] };
-  function row(edge: number, bands = start): BandRow {
-    return { symbol:'NVDA',observedAt:now,sourceAt:now-50,samples:100,
-      sellXyz:-edge,buyXyz:edge,bands };
-  }
-  async function tick(edge: number, bands = start, dt = 1500, top?: number) {
+  let instance = engine(log.read(), api);
+
+  async function tick(basisBp: number, dt = 1500, extra?: Parameters<typeof makeBookTick>[2]) {
     now += dt;
-    flags.flip = edge < 0;
-    const r = row(edge,bands);
-    if (top !== undefined) r.top = { buyXyz:top, sellXyz:-top };
-    await instance.step(r);
-    return instance.view(r);
+    const tk = makeBookTick(now, basisBp, extra);
+    if (flags.stale) tk.aAt = now - 2500;
+    lastTick = tk;
+    await instance.step(tk);
+    return instance.view();
   }
-  return { sim, tick, log, api, flags, delay: (ms:number) => { now += ms; }, restart: () => { instance = engine(log.read(),api); } };
+
+  async function warm(steps = 32, dt = 10_000, context?: PairContext | null, basisBp = 0) {
+    let view = instance.view();
+    for (let i = 0; i < steps; i++) {
+      view = await tick(basisBp, dt, { context });
+    }
+    return view;
+  }
+
+  return {
+    sim, tick, warm, log, api, flags,
+    now: () => now,
+    setNow: (tMs: number) => { now = tMs; },
+    delay: (ms: number) => { now += ms; },
+    instance: () => instance,
+    restart: () => { instance = engine(log.read(), api); return instance; },
+  };
 }
 
-test('实签合成交易逐档加仓、穿零逐档减仓、重启恢复且下一轮可反向', async t => {
-  const { tick, sim, restart, log } = setup(t);
-  assert.equal((await tick(7.99)).layers,0);
-  assert.equal((await tick(18)).layers,1);
+test('carry-v2 因果预热、三档加仓、Buy优先排序、黄金限价带宽、重启恢复、LIFO减仓与publicExecution校验', async t => {
+  const { tick, warm, sim, restart, log } = setup(t);
+  const warmed = await warm();
+  assert.equal(warmed.rolling.policy, 'carry-v2');
+  assert.equal(warmed.rolling.samples, 32);
+  assert.ok(warmed.bands !== null);
+
+  // 未达门槛不发单
+  assert.equal((await tick(2.0)).layers, 0);
+  // 强信号（>= threshold + 2bp 快速确认，无人工延时）逐档开至 3 档并封顶
+  const l1 = await tick(18);
+  assert.equal(l1.layers, 1);
+  assert.equal(l1.side, 'buyXyz');
+  assert.ok(l1.rolling.prepMs && l1.rolling.prepMs.last !== null);
+  assert.equal((await tick(18)).layers, 2);
+  assert.equal((await tick(18)).layers, 3);
+  assert.equal((await tick(35)).layers, 3);
+
+  // 重启恢复 3 档持仓与 layersMeta，反向回归逐档 LIFO 平仓并完整核账
   restart();
-  assert.equal((await tick(10)).layers,1);
-  assert.equal((await tick(11)).layers,2);
-  assert.equal((await tick(15)).layers,3);
-  assert.equal((await tick(50)).layers,3);
-  assert.equal((await tick(-0.99)).layers,3);
-  const moving = {open:[40,50,60],close:[5,6,7]};
-  assert.equal((await tick(-1,moving)).layers,2);
-  assert.equal((await tick(17)).layers,2);
-  assert.equal((await tick(-2)).layers,1);
-  const close = await tick(-3);
-  assert.equal(close.layers,0);
-  assert.equal(close.cycles,1);
-  assert.equal(close.feeUsdc,0.024);
-  assert.equal(close.expectedRebateUsdc,0.0156);
-  assert.equal(close.receivedUsdc,null);
-  assert.equal(close.cashUsdc,Number(formatUnits(sim.fills.reduce((v,f) => v+parseUnits(f.closedPnl)-parseUnits(f.fee),0n))));
-  assert.deepEqual(publicExecution(close,Date.now()),close);
-  const {rolling, ...old} = close;
-  assert.deepEqual(publicExecution(old,Date.now()),old);
-  for (const bad of [{extra:'x'}, {submitted:10}, {samples:3601}, {policy:'x'}, {sourceAt:Date.now()+1},
-    {peakSell:NaN}, {book:'x'}, {cost:-1}]) {
-    assert.equal(publicExecution({...close,rolling:{...rolling,...bad}},Date.now()),null);
+  assert.equal((await tick(0, 1500)).layers, 2);
+  assert.equal((await tick(0, 1500)).layers, 1);
+  const close = await tick(0, 1500);
+  assert.equal(close.layers, 0);
+  assert.equal(close.cycles, 1);
+  assert.equal(close.feeUsdc, 0.024);
+  assert.equal(close.expectedRebateUsdc, 0.0156);
+  assert.equal(close.selfUsdc, 0.0096);
+  assert.equal(close.referralUsdc, 0.006);
+  assert.equal(close.receivedUsdc, null);
+  assert.equal(close.cashUsdc, Number(formatUnits(sim.fills.reduce((v, f) => v + parseUnits(f.closedPnl) - parseUnits(f.fee), 0n))));
+  assert.equal(log.read().cycle, null);
+
+  // 严格校验 publicExecution 三代兼容
+  assert.deepEqual(publicExecution(close, Date.now()), close);
+  const { rolling, ...legacyBase } = close;
+  const legacy = { ...legacyBase, bands: { open: [4, 6, 8], close: [1, 2, 3] } };
+  assert.deepEqual(publicExecution(legacy, Date.now()), legacy);
+  for (const bad of [
+    { extra: 'x' }, { submitted: 10 }, { policy: 'x' }, { sourceAt: Date.now() + 1 },
+    { fairBasisBp: NaN }, { book: 'x' }, { cost: -1 },
+  ]) {
+    assert.equal(publicExecution({ ...close, rolling: { ...rolling, ...bad } }, Date.now()), null);
   }
-  assert.equal(publicExecution({...close,account:sim.user},Date.now()),null);
-  assert.equal(publicExecution(close,Date.now()+5001),null);
-  assert.equal(log.read().cycle,null);
-  assert.equal(sim.orders().length,6);
-  for (const [i,orders] of sim.orders().entries()) {
-    assert.equal(orders.length,2);
-    assert.equal(orders[0].s,orders[1].s);
-    assert.notEqual(orders[0].b,orders[1].b);
-    assert.ok(orders.every(o => o.r === (i>=3) && o.t.limit.tif === 'Ioc'));
-    if (i<3) assert.ok(orders.every(o => Number(o.s)*Number(o.p)<=12));
+  assert.equal(publicExecution({ ...close, account: sim.user }, Date.now()), null);
+  assert.equal(publicExecution(close, Date.now() + 5001), null);
+
+  // 验证全部 6 笔委托：[Buy 腿先, Sell 腿后]、等量反向、IOC、单腿 <= 12 USDC、黄金限价带宽（xyz +5bp / io +6bp）
+  assert.equal(sim.orders().length, 6);
+  for (const [i, orders] of sim.orders().entries()) {
+    assert.equal(orders.length, 2);
+    assert.equal(orders[0].b, true, '第 1 腿必须为 Buy');
+    assert.equal(orders[1].b, false, '第 2 腿必须为 Sell');
+    assert.equal(orders[0].s, orders[1].s);
+    assert.ok(orders.every(o => o.r === (i >= 3) && o.t.limit.tif === 'Ioc'));
+    if (i < 3) assert.ok(orders.every(o => Number(o.s) * Number(o.p) <= 12));
   }
+
+  // 验证黄金限价带宽精度（xyz +5bp / io +6bp 向内取整）
+  const mkt = { asset: 130001, szDecimals: 3 };
+  assert.equal(formatUnits(limitUnits(parseUnits('120.01'), mkt, true, XYZ_LIMIT_BPS)), '120.07');
+  assert.equal(formatUnits(limitUnits(parseUnits('120.06'), mkt, false, IO_LIMIT_BPS)), '119.99');
+  assert.deepEqual(orderBuyFirst([{ buy: false, id: 'sell' }, { buy: true, id: 'buy' }]).map(x => x.id), ['buy', 'sell']);
+
+  // 下一轮可反向开空 XYZ / 多 IO（且 Buy 腿 IO 排第一！）
   restart();
-  assert.equal((await tick(-10,undefined,7000)).side,'sellXyz');
-  assert.equal(sim.changes.length,0);
+  await warm();
+  const rev = await tick(-10, 7000);
+  assert.equal(rev.side, 'sellXyz');
+  assert.equal(rev.layers, 1);
+  const lastBatch = sim.orders().at(-1)!;
+  assert.equal(lastBatch[0].a, 120001, 'sellXyz 时 Buy 腿为 IO 且排第一');
+  assert.equal(lastBatch[0].b, true);
+  assert.equal(lastBatch[1].a, 130001);
+  assert.equal(lastBatch[1].b, false);
+  assert.equal(sim.changes.length, 0);
 });
-test('窄带到价仅是候选，费用过线才按实际顶档开仓，锁档减仓不受开仓预算影响', async t => {
-  const {api,sim,tick,flags} = setup(t);
-  const q = (await api.venue.snapshot('io')).data;
-  assert.throws(() => topLimit({...q,bid:'120.011'}, {asset:1,szDecimals:3}, false),/UNMARKETABLE_LIMIT/);
-  const bands = {open:[2.52],close:[0.63]};
-  assert.equal(coversFees(3.37,0.63),false);
-  assert.equal(coversFees(3.371,0.63),true);
-  let spent = 0;
-  const { snapshot } = api.venue;
-  api.venue.snapshot = async d => {
-    const p = await snapshot(d);
-    const top = d === 'xyz' ? ['120','120.01'] : flags.flip ? ['119.98','119.99']
-      : ++spent === 1 ? ['120.05','120.06'] : ['120.06','120.07'];
-    return {...p, data:{...p.data,bid:top[0],ask:top[1]}};
+
+test('移除旧 4bp 与 30bp 阻塞：中低边际正套息可顺利开仓；深度限流 <= 0.7*io_BBO 且 slip1k > 4bp 拒开', async t => {
+  const { tick, warm, sim } = setup(t);
+  assert.equal(coversFees(1.0, 0.3), true);
+  assert.equal(coversFees(0.5, 0.5), false);
+  const posCarryCtx: PairContext = {
+    at: Date.now(), aMark: 120, bMark: 120, aOracle: 120, bOracle: 120,
+    aFund: 0, bFund: 0.0001, aIsolated: false, bIsolated: false, aGrowth: true, bGrowth: true,
   };
-  assert.equal((await tick(2.51,bands)).rolling.reached,0);
-  assert.equal((await tick(2.519999999999,bands,1500,3.37)).reason,'cost');
-  assert.equal(spent,0);
-  assert.equal((await tick(3.31,bands,1500,4.16)).reason,'cost');
-  assert.equal(sim.calls.length,0);
-  const open = await tick(3.31,bands,1500,4.16);
-  assert.equal(open.layers,1);
-  assert.deepEqual([open.rolling.reached,open.rolling.cost,open.rolling.submitted],[3,2,1]);
-  assert.deepEqual(publicExecution(open,Date.now()),open);
-  assert.deepEqual(sim.orders()[0].map(o=>o.p),['120.01','120.06']);
-  assert.equal((await tick(9)).layers,1);
-  flags.paused = true;
-  assert.equal((await tick(-0.62)).layers,1);
-  assert.equal((await tick(-0.63)).cycles,1);
-  assert.ok(sim.orders()[1].every(o => o.r));
+  await warm(32, 10_000, posCarryCtx);
+  posCarryCtx.at = Date.now();
+
+  // io slip1k = 5bp (> 4bp) 阻断开仓
+  const slipBlocked = await tick(8, 1500, { ioSlip1kBp: 5.0, context: { ...posCarryCtx, at: Date.now() + 1500 } });
+  assert.equal(slipBlocked.layers, 0);
+  assert.equal(sim.calls.length, 0);
+
+  // io BBO 深度仅 0.1 股 (~12 USDC)，0.7 * 12 = 8.4 < 10 USDC -> 深度不足不发单
+  const thin = await tick(8, 1500, { bSz: 0.1, context: { ...posCarryCtx, at: Date.now() + 1500 } });
+  assert.equal(thin.layers, 0);
+  assert.equal(thin.rolling.moved, 1);
+  assert.equal(sim.calls.length, 0);
+
+  // 正常中低价差（basis = 3.5bp，execOpen ~2.7bp < 旧 4bp 死门槛，配合 +1bp/h 套息）通过 2 帧确认后顺利开仓！
+  const c1 = await tick(3.5, 1500, { bSz: 0.13, context: { ...posCarryCtx, at: Date.now() + 1500 } });
+  assert.equal(c1.layers, 0);
+  const opened = await tick(3.5, 1500, { bSz: 0.13, context: { ...posCarryCtx, at: Date.now() + 1500 } });
+  assert.equal(opened.layers, 1);
+  // bSz=0.13 => ioDepth ≈ 15.6 USD => 0.7 * 15.6 ≈ 10.92 USD（<= 10.92 USD 截断）
+  const qty = Number(sim.orders()[0][0].s);
+  assert.ok(qty * 120 <= 11.2 && qty * 120 >= 10, `depth-sliced notional ${qty * 120} should be in [10, 11.2]`);
 });
-test('重连或冲突重新预热期间，持仓按锁定平档只减，不能加仓', async t => {
-  const { tick,log } = setup(t);
-  const locked = {open:[2.52,3.12,3.15],close:[0.63,1.26,1.89]};
-  assert.equal((await tick(3.4,locked)).layers,1);
-  const now=Date.now(), c=log.read().cycle!;
-  const cold = {symbol:'NVDA', observedAt:now,sourceAt:now-10,samples:0,sellXyz:-5,buyXyz:3.5,bands:null};
-  assert.equal(decide(cold,c,now,true),null);
-  assert.equal(decide({...cold,bands:locked},c,now,true),null);
-  assert.equal(decide({...cold,samples:40},c,now,true),null);
-  assert.equal(decide({...cold,samples:40,bands:locked},c,now,true)?.level,1);
-  assert.equal(decide({...cold,buyXyz:-2,sellXyz:0.63},c,now,false)?.kind,'close');
+
+test('临近资费结算安全垫（T-15m）：正套息开仓加分且持仓临近整点暂留收资费，过整点后正常平仓', async t => {
+  // 设在整点前 10 分钟（minsToSettle = 10 min，wSettle = 1.0）
+  const baseHour = 1_800_000_000_000;
+  const settleHour = baseHour + 3_600_000;
+  const start = baseHour + 44 * 60_000;
+  const { tick, api, now, setNow, sim } = setup(t, { startTime: start });
+  const origInfo = api.venue.info;
+  let settledQty = { xyz: 0n, io: 0n };
+  api.venue.info = async q => {
+    if (sim.positions.xyz !== 0n) settledQty = { xyz: sim.positions.xyz, io: sim.positions.io };
+    if (q.type === 'userFunding' && settledQty.xyz !== 0n) {
+      return [
+        { time: settleHour + 100, delta: { type: 'funding', coin: 'xyz:NVDA', szi: formatUnits(settledQty.xyz), usdc: '0.0012' } },
+        { time: settleHour + 100, delta: { type: 'funding', coin: 'io:NVDA', szi: formatUnits(settledQty.io), usdc: '0.0012' } },
+      ];
+    }
+    return origInfo(q);
+  };
+  const ctx = (): PairContext => ({
+    at: now(), aMark: 120, bMark: 120, aOracle: 120, bOracle: 120,
+    aFund: -0.0001, bFund: 0.0001, // buyXyz carry = +2.0 bp/h
+    aIsolated: false, bIsolated: false, aGrowth: true, bGrowth: true,
+  });
+  // 预热 32 帧 × 10s = 5m20s -> now ≈ baseHour + 49m20s（距整点约 10.7 分钟！）
+  for (let i = 0; i < 32; i++) await tick(0, 10_000, { context: ctx() });
+
+  // 在距整点 ~10.6 分钟处开第 1 档 buyXyz（execOpenBp ≈ 5.2bp）
+  const opened = await tick(6.0, 1500, { context: ctx() });
+  assert.equal(opened.layers, 1);
+  assert.ok(opened.rolling.settleCushionBp >= 1.9, `expected settleCushionBp ~2.0, got ${opened.rolling.settleCushionBp}`);
+
+  // basis 回落至 0.8bp -> edgeNetBp ≈ 5.2 - 1.6 - 1.21 ≈ 2.4bp：
+  // 超过常规平仓目标 (2.0bp) 但低于 2.0 + imminentFundingBp (4.0bp) -> 触发 holding_for_funding 暂留收资费！
+  const held = await tick(0.8, 1500, { context: ctx() });
+  assert.equal(held.layers, 1);
+  assert.equal(held.reason, 'holding_for_funding');
+  assert.equal(held.rolling.holdingForFunding, true);
+  assert.deepEqual(publicExecution(held, now()), held);
+
+  // 跨过整点（minsToSettle = 58 min，imminentFundingBp = 0）结算资费后，同价差经确认直接自然平仓！
+  setNow(baseHour + 62 * 60_000);
+  await tick(0.8, 1500, { context: ctx() }); // 先完成整点核账 + 第 1 帧确认
+  const closed = await tick(0.8, 1500, { context: ctx() });
+  assert.equal(closed.layers, 0);
+  assert.equal(closed.cycles, 1);
 });
-test('复核期间行情连接失效，信号失去资格且不写开仓意图', async t => {
-  const {api,sim,tick,log} = setup(t);
-  const {snapshot} = api.venue;
-  api.venue.snapshot = d => { api.valid = () => false; return snapshot(d); };
-  const r = await tick(3.31,{open:[2.52],close:[0.63]});
-  assert.equal(r.rolling.moved,1);
-  assert.equal(sim.calls.length,0);
-  assert.equal(log.read().cycle,null);
+
+test('新帧刷新门控：必须双腿源时间均严格推进后才触发下一笔下单', async t => {
+  const { tick, warm, now } = setup(t);
+  await warm();
+  const l1 = await tick(10, 1500);
+  assert.equal(l1.layers, 1);
+  const fillA = now() - 30, fillB = now() - 25;
+
+  // 仅 aAt 推进而 bAt 未变 -> refresh_wait，绝不重复加仓
+  const waitOnlyA = await tick(18, 1500, { aAt: fillA + 500, bAt: fillB });
+  assert.equal(waitOnlyA.layers, 1);
+
+  // 双腿源时间均严格晚于上次下单 -> 立即允许加仓第 2 档
+  const l2 = await tick(18, 1500, { aAt: fillA + 1500, bAt: fillB + 1500 });
+  assert.equal(l2.layers, 2);
 });
-for (const mode of ['one','partial'] as const) test(mode+' 只减已证实敞口，归零仍锁定停新', async t => {
-  const { sim,tick,restart,log } = setup(t);
+
+test('熔断器：常规 iocCancelRejected 零成交绝不误触；60s 内 4 次 oracleRejected 触发 15s 退避并自动恢复', async t => {
+  const { tick, warm, flags, delay, sim } = setup(t);
+  await warm();
+
+  // 连续 6 次常规 iocCancelRejected 零成交 -> 绝不触发熔断
+  flags.rejectError = 'iocCancelRejected';
+  for (let i = 0; i < 6; i++) {
+    const r = await tick(12, 6500);
+    assert.equal(r.layers, 0);
+    assert.notEqual(r.reason, 'circuit');
+    assert.equal(r.rolling.cbUntil, null);
+  }
+
+  // 恢复正常立刻能成交
+  flags.rejectError = null;
+  assert.equal((await tick(12, 6500)).layers, 1);
+  assert.equal((await tick(0, 2500)).layers, 0);
+
+  // 60s 内连续 4 次 oracleRejected（间隔 6.5s，总计 26s < 60s）-> 触发 15s 熔断退避
+  flags.rejectError = 'oracleRejected';
+  for (let i = 0; i < 4; i++) {
+    await tick(12, 6500);
+  }
+  flags.rejectError = null;
+  const callsBeforeCooldown = sim.calls.length;
+  const tripped = await tick(12, 6500);
+  assert.equal(tripped.reason, 'circuit');
+  assert.ok(tripped.rolling.cbUntil !== null && tripped.rolling.cbUntil > Date.now());
+  assert.equal(sim.calls.length, callsBeforeCooldown);
+  assert.deepEqual(publicExecution(tripped, Date.now()), tripped);
+
+  // 冷却 15s 后自动恢复交易
+  delay(16_000);
+  const recovered = await tick(12, 1500);
+  assert.equal(recovered.layers, 1);
+});
+
+test('逐仓 noCross 强平守卫：<12% 停开、<8% 紧急原子只减；cross 全仓腿零误伤', async t => {
+  const { tick, warm, flags, sim } = setup(t);
+  await warm();
+
+  // 先开第 1 档（默认 cross 全仓，liqDistPct 为 null，零误伤）
+  const l1 = await tick(10, 1500);
+  assert.equal(l1.layers, 1);
+  assert.equal(l1.rolling.liqDistPct, null);
+
+  // 切换为逐仓且距强平 10%（108 / 120 -> 10% < 12% 停开阈值，>= 8% 减仓阈值）
+  flags.isolatedLeg = { dex: 'xyz', liqPx: '108', posVal: '12' };
+  const guarded = await tick(16, 21_000); // 触发 reconcile 刷新 isolated liqDistPct，不平仓
+  assert.equal(guarded.layers, 1);
+  const blockedAdd = await tick(20, 1500);
+  assert.equal(blockedAdd.layers, 1, '逐仓距强平 < 12% 必须禁止加仓');
+  assert.equal(blockedAdd.reason, 'liqguard');
+  assert.ok(blockedAdd.rolling.liqDistPct !== null && blockedAdd.rolling.liqDistPct < 12);
+  assert.deepEqual(publicExecution(blockedAdd, Date.now()), blockedAdd);
+
+  // 逐仓距强平恶化至 6%（112.8 / 120 -> 6% < 8%）-> 立即触发原子只减平仓！
+  flags.isolatedLeg = { dex: 'xyz', liqPx: '112.8', posVal: '12' };
+  const callsBeforeEmergency = sim.calls.length;
+  await tick(16, 21_000); // 刷新强平距离至 6%
+  const reduced = await tick(16, 1500);
+  assert.equal(reduced.layers, 0, '逐仓距强平 < 8% 必须立即原子只减');
+  assert.equal(sim.calls.length, callsBeforeEmergency + 1);
+  const rescueBatch = sim.orders().at(-1)!;
+  assert.ok(rescueBatch.every(o => o.r));
+  assert.equal(rescueBatch[0].b, true);
+  assert.equal(rescueBatch[1].b, false);
+});
+
+test('v1 账本停新升级零写盘不篡改 state.json，且 WAL 崩溃恢复阻止重复开仓', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ladder-v1-upgrade-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const identity = 'synthetic-v1';
+  const v1State = {
+    version: 1, identity,
+    total: { gross: '0.5', fee: '0.02', funding: '0.01', positiveIo: '0.01' },
+    cycle: null, nonce: 1_700_000_000_000, cycles: 3, stop: null, action: 'close',
+  };
+  const payload = JSON.stringify(v1State);
+  const statePath = join(dir, 'state.json');
+  writeFileSync(statePath, JSON.stringify({ data: payload, checksum: digest(payload) }));
+  const beforeBytes = readFileSync(statePath);
+  const beforeStat = statSync(statePath);
+
+  const log = journal(dir, identity);
+  t.after(() => log.close());
+  const loaded = log.read();
+  assert.equal(loaded.version, 1);
+  assert.equal(loaded.cycles, 3);
+
+  const now = Date.now();
+  const sim = simulator(t), { key, transport } = sim.args();
+  const app = engine(loaded, {
+    user: sim.user,
+    verify: async () => now + 1e7,
+    guard: () => {},
+    sign: g => signedOrders(g.orders, g.nonce, g.expiresAfter, key),
+    save: log.save,
+    appendWal: log.appendWal,
+    preopenWal: log.preopenWal,
+    pause: () => true,
+    valid: () => true,
+    venue: {
+      ...transport,
+      feed: { pushes: [], ready: () => false, polluted: () => false, book: () => undefined },
+      snapshot: async () => ({ stamp: { at: now, us: 1 }, data: { time: now - 10, at: now, bid: '120', ask: '120.01', bidSize: '20', askSize: '20' } }),
+    },
+  });
+  await app.housekeep();
+  const view = app.view();
+  assert.equal(view.state, 'halted');
+  assert.equal(view.reason, 'paused');
+  assert.equal(view.rolling.policy, 'carry-v2');
+  assert.equal(view.xyzQty, 0);
+  assert.equal(view.ioQty, 0);
+  assert.equal(view.cycles, 3);
+  // 绝对不能修改磁盘上的 state.json（dev/ino/mtime/内容全零变化）
+  assert.deepEqual(readFileSync(statePath), beforeBytes);
+  assert.equal(statSync(statePath).mtimeMs, beforeStat.mtimeMs);
+  assert.equal(statSync(statePath).ino, beforeStat.ino);
+
+  // 模拟 appendWal 后进程在 save() 前崩溃 -> 重启 read() 自动回放 WAL 并标记 uncertain 防止重复开仓
+  const crashNonce = now - 500;
+  const walGroup: Group = {
+    seq: 1, kind: 'entry', nonce: crashNonce, expiresAfter: crashNonce + 3000,
+    orders: [
+      { dex: 'xyz', asset: 130001, buy: true, size: '0.09', price: '120.07', reduceOnly: false, cloid: '0x' + 'aa'.repeat(16) },
+      { dex: 'io', asset: 120001, buy: false, size: '0.09', price: '120.01', reduceOnly: false, cloid: '0x' + 'bb'.repeat(16) },
+    ],
+  };
+  log.appendWal({
+    nonce: crashNonce, action: 'open', side: 'buyXyz', group: walGroup,
+    intent: {
+      version: 1, identity, markets: { xyz: { asset: 130001, szDecimals: 3 }, io: { asset: 120001, szDecimals: 3 } },
+      at: crashNonce, cap: '36', estimatedLoss: '0', groups: [],
+      attempts: { xyz: 0, io: 0 }, halt: false, done: false, observed: { xyz: {}, io: {} }, conflicts: { xyz: false, io: false },
+    },
+  });
+  const recovered = log.read();
+  assert.equal(recovered.stop, 'uncertain');
+  assert.equal(recovered.nonce, crashNonce);
+  assert.equal(recovered.cycle?.intent.groups.length, 1);
+  assert.equal(recovered.cycle?.intent.groups[0].orders[0].cloid, '0x' + 'aa'.repeat(16));
+});
+
+test('l2_conflict 冲突重预热期间，持仓仍可平仓，绝不加仓；签名期间行情失效应中止写意图', async t => {
+  const { tick, warm, log, api, sim, flags } = setup(t);
+  await warm();
+  assert.equal((await tick(10, 1500)).layers, 1);
+
+  // 用独立 estimator 验证冷启动态：允许平仓，拒绝加仓
+  const est = createLadderEstimator('NVDA');
+  const now = Date.now(), c = log.read().cycle!;
+  const coldTick = makeBookTick(now, 15);
+  assert.equal(decideCarryV2({ estimator: est, tick: coldTick, current: c, layersMeta: log.read().layersMeta, now, allowOpen: true }).signal, null);
+  const closeTick = makeBookTick(now + 1000, 0);
+  const closeDec = decideCarryV2({ estimator: est, tick: closeTick, current: c, layersMeta: log.read().layersMeta, now: now + 1000, allowOpen: false });
+  assert.equal(closeDec.signal?.kind, 'close');
+
+  // 签名期间行情失效 -> 不发单、不增加 cycle group
+  const callsBefore = sim.calls.length;
+  const origSign = api.sign;
+  api.sign = g => { flags.valid = false; return origSign(g); };
+  const aborted = await tick(0, 1500);
+  assert.equal(sim.calls.length, callsBefore);
+  assert.equal(aborted.layers, 1);
+});
+
+for (const mode of ['one', 'partial'] as const) test(mode + ' 只减已证实敞口，归零仍锁定停新', async t => {
+  const { sim, tick, warm, restart, log } = setup(t);
+  await warm();
   sim.state.mode = mode;
-  assert.equal((await tick(20)).state,'attention');
+  assert.equal((await tick(12, 1500)).state, 'attention');
   restart();
-  const final = await tick(0);
-  assert.equal(final.xyzQty,0);
-  assert.equal(final.ioQty,0);
-  assert.equal(log.read().stop,'partial');
+  const final = await tick(0, 1500);
+  assert.equal(final.xyzQty, 0);
+  assert.equal(final.ioQty, 0);
+  assert.equal(log.read().stop, 'partial');
   assert.ok(sim.orders()[1].every(o => o.r));
-  assert.equal(sim.orders()[1].length,mode==='one'?1:2);
-  await tick(20,undefined,8000);
-  assert.equal(sim.calls.length,2);
+  assert.equal(sim.orders()[1].length, mode === 'one' ? 1 : 2);
+  await tick(15, 8000);
+  assert.equal(sim.calls.length, 2);
 });
+
 test('未知响应重启不重发，缺证时不接管，后续只允许已确认的正常减仓', async t => {
-  const {sim,tick,restart} = setup(t);
+  const { sim, tick, warm, restart } = setup(t);
+  await warm();
   sim.state.loseAck = sim.state.unknown = true;
-  assert.equal((await tick(12)).xyzQty,null);
+  assert.equal((await tick(12, 1500)).xyzQty, null);
   restart();
-  await tick(-4);
-  assert.equal(sim.calls.length,1);
+  await tick(0, 1500);
+  assert.equal(sim.calls.length, 1);
   sim.state.loseAck = sim.state.unknown = false;
-  assert.equal((await tick(20)).layers,1);
-  assert.equal((await tick(-2)).layers,0);
-  assert.equal(sim.calls.length,2);
+  assert.equal((await tick(15, 1500)).layers, 1);
+  assert.equal((await tick(0, 1500)).layers, 0);
+  assert.equal(sim.calls.length, 2);
 });
-test('手动停新、过期、非独占、累计越线和损坏账本均不允许加仓', async t => {
-  const {sim,tick,flags,restart,log} = setup(t);
-  flags.paused = true; await tick(20); flags.paused = false;
-  flags.stopped = false; await tick(20); flags.stopped = true;
-  flags.stale = true; await tick(20); flags.stale = false;
-  sim.state.leverage=2; await tick(20); sim.state.leverage=1;
-  assert.equal(sim.calls.length,0);
+
+test('手动停新、过期、非独占、累计现金越线 -1 USDC 和损坏账本均不允许加仓', async t => {
+  const { sim, tick, warm, flags, restart, log } = setup(t);
+  await warm();
+  flags.paused = true; await tick(12, 1500); flags.paused = false;
+  flags.stopped = false; await tick(12, 1500); flags.stopped = true;
+  flags.stale = true; await tick(12, 1500); flags.stale = false;
+  sim.state.leverage = 2; await tick(12, 21_000); sim.state.leverage = 1;
+  assert.equal(sim.calls.length, 0);
+
   sim.state.loss = true;
-  const r = await tick(20);
-  assert.equal(r.cashUsdc,-1.2);
-  assert.equal(r.reason,'loss');
-  restart(); await tick(20);
-  assert.equal(sim.calls.length,1);
-  await tick(-1);
+  const r = await tick(12, 21_000);
+  assert.equal(r.cashUsdc, -1.2);
+  assert.equal(r.reason, 'loss');
+  restart();
+  await warm(32, 10_000, null, 8);
+  await tick(20, 1500);
+  assert.equal(sim.calls.length, 1);
+  await tick(0, 1500);
   assert.ok(sim.orders()[1].every(o => o.r));
-  assert.throws(() => journal(sim.dir,'new-account').read());
+  assert.throws(() => journal(sim.dir, 'new-account').read());
   assert.throws(log.init);
-  writeFileSync(join(sim.dir,'state.json'),'{}');
+  writeFileSync(join(sim.dir, 'state.json'), '{}');
   assert.throws(restart);
 });
+
 test('跨整点核实两盘资金费，不猜测缺失的结算，返还仅为估计', async () => {
-  const a=3600000;
-  const p = {flat:false,evidence:{orders:[{rows:[{coin:'xyz:NVDA',time:a-100,side:'B',sz:'0.1'},
-    {coin:'io:NVDA',time:a-100,side:'A',sz:'0.1'}]}]}} as Proof;
-  const paid = ['xyz','io'].map((d,i) => ({time:a+1,delta:{type:'funding',coin:d+':NVDA',szi:i?'-0.1':'0.1',usdc:i?'-0.1':'0.02'}}));
-  assert.equal(await settle(async()=>paid,'test',p,a+10),-8000000n);
-  await assert.rejects(settle(async()=>paid.slice(1),'test',p,a+10));
-  await assert.rejects(settle(async()=>paid.concat(paid),'test',p,a+10));
-  assert.equal(amounts(null).cashUsdc,null);
-});
-test('单独发行，不包含旧导入、旧账本、自动更新和实测入口', () => {
-  const {script} = ladderPackage();
-  assert.doesNotMatch(script,/live-keys\.json|openImport\(|nvda-one\.sh|lab-update\.ts|--capture/);
-  assert.match(script,/--activate-nvda-12x3/);
+  const a = 3600000;
+  const p = {
+    flat: false, evidence: {
+      orders: [{
+        rows: [
+          { coin: 'xyz:NVDA', time: a - 100, side: 'B', sz: '0.1' },
+          { coin: 'io:NVDA', time: a - 100, side: 'A', sz: '0.1' },
+        ],
+      }],
+    },
+  } as Proof;
+  const paid = ['xyz', 'io'].map((d, i) => ({ time: a + 1, delta: { type: 'funding', coin: d + ':NVDA', szi: i ? '-0.1' : '0.1', usdc: i ? '-0.1' : '0.02' } }));
+  assert.equal(await settle(async () => paid, 'test', p, a + 10), -8000000n);
+  await assert.rejects(settle(async () => paid.slice(1), 'test', p, a + 10));
+  await assert.rejects(settle(async () => paid.concat(paid), 'test', p, a + 10));
+  assert.equal(amounts(null).cashUsdc, null);
+  assert.throws(() => topLimit({ time: 1, at: 1, bid: '120.011', ask: '120.02', bidSize: '1', askSize: '1' }, { asset: 1, szDecimals: 3 }, false), /UNMARKETABLE_LIMIT/);
 });
 
 test('同一轮加仓或平仓双腿均零成交不触发强平，不计档，重启延续原仓', async t => {
-  const {sim, tick, restart} = setup(t);
-  await tick(10);
+  const { sim, tick, warm, restart } = setup(t);
+  await warm();
+  assert.equal((await tick(14, 1500)).layers, 1);
   sim.state.mode = 'miss';
-  assert.equal((await tick(16)).layers,1);
+  assert.equal((await tick(14, 1500)).layers, 1);
   restart();
   sim.state.mode = 'rejectExit';
-  assert.equal((await tick(-3)).layers,1);
+  assert.equal((await tick(0, 1500)).layers, 1);
   sim.state.mode = 'both';
-  assert.equal((await tick(16)).layers,2);
-  assert.equal((await tick(-1)).layers,1);
-  assert.equal((await tick(-2)).cycles,1);
+  // 补齐剩余 29 帧达到预热门槛（samples=30, >=5min），保持 basis=11 既不触发平仓也不在预热中提前加仓
+  await warm(29, 10_500, null, 11);
+  assert.equal((await tick(14, 1500)).layers, 2);
+  assert.equal((await tick(0, 1500)).layers, 1);
+  assert.equal((await tick(0, 1500)).cycles, 1);
 });
+
 test('拒单腿从未建单且盘口缺失，仅减已证实另一腿并保持停新', async t => {
-  const {sim, tick, api} = setup(t);
-  sim.state.mode='one';
-  const {info, snapshot} = api.venue;
-  api.venue.info = async q => q.type === 'orderStatus' && sim.statuses.get(String(q.oid))?.order.coin==='io:NVDA'
-    ? {status:'unknownOid'} : info(q);
-  await tick(10);
-  api.venue.snapshot = async d => { assert.equal(d,'xyz'); return snapshot(d); };
-  const r = await tick(20);
-  assert.equal(sim.orders().length,2);
-  assert.equal(sim.orders()[1].length,1);
+  const { sim, tick, warm, api } = setup(t);
+  await warm();
+  sim.state.mode = 'one';
+  const { info, snapshot } = api.venue;
+  api.venue.info = async q => q.type === 'orderStatus' && sim.statuses.get(String(q.oid))?.order.coin === 'io:NVDA'
+    ? { status: 'unknownOid' } : info(q);
+  await tick(10, 1500);
+  api.venue.snapshot = async d => { assert.equal(d, 'xyz'); return snapshot(d); };
+  const r = await tick(0, 1500);
+  assert.equal(sim.orders().length, 2);
+  assert.equal(sim.orders()[1].length, 1);
   assert.ok(sim.orders()[1][0].r);
-  assert.equal(sim.positions.xyz,0n);
-  assert.equal(r.xyzQty,null);
-  assert.equal(r.reason,'partial');
+  assert.equal(sim.positions.xyz, 0n);
+  assert.equal(r.xyzQty, null);
+  assert.equal(r.reason, 'partial');
 });
-for (const adding of [true,false]) test((adding?'加仓':'平仓')+'时已有仓位的腿明确拒单且无订单号，核实失衡后仍可只减', async t => {
-  const {sim,tick,api} = setup(t);
-  await tick(10);
-  const {exchange,info} = api.venue;
-  let missing = '';
-  api.venue.exchange = async (payload,seq) => {
-    if (seq !== 2) return exchange(payload,seq);
-    const batch = structuredClone(payload) as any;
-    missing = batch.action.orders.pop().c;
-    const reply = await exchange(batch,seq) as any;
-    reply.response.data.statuses.push({error:'rejected'});
-    return reply;
-  };
-  api.venue.info = async q => q.oid === missing ? {status:'unknownOid'} : info(q);
-  assert.equal((await tick(adding?12:-2)).reason,'partial');
-  await tick(15);
-  assert.deepEqual(sim.positions,{xyz:0n,io:0n});
-  assert.equal(sim.orders()[2].length,adding?2:1);
-  assert.ok(sim.orders()[2].every(o=>o.r));
-  assert.equal((await tick(20)).reason,'partial');
-});
+
 test('持久意图丢回执时不再加仓，仍能核实后平仓', async t => {
-  const {sim,tick,log,restart} = setup(t);
-  await tick(9);
+  const { sim, tick, warm, log, restart } = setup(t);
+  await warm();
+  assert.equal((await tick(10, 1500)).layers, 1);
   const s = log.read();
   delete s.cycle!.intent.groups[0].ack;
   log.save(s);
   restart();
-  assert.equal((await tick(13)).reason,'uncertain');
-  assert.equal(sim.calls.length,1);
-  assert.equal((await tick(-1)).layers,0);
+  await warm(32, 10_000, null, 7);
+  assert.equal((await tick(17, 1500)).reason, 'uncertain');
+  assert.equal(sim.calls.length, 1);
+  assert.equal((await tick(0, 1500)).layers, 0);
 });
-test('持仓来源过期和外部仓位分别挡开，已归属仓位仍能减', async t => {
-  const {sim,tick,api,delay} = setup(t);
-  const {info} = api.venue;
-  let late=true;
-  api.venue.info = async q => {
-    const data = await info(q) as any;
-    if (q.type==='clearinghouseState') {
-      if (late) data.time -= 2900;
-      else if (sim.calls.length) data.assetPositions.push({position:{coin:q.dex+':OTHER',szi:'0.2'}});
+
+test('单独发行，不包含旧导入、旧账本、自动更新和实测入口，且包含双基线升级入口', () => {
+  const { script } = ladderPackage();
+  assert.doesNotMatch(script, /live-keys\.json|openImport\(|nvda-one\.sh|lab-update\.ts|--capture/);
+  assert.match(script, /--activate-nvda-12x3/);
+  assert.match(script, /--upgrade-v2/);
+  assert.match(script, /2c484bddc5523c327aec81be9cb8e8451132d3ab6fd518ddddd9c61588ce953c/);
+  assert.match(script, /72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5/);
+});
+
+test('端到端热路径实测（真实 --serve 隔离签名子进程 + 真实 intent.wal）：P50 < 2.0ms 且 P95 < 3.0ms', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ladder-hotpath-bench-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const key = randomBytes(32).toString('hex');
+  const agent = account(addressOf(key));
+  writeFileSync(join(dir, 'agent'), key, { mode: 0o600 });
+
+  const signerPath = fileURLToPath(new URL('../ladder/signer.ts', import.meta.url));
+  const signerClient = await startSignerClient(signerPath, agent, { ...process.env, CREDENTIALS_DIRECTORY: dir });
+  t.after(() => signerClient.close());
+
+  const realDateNow = Date.now;
+  const sim = simulator(t), { transport } = sim.args();
+  // 真实 --serve 子进程使用真实系统时钟；确保测试在任意整点前后均保持父子进程时钟一致。
+  Date.now = realDateNow;
+  const log = journal(dir, 'bench-hotpath');
+  log.init();
+  log.preopenWal();
+  t.after(() => log.close());
+
+  const prepLatencies: number[] = [];
+  let dispatchAt = 0;
+  let tickStartAt = 0;
+
+  const app = engine(log.read(), {
+    user: sim.user,
+    symbol: 'NVDA',
+    verify: async () => Date.now() + 1e7,
+    guard: () => {},
+    sign: g => signerClient.sign(g),
+    save: log.save,
+    appendWal: log.appendWal,
+    syncWalAsync: log.syncWalAsync,
+    preopenWal: log.preopenWal,
+    pause: () => false,
+    valid: () => true,
+    venue: {
+      ...transport,
+      feed: { pushes: [], ready: () => false, polluted: () => false, book: () => undefined },
+      info: async q => {
+        const out = await transport.info(q);
+        if (q.type !== 'userFillsByTime') return out;
+        return (out as { time: number }[]).filter(f => f.time >= Number(q.startTime));
+      },
+      async exchange(payload, seq) {
+        dispatchAt = performance.now();
+        prepLatencies.push(dispatchAt - tickStartAt);
+        // 立刻返回双方零成交（iocCancelRejected）以持续在真实时钟下循环压测开仓热路径，无需等待 2s 防抖
+        const batch = payload as { action: { orders: Array<{ a: number; b: boolean; p: string; s: string; c: string; r: boolean }> } };
+        const now = Date.now();
+        const statuses = batch.action.orders.map(o => {
+          const d: Dex = o.a === 130001 ? 'xyz' : 'io';
+          const oid = sim.statuses.size + 101;
+          sim.statuses.set(o.c, {
+            order: { cloid: o.c, oid, coin: d + ':NVDA', timestamp: now, side: o.b ? 'B' : 'A', origSz: o.s, sz: o.s, limitPx: o.p, reduceOnly: o.r },
+            status: 'iocCancelRejected',
+            statusTimestamp: now,
+          });
+          return { error: 'iocCancelRejected' };
+        });
+        return { status: 'ok', response: { type: 'order', data: { statuses } } };
+      },
+      snapshot: async () => { throw Error('HOT_PATH_MUST_NOT_CALL_REST_SNAPSHOT'); },
+    },
+  });
+
+  // 预热缓存与 EWMA（用历史虚拟时间注入 35 帧完成预热，再切回真实时钟压测！）
+  await app.refresh(true);
+  const realNow = Date.now();
+  const basePast = realNow - 400_000;
+  for (let i = 0; i < 35; i++) {
+    const pastT = basePast + i * 10_000;
+    app.estimator.updateBasis(makeBookTick(pastT, 0), {
+      mA: 120, mB: 120, m: 120, baA: 0.8, baB: 0.8, baRt: 1.6, basisBp: 0,
+      sellXyzTop: -0.8, buyXyzTop: -0.8, sellXyz1k: -0.8, buyXyz1k: -0.8,
+      slip1kIoBuyXyz: 0, slip1kIoSellXyz: 0, slip1kXyzBuyXyz: 0, slip1kXyzSellXyz: 0, skewMs: 5,
+    });
+  }
+  assert.equal(app.estimator.snapshot().warmed, true);
+
+  // 先做 10 次热身（真实 --serve + 真实 WAL），再做 50 次正式采样
+  let lastView: unknown = null;
+  const totalRuns = 60;
+  for (let run = 0; run < totalRuns; run++) {
+    await new Promise(r => setTimeout(r, 2));
+    const tkNow = Date.now();
+    const s = log.read();
+    if (tkNow - s.nonce < 6500) {
+      // 重置内部 nonce 与水位以便无需 sleep 6秒即可连续 50 次压测真实签名+WAL热路径
+      s.nonce = tkNow - 7000;
+      s.lastFillBook = { xyz: 0, io: 0 };
+      log.save(s);
     }
-    return data;
+    const benchApp = engine(log.read(), {
+      user: sim.user,
+      symbol: 'NVDA',
+      verify: async () => tkNow + 1e7,
+      guard: () => {},
+      sign: g => signerClient.sign(g),
+      save: log.save,
+      appendWal: log.appendWal,
+      syncWalAsync: log.syncWalAsync,
+      preopenWal: log.preopenWal,
+      pause: () => false,
+      valid: () => true,
+      venue: {
+        ...transport,
+        feed: { pushes: [], ready: () => false, polluted: () => false, book: () => undefined },
+        info: async q => {
+          const out = await transport.info(q);
+          if (q.type !== 'userFillsByTime') return out;
+          return (out as { time: number }[]).filter(f => f.time >= Number(q.startTime));
+        },
+        async exchange(payload) {
+          dispatchAt = performance.now();
+          if (run >= 10) prepLatencies.push(dispatchAt - tickStartAt);
+          const batch = payload as { action: { orders: Array<{ a: number; b: boolean; p: string; s: string; c: string; r: boolean }> } };
+          const now2 = Date.now();
+          const statuses = batch.action.orders.map(o => {
+            const d: Dex = o.a === 130001 ? 'xyz' : 'io';
+            const oid = sim.statuses.size + 101;
+            sim.statuses.set(o.c, {
+              order: { cloid: o.c, oid, coin: d + ':NVDA', timestamp: now2, side: o.b ? 'B' : 'A', origSz: o.s, sz: o.s, limitPx: o.p, reduceOnly: o.r },
+              status: 'iocCancelRejected',
+              statusTimestamp: now2,
+            });
+            return { error: 'iocCancelRejected' };
+          });
+          return { status: 'ok', response: { type: 'order', data: { statuses } } };
+        },
+        snapshot: async () => { throw Error('HOT_PATH_MUST_NOT_CALL_REST_SNAPSHOT'); },
+      },
+    });
+    benchApp.estimator.importState(app.estimator.exportState());
+    await benchApp.refresh(true);
+    const liveNow = Date.now();
+    const tk = makeBookTick(liveNow, 12, { aAt: liveNow - 15, bAt: liveNow - 10 });
+    tickStartAt = performance.now();
+    await benchApp.step(tk);
+    lastView = benchApp.view();
+  }
+
+  assert.equal(prepLatencies.length, 50, `必须完成全部 50 次热路径采样 (lastView=${JSON.stringify(lastView)})`);
+  const sorted = [...prepLatencies].sort((a, b) => a - b);
+  const p50 = sorted[Math.floor(sorted.length * 0.5)];
+  const p95 = sorted[Math.floor(sorted.length * 0.95)];
+  const max = sorted[sorted.length - 1];
+  assert.ok(p50 < 2.0, `hot-path P50 ${p50.toFixed(3)}ms >= 2.0ms (p95=${p95.toFixed(3)}ms, max=${max.toFixed(3)}ms)`);
+  assert.ok(p95 < 3.0, `hot-path P95 ${p95.toFixed(3)}ms >= 3.0ms (p50=${p50.toFixed(3)}ms, max=${max.toFixed(3)}ms)`);
+});
+
+test('R3 P0 #1 回归：后台 backgroundTick 与 step 平仓/开仓重叠绝不并发重入 reconcile 或双倍记账', async t => {
+  const { tick, warm, api, log, instance, delay } = setup(t);
+  await warm();
+  assert.equal((await tick(14, 1500)).layers, 1);
+
+  // 让 backgroundTick 挂起在 guard()，同时 step() 触发平仓完成整轮核账
+  let releaseGuard!: () => void;
+  const guardReached = new Promise<void>(r => {
+    const origGuard = api.guard;
+    let intercept = true;
+    api.guard = async () => {
+      if (intercept) {
+        intercept = false;
+        r();
+        await new Promise<void>(res => { releaseGuard = res; });
+      }
+      return origGuard();
+    };
+  });
+  delay(6000);
+  const bgPromise = instance().backgroundTick();
+  await guardReached;
+
+  // 在后台挂起期间完成平仓并核账（cycles 应严格为 1，feeUsdc 为单轮 0.008）
+  const closed = await tick(0, 1500);
+  assert.equal(closed.layers, 0);
+  assert.equal(closed.cycles, 1);
+  assert.equal(closed.feeUsdc, 0.008);
+
+  // 释放后台挂起：绝不允许重复累加 cycles 或 gross/fee
+  releaseGuard();
+  await bgPromise;
+  const persisted = log.read();
+  assert.equal(persisted.cycles, 1);
+  assert.equal(persisted.total.fee, '0.008');
+  assert.equal(persisted.stop, null);
+});
+
+test('R3 P0 #2 回归：carry-v2 LIFO [1, 2, 1, 2, 3] 高抛低吸不误触累计 p.overCap 强平停机', async t => {
+  const { tick, warm, log } = setup(t);
+  await warm();
+  const progression: (number | null)[] = [];
+  // L1 开仓（basis=18）
+  progression.push((await tick(18, 1500)).layers);
+  // L2 开仓（basis=18）
+  progression.push((await tick(18, 1500)).layers);
+  // L2 平仓（basis=0，保留 L1）
+  progression.push((await tick(0, 1500)).layers);
+  // 重开 L2（累计第 3 笔开仓，在仓 2 层）
+  progression.push((await tick(18, 1500)).layers);
+  // 再开 L3（累计第 4 笔开仓 ~$47.5 > $36，但活跃在仓仅 3 层 <= $36！）
+  const at3 = await tick(18, 1500);
+  progression.push(at3.layers);
+  assert.deepEqual(progression, [1, 2, 1, 2, 3]);
+  assert.equal(at3.state, 'holding');
+  assert.notEqual(at3.reason, 'partial');
+  assert.equal(log.read().stop, null);
+
+  // 全部 3 层平仓归零并完成核算
+  assert.equal((await tick(0, 1500)).layers, 2);
+  assert.equal((await tick(0, 1500)).layers, 1);
+  const flat = await tick(0, 1500);
+  assert.equal(flat.layers, 0);
+  assert.equal(flat.cycles, 1);
+  assert.equal(log.read().stop, null);
+});
+
+test('R3 P1 #3 回归：--serve 签名子进程崩溃自动退避重建并继续签名，超限抛 SIGNER_FATAL 不被吞掉', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ladder-signer-super-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const key = randomBytes(32).toString('hex');
+  const agent = account(addressOf(key));
+  writeFileSync(join(dir, 'agent'), key, { mode: 0o600 });
+
+  const signerPath = fileURLToPath(new URL('../ladder/signer.ts', import.meta.url));
+  const sup = await createSignerSupervisor(signerPath, agent, {
+    env: { ...process.env, CREDENTIALS_DIRECTORY: dir },
+    maxRestarts: 2,
+    backoffMs: [20, 20, 20],
+  });
+  t.after(() => sup.close());
+
+  const makeGroup = (seq: number): Group => {
+    const nonce = Date.now();
+    return {
+      seq, kind: 'entry', nonce, expiresAfter: nonce + 3000,
+      orders: [
+        { dex: 'xyz', asset: 130001, buy: true, size: '0.09', price: '120.05', reduceOnly: false, cloid: '0x' + randomBytes(16).toString('hex') },
+        { dex: 'io', asset: 120001, buy: false, size: '0.09', price: '120.06', reduceOnly: false, cloid: '0x' + randomBytes(16).toString('hex') },
+      ],
+    };
   };
-  const sign=api.sign;
-  api.sign=g=>{if(late)delay(200);return sign(g)};
-  await tick(9);
-  assert.equal(sim.calls.length,0);
-  late=false;
-  await tick(9);
-  await tick(11);
-  assert.equal(sim.calls.length,1);
-  assert.equal((await tick(-1)).layers,0);
+
+  const pid1 = sup.pid();
+  assert.ok(pid1);
+  assert.ok(await sup.sign(makeGroup(1)));
+
+  // 强制杀死隔离签名子进程，随后立即签名应自动重建新 PID 并恢复服务
+  process.kill(pid1!);
+  await new Promise(r => setTimeout(r, 40));
+  const signedAfterCrash = await sup.sign(makeGroup(2));
+  assert.ok(signedAfterCrash);
+  assert.notEqual(sup.pid(), pid1);
+  assert.ok(sup.restarts() >= 1);
+
+  // 超出重建次数上限 -> 抛 SIGNER_FATAL 且 engine.step() 必须直接上抛而非吞成 blocked
+  let fatalCalled = false;
+  const deadSup = await createSignerSupervisor(signerPath, agent, {
+    maxRestarts: 0,
+    onFatal: () => { fatalCalled = true; },
+    spawnClient: async () => ({
+      alive: () => false,
+      pid: () => undefined,
+      sign: async () => { throw Error('SIGNER_DEAD'); },
+      close: () => {},
+    }),
+  });
+  await assert.rejects(() => deadSup.sign(makeGroup(3)), /SIGNER_FATAL/);
+  assert.equal(fatalCalled, true);
+
+  const { tick, warm, api } = setup(t);
+  await warm();
+  api.sign = async () => { throw Error('SIGNER_FATAL'); };
+  await assert.rejects(() => tick(14, 1500), /SIGNER_FATAL/);
+});
+
+test('R3 P1 #4 回归：持仓跨整点结算资费后多次重启，layersMeta[*].fundingUsd 不重复累加', async t => {
+  const baseHour = 1_800_000_000_000;
+  const settleHour = baseHour + 3_600_000;
+  const { tick, warm, api, sim, log, setNow, restart, instance } = setup(t, { startTime: baseHour + 45 * 60_000 });
+  let entryQty = { xyz: 0n, io: 0n };
+  const origInfo = api.venue.info;
+  api.venue.info = async q => {
+    if (sim.positions.xyz !== 0n && entryQty.xyz === 0n) entryQty = { xyz: sim.positions.xyz, io: sim.positions.io };
+    if (q.type === 'userFunding' && entryQty.xyz !== 0n) {
+      return [
+        { time: settleHour + 100, delta: { type: 'funding', coin: 'xyz:NVDA', szi: formatUnits(entryQty.xyz), usdc: '0.001' } },
+        { time: settleHour + 100, delta: { type: 'funding', coin: 'io:NVDA', szi: formatUnits(entryQty.io), usdc: '0.001' } },
+      ];
+    }
+    return origInfo(q);
+  };
+  await warm();
+  assert.equal((await tick(14, 1500)).layers, 1);
+
+  // 跨过整点并完成核账（累计实结资金费 +$0.002 ≈ +1.68bp，持仓保持开启）
+  setNow(settleHour + 5 * 60_000);
+  await instance().housekeep();
+  assert.equal(log.read().cycleFundingUnits, '0.002');
+  assert.ok(Math.abs(log.read().layersMeta![0].fundingUsd - 0.002) < 1e-9);
+
+  // 连续重启两次并核账，fundingUsd 必须恒为 0.002，绝不累加至 0.004 / 0.006
+  restart();
+  setNow(settleHour + 6 * 60_000);
+  await instance().housekeep();
+  assert.ok(Math.abs(log.read().layersMeta![0].fundingUsd - 0.002) < 1e-9);
+  restart();
+  setNow(settleHour + 7 * 60_000);
+  await instance().housekeep();
+  assert.ok(Math.abs(log.read().layersMeta![0].fundingUsd - 0.002) < 1e-9);
+});
+
+test('R3 P1 #5 回归：WAL 持久化真实 bands、严校验损坏行且与异步 syncWalAsync 无 fd 竞态', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ladder-wal-hard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const identity = 'wal-hard';
+  const log = journal(dir, identity);
+  log.init();
+  log.preopenWal();
+  t.after(() => log.close());
+
+  // 1. 连续交替 appendWal + syncWalAsync + save 无 fd 复用/关闭竞态
+  const baseNow = Date.now() - 2000;
+  for (let i = 0; i < 10; i++) {
+    const n = baseNow + i * 10;
+    const g: Group = {
+      seq: 1, kind: 'entry', nonce: n, expiresAfter: n + 3000,
+      orders: [
+        { dex: 'xyz', asset: 130001, buy: true, size: '0.09', price: '120.05', reduceOnly: false, cloid: '0x' + randomBytes(16).toString('hex') },
+        { dex: 'io', asset: 120001, buy: false, size: '0.09', price: '120.06', reduceOnly: false, cloid: '0x' + randomBytes(16).toString('hex') },
+      ],
+    };
+    log.appendWal({ nonce: n, action: 'open', side: 'buyXyz', group: g });
+    void log.syncWalAsync();
+    const cur = log.read();
+    cur.nonce = n;
+    cur.cycle = null;
+    cur.stop = null;
+    log.save(cur);
+  }
+  await log.flush();
+
+  // 2. 崩溃 WAL 还原真实 bands，并拒绝畸形/损坏行（自动标记 uncertain）
+  const crashNonce = Date.now() - 100;
+  const savedBands = { open: [4.5, 5.5, 6.5], close: [2.1, 1.8, 1.5] };
+  const walGroup: Group = {
+    seq: 1, kind: 'entry', nonce: crashNonce, expiresAfter: crashNonce + 3000,
+    orders: [
+      { dex: 'xyz', asset: 130001, buy: true, size: '0.09', price: '120.05', reduceOnly: false, cloid: '0x' + 'cc'.repeat(16) },
+      { dex: 'io', asset: 120001, buy: false, size: '0.09', price: '120.06', reduceOnly: false, cloid: '0x' + 'dd'.repeat(16) },
+    ],
+  };
+  log.appendWal({
+    nonce: crashNonce, action: 'open', side: 'buyXyz', group: walGroup, bands: savedBands,
+    intent: {
+      version: 1, identity, markets: { xyz: { asset: 130001, szDecimals: 3 }, io: { asset: 120001, szDecimals: 3 } },
+      at: crashNonce, cap: '36', estimatedLoss: '0', groups: [],
+      attempts: { xyz: 0, io: 0 }, halt: false, done: false, observed: { xyz: {}, io: {} }, conflicts: { xyz: false, io: false },
+    },
+  });
+  // 追加一条结构非法但校验和合法的坏 WAL 行，应被 validWalEntry 拦截而不污染状态
+  const badPayload = JSON.stringify({ nonce: crashNonce + 1, action: 'open', side: 'invalidSide', group: {} });
+  appendFileSync(join(dir, 'intent.wal'), JSON.stringify({ data: badPayload, checksum: digest(badPayload) }) + '\n');
+
+  const recovered = log.read();
+  assert.equal(recovered.stop, 'uncertain');
+  assert.deepEqual(recovered.cycle?.bands, savedBands);
+  assert.equal(recovered.cycle?.intent.groups.length, 1);
+  assert.equal(recovered.nonce, crashNonce);
+});
+
+test('R3 P2 回归：持仓期 oracleRejected 不清零 cbStage（正常升级至 60s）；卖腿最小名义按限价 lim 校验', async t => {
+  const { tick, warm, flags, delay } = setup(t);
+  await warm();
+  assert.equal((await tick(14, 1500)).layers, 1);
+
+  // 持仓期连续 4 次 oracleRejected 加仓 -> 触发第 1 档 15s 退避（lastMiss 不应清零 cbStage）
+  flags.rejectError = 'oracleRejected';
+  for (let i = 0; i < 4; i++) await tick(16, 1500);
+  const stage0 = await tick(16, 1500);
+  assert.equal(stage0.reason, 'circuit');
+  assert.ok(stage0.rolling.cbUntil !== null && stage0.rolling.cbUntil - Date.now() <= 15_000);
+
+  // 冷却 16s 后再连续 4 次 oracleRejected -> cbStage 必须升级到第 2 档 60s（> 15s）！
+  delay(16_000);
+  for (let i = 0; i < 4; i++) await tick(16, 1500);
+  const stage1 = await tick(16, 1500);
+  assert.equal(stage1.reason, 'circuit');
+  assert.ok(stage1.rolling.cbUntil !== null && stage1.rolling.cbUntil - Date.now() > 45_000,
+    `expected stage-1 60s cooldown, got ${(stage1.rolling.cbUntil ?? 0) - Date.now()}ms`);
+
+  // 卖腿按实际限价 lim 校验 10 USDC 最小名义：bid=100.01, qty=0.100 -> qty*bid=10.001 >= 10，但卖限价 -6bp (99.95) * 0.1 = 9.995 < 10 -> 拒单！
+  const now = Date.now();
+  const mkts = { xyz: { asset: 130001, szDecimals: 3 }, io: { asset: 120001, szDecimals: 3 } };
+  const books = {
+    xyz: { time: now - 10, at: now, bid: '99.98', ask: '100.00', bidSize: '10', askSize: '10' },
+    io: { time: now - 10, at: now, bid: '100.01', ask: '100.02', bidSize: '0.143', askSize: '10' },
+  };
+  // bboDepthFraction=0.70 => ioDepthCap = 0.143 * 100.01 * 0.7 = 10.011 -> qty 向下对齐至 0.100 -> 卖腿限价 99.95 * 0.100 = 9.995 < 10
+  const funds = {
+    freeUsdc: '800',
+    capacity: {
+      xyz: { mode: 'cross' as const, leverage: 1, markPx: '100.00', availableToTrade: ['800', '800'] as [string, string], maxTradeSzs: ['5', '5'] as [string, string] },
+      io: { mode: 'cross' as const, leverage: 1, markPx: '100.00', availableToTrade: ['800', '800'] as [string, string], maxTradeSzs: ['5', '5'] as [string, string] },
+    },
+  };
+  assert.throws(() => prepare(
+    { kind: 'open', side: 'buyXyz', level: 0, threshold: 1, bands: { open: [1], close: [0.5] } },
+    null, books, mkts, now, funds, 0n, LADDER_CARRY_V2_CONFIG,
+  ), /NOTIONAL_TOO_SMALL/);
+});
+
+test('R3 二轮 P1 #1 回归：空仓偶发 external=true 后，后续 backgroundTick 确认无外部活动自动自愈恢复交易', async t => {
+  const { tick, warm, api, instance, delay, now } = setup(t);
+  await warm();
+  let recentExternalFill = true;
+  const origInfo = api.venue.info;
+  api.venue.info = async q => {
+    if (q.type === 'userFillsByTime' && recentExternalFill) {
+      return [{ coin: 'xyz:NVDA', oid: 999, tid: 999, time: now() - 1000, side: 'B', sz: '0.1', px: '120', fee: '0', closedPnl: '0', startPosition: '0', feeToken: 'USDC' }];
+    }
+    return origInfo(q);
+  };
+
+  delay(6000);
+  await instance().backgroundTick();
+  assert.equal(instance().view().reason, 'external');
+  assert.equal(instance().view().state, 'attention');
+
+  // 外部活动消失后，下一次 5s backgroundTick（quiet 通过 + positions 空仓无单）必须自愈清除 external，不再永久饿死 reconcile
+  recentExternalFill = false;
+  delay(6000);
+  await instance().backgroundTick();
+  assert.equal(instance().view().reason, 'ready');
+  assert.equal((await tick(14, 1500)).layers, 1);
+});
+
+test('R3 二轮 P1 #2 回归：后台 backgroundTick 持仓核账触发 JOURNAL_FAILED 绝不静默吞掉，立即触发 onFatal 且后续 housekeep/step 抛错', async t => {
+  const { tick, warm, api, instance, delay } = setup(t);
+  let fatalSeen: Error | null = null;
+  api.onFatal = err => { fatalSeen = err; };
+  await warm();
+  assert.equal((await tick(14, 1500)).layers, 1);
+
+  // 模拟磁盘满导致持仓后台核账 save() 抛 JOURNAL_FAILED
+  api.save = () => { throw Error('ENOSPC'); };
+  delay(6000);
+  await assert.rejects(() => instance().backgroundTick(), /JOURNAL_FAILED/);
+  assert.ok(fatalSeen !== null && (fatalSeen as Error).message === 'JOURNAL_FAILED');
+
+  // 后续 housekeep() 与 step() 必须持续抛出同一致命错误，绝不回切 ready 造成内存与磁盘账本分叉
+  await assert.rejects(() => instance().housekeep(), /JOURNAL_FAILED/);
+  await assert.rejects(() => tick(0, 1500), /JOURNAL_FAILED/);
+});
+
+test('R3 二轮 P1 #3 回归：OLD_WRITER 失败立即清 guardOk，在途 backgroundTick 绝不把 blocked 覆写回 ready', async t => {
+  const { tick, warm, api, flags, instance, delay } = setup(t);
+  await warm();
+
+  // 让 backgroundTick 挂起在空仓 positions()（clearinghouseState）
+  let releasePositions!: () => void;
+  const posEntered = new Promise<void>(r => {
+    const origInfo = api.venue.info;
+    let intercept = true;
+    api.venue.info = async q => {
+      if (intercept && q.type === 'clearinghouseState' && q.dex === 'xyz') {
+        intercept = false;
+        r();
+        await new Promise<void>(res => { releasePositions = res; });
+      }
+      return origInfo(q);
+    };
+  });
+
+  delay(6000);
+  const bgPromise = instance().backgroundTick();
+  await posEntered;
+
+  // 在后台挂起期间，旧写入者恢复运行触发 OLD_WRITER -> housekeep 将状态置 blocked 并清除 guardOk
+  flags.stopped = false;
+  delay(21_000);
+  await instance().housekeep();
+  assert.equal(instance().view().state, 'attention');
+  assert.equal(instance().view().reason, 'blocked');
+  assert.equal(instance().view().checkedAt, null);
+
+  // 释放陈旧的后台空仓响应：绝不允许把 blocked 覆写回 ready 或放行下单
+  releasePositions();
+  await bgPromise;
+  assert.equal(instance().view().state, 'attention');
+  assert.equal(instance().view().reason, 'blocked');
+  assert.equal(instance().view().checkedAt, null);
+  assert.equal((await tick(14, 1500)).reason, 'blocked');
 });

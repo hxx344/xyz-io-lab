@@ -1,80 +1,437 @@
 import { check, dexes, type Group, type Intent } from '../live/common.ts';
-import { parseUnits, formatUnits, planEntry, planExit, topLimit, type Book, type Market, type Pair, type Planned } from '../live/sizing.ts';
+import { formatUnits, parseUnits, type Book, type Dex, type Market, type Pair, type Planned } from '../live/sizing.ts';
 import type { availability } from '../live/venue.ts';
-import { spreads, type BandRow, type Bands } from '../src/reference-replay.ts';
+import {
+  CARRY_V2_DEFAULT, carryV2BookMetrics, carryV2Config, carryV2Costs, carryV2FundingCushion,
+  createCarryV2Estimator, evaluateCarryV2Signal, spreads,
+  type BandRow, type Bands, type CarryV2Estimator,
+} from '../src/reference-replay.ts';
+import type {
+  CarryV2Config, CarryV2Decision, CarryV2Layer, CarryV2Side, LiveBookTick,
+} from '../src/reference-types.ts';
+import type { LayerMeta } from './store.ts';
 
-export type Side = 'sellXyz' | 'buyXyz';
+export type Side = CarryV2Side;
 export type Cycle = { intent: Intent; side: Side; bands: Bands; rescues: number; lastMiss?: Group };
-export type Signal = { kind: 'open' | 'close'; side: Side; level: number; threshold: number; bands: Bands };
-export const opposite = (side: Side) => side === 'buyXyz' ? 'sellXyz' : 'buyXyz';
-// 比率转 bp 后，消除二进制表示对恰好到档的末位影响。
-const reached = (edge: number, target: number) => edge + 1e-10 >= target;
+export type Signal = {
+  kind: 'open' | 'close';
+  side: Side;
+  level: number;
+  threshold: number;
+  bands: Bands;
+  decision?: CarryV2Decision;
+  urgent?: boolean;
+};
 
-export function levels(c: Cycle) {
-  const orders = c.intent.groups.filter(g => !g.notSent);
-  const sizes = orders.filter(g => g.kind === 'entry').map(g => g.orders[0].size);
-  const closed = orders.length - sizes.length;
-  return { sizes, closed, layers: sizes.length - closed };
+const SCALE = 100_000_000n;
+const BPS = 10_000n;
+const HEADROOM_BPS = 10n;
+const HOUR = 3_600_000;
+
+// 黄金 IOC 限价带宽：xyz +5bp / io +6bp（向内取整至 Hyperliquid 5 有效位与 6-szDecimals 精度）。
+export const XYZ_LIMIT_BPS = 5n;
+export const IO_LIMIT_BPS = 6n;
+export const URGENT_EXIT_BPS = 15n;
+export const MAX_LAYER_NOTIONAL = 12n * 10n ** 16n;
+export const MAX_CYCLE_CAP_USD = 36;
+
+// NVDA 独立实盘小资金默认硬顶：每档 <= 12 USDC，最多 3 档（单侧 <= 36 USDC）。
+export const LADDER_CARRY_V2_CONFIG: Readonly<CarryV2Config> = Object.freeze(carryV2Config({
+  maxLayers: 3,
+  clipMinUsd: 10,
+  clipMaxUsd: 12,
+  equityUsd: 800,
+}));
+
+export const opposite = (side: Side): Side => side === 'buyXyz' ? 'sellXyz' : 'buyXyz';
+
+const round2 = (v: number) => Math.round(v * 100) / 100;
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+
+function ceilDiv(n: bigint, d: bigint): bigint {
+  return (n + d - 1n) / d;
 }
+
+// 仅容量上限允许丢弃 8 位小数之后的尾数，防止 activeAssetData 极高精度文本误拒。
+function decimalCeiling(s: string): bigint {
+  const parts = typeof s === 'string' && s.length <= 128 && /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(s);
+  if (!parts) throw new Error('INVALID_DECIMAL');
+  const [, sign, whole, fraction = ''] = parts;
+  if (sign === '-') throw new Error('INVALID_DECIMAL');
+  return BigInt(whole) * SCALE + BigInt(fraction.slice(0, 8).padEnd(8, '0'));
+}
+
+function lot(market: Market): bigint {
+  if (!Number.isSafeInteger(market?.asset) || market.asset < 0 ||
+      !Number.isInteger(market.szDecimals) || market.szDecimals < 0 || market.szDecimals > 6) {
+    throw new Error('INVALID_MARKET');
+  }
+  return 10n ** BigInt(8 - market.szDecimals);
+}
+
+function checkBook(book: Book, now: number) {
+  if (![now, book?.at, book?.time].every(t => Number.isSafeInteger(t) && t > 0) ||
+      [now - book.time, now - book.at, book.at - book.time].some(age => age < -250 || age > 2_000)) {
+    throw new Error('STALE_BOOK');
+  }
+  const bid = parseUnits(book.bid), ask = parseUnits(book.ask);
+  if (bid <= 0n || bid >= ask) throw new Error('INVALID_BOOK');
+  return { bid, ask };
+}
+
+// 按 Hyperliquid 永续精度（5 有效数字 + 6 - szDecimals 小数位）向内取整：买单不超预算、卖单不低于底价。
+export function limitUnits(quote: bigint, market: Market, buy: boolean, slipBps: bigint): bigint {
+  const raw = quote * (BPS + (buy ? slipBps : -slipBps));
+  const digits = (raw / BPS).toString().length;
+  const decimals = Math.max(0, Math.min(6 - market.szDecimals, 5 + 8 - digits));
+  const tick = 10n ** BigInt(8 - decimals);
+  const price = (buy ? raw / (BPS * tick) : ceilDiv(raw, BPS * tick)) * tick;
+  if (buy ? price < quote : price > quote) throw new Error('UNMARKETABLE_LIMIT');
+  return price;
+}
+
+export function dexLimitBps(dex: Dex): bigint {
+  return dex === 'io' ? IO_LIMIT_BPS : XYZ_LIMIT_BPS;
+}
+
+// 统一在提交前将双腿批次强制排序为 [Buy 腿先, Sell 腿后]，与实时成交顺序对齐且不改动 live/sizing.ts。
+export function orderBuyFirst<T extends { buy: boolean }>(orders: readonly T[]): T[] {
+  if (orders.length <= 1) return [...orders];
+  return [...orders].sort((a, b) => (a.buy === b.buy ? 0 : a.buy ? -1 : 1));
+}
+
+function numToDecimal(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) throw new Error('INVALID_BOOK');
+  return n.toFixed(8).replace(/\.?0+$/, '');
+}
+
+// 将新鲜 WS 双腿帧零拷贝/零 REST 转为下单盘口。
+export function tickToBooks(tick: LiveBookTick): Pair<Book> {
+  return {
+    xyz: {
+      time: tick.aAt,
+      at: tick.aReceivedAt,
+      bid: numToDecimal(tick.aBid0),
+      ask: numToDecimal(tick.aAsk0),
+      bidSize: numToDecimal(tick.aBid0Sz),
+      askSize: numToDecimal(tick.aAsk0Sz),
+    },
+    io: {
+      time: tick.bAt,
+      at: tick.bReceivedAt,
+      bid: numToDecimal(tick.bBid0),
+      ask: numToDecimal(tick.bAsk0),
+      bidSize: numToDecimal(tick.bBid0Sz),
+      askSize: numToDecimal(tick.bAsk0Sz),
+    },
+  };
+}
+
+// LIFO 层级栈：兼容先开后平再开的任意序列，sizes[layers - 1] 始终是当前最顶活跃层。
+export function levels(c: Cycle) {
+  const stack: string[] = [];
+  let entries = 0, closed = 0;
+  for (const g of c.intent.groups) {
+    if (g.notSent) continue;
+    if (g.kind === 'entry') {
+      entries++;
+      stack.push(g.orders[0].size);
+    } else if (g.kind === 'exit') {
+      closed++;
+      stack.pop();
+    }
+  }
+  return { sizes: stack, entries, closed, layers: stack.length };
+}
+
 export function eligible(row: BandRow, now: number) {
   return row.symbol === 'NVDA' && row.observedAt !== null && row.sourceAt !== null &&
     row.sourceAt <= row.observedAt && row.observedAt <= now && now - row.sourceAt < 2000 &&
     row.sellXyz !== null && row.buyXyz !== null && [row.sellXyz, row.buyXyz].every(v => Number.isFinite(v) && Math.abs(v) <= 1000);
 }
-export function decide(row: BandRow, current: Cycle | null, now: number, allow: boolean): Signal | null {
-  if (!eligible(row, now)) return null;
-  const bands = current?.bands ?? row.bands;
-  if (!bands) return null;
-  const { open, close } = bands;
-  check(open.length === close.length && open.length >= 1 && open.length <= 3 &&
-    [open,close].every(arr => arr.every((v,i) => Number.isFinite(v) && v > 0 && v <= 1000 && (!i || v > arr[i-1]))) &&
-    close.at(-1)! < open[0], 'BAD_BANDS');
-  const side = current?.side ?? (row.sellXyz! > row.buyXyz! ? 'sellXyz' : 'buyXyz');
-  const { layers, closed } = current ? levels(current) : { layers: 0, closed: 0 };
-  if (current && layers > 0 && reached(row[opposite(side)]!, close[closed])) {
-    return { kind: 'close', side: opposite(side), level: closed, threshold: close[closed], bands };
-  }
-  if (!allow || !row.bands || row.samples < 30 || closed || layers >= open.length || !reached(row[side]!,open[layers])) return null;
-  return { kind: 'open', side, level: layers, threshold: open[layers], bands };
+
+export function eligibleTick(tick: LiveBookTick, now: number, symbol = 'NVDA') {
+  if (tick.symbol !== symbol) return false;
+  if (![tick.observedAt, tick.aAt, tick.bAt].every(t => Number.isSafeInteger(t) && t > 0)) return false;
+  const oldest = Math.min(tick.aAt, tick.bAt);
+  if (tick.aAt > tick.observedAt || tick.bAt > tick.observedAt || tick.observedAt > now || now - oldest >= 2000) return false;
+  if (Math.abs(tick.aAt - tick.bAt) > 1000) return false;
+  return carryV2BookMetrics(tick) !== null;
 }
 
-// 只按四笔各 1 bp 计现金费。假定平仓买入名义与开仓相同，连卖腿价差上的费用也计入。
-// 这只是首个平档的条件测算，不保证能平仓，也不预测资金费。
-export function coversFees(openBp: number, exitBp: number) {
-  return (openBp + exitBp) * 9999 > 40000;
-}
-function checkCash(orders: Planned[], exitBp: number) {
-  const buy = parseUnits(orders.find(o => o.buy)!.price);
-  const sell = parseUnits(orders.find(o => !o.buy)!.price);
-  const cents = BigInt(Math.floor(exitBp * 100 + 1e-8));
-  const gross = (sell - buy) * 1_000_000n + cents * buy;
-  check(gross * 9999n > buy * 4_000_000n, 'CASH_COST');
-}
-export function prepare(signal: Signal, current: Cycle | null, books: Pair<Book>, markets: Pair<Market>,
-  now: number, funds: Awaited<ReturnType<typeof availability>> | null, cash: bigint) {
-  const x = books.xyz, i = books.io;
-  const spread = spreads(Number(x.bid), Number(x.ask), Number(i.bid), Number(i.ask));
-  check(reached(spread[signal.side],signal.threshold) && spread[signal.side] <= 1000, 'MOVED');
-  let orders: Planned[];
-  if (signal.kind === 'open') {
-    check(funds && signal.level < 3, 'INVALID_SIZE');
-    const freeUsdc = parseUnits(funds.freeUsdc) > parseUnits('800') ? '800' : funds.freeUsdc;
-    const entry = planEntry({ now, freeUsdc, books, markets, capacity: funds.capacity });
-    check(cash - parseUnits(entry.estimatedLoss) > -parseUnits('1'), 'LOSS_LIMIT');
-    orders = entry.orders;
-  } else {
-    check(current, 'NO_POSITION');
-    const { sizes, layers } = levels(current);
-    const qty = parseUnits(sizes[layers - 1]);
-    orders = dexes.map(d => {
-      const buy = (d === 'xyz') === (signal.side === 'buyXyz');
-      check(parseUnits(buy ? books[d].askSize : books[d].bidSize) >= qty, 'INSUFFICIENT_DEPTH');
-      return planExit(d, markets[d], books[d], now, formatUnits(buy ? -qty : qty), 0);
-    });
+// 将实盘账本层信息投影为 carry-v2 纯决策层数组；无 v2 元数据时自动从旧意图订单回退重建。
+export function cycleToCarryLayers(c: Cycle | null, meta: readonly LayerMeta[] | undefined): CarryV2Layer[] {
+  if (!c) return [];
+  const activeCount = levels(c).layers;
+  if (activeCount <= 0) return [];
+  if (meta && meta.length >= activeCount) {
+    return meta.slice(0, activeCount).map((m, i) => ({
+      id: i + 1,
+      side: m.side,
+      entryAt: m.entryAt,
+      qty: Number(m.qty),
+      clipUsd: m.notionalUsd,
+      xyzEntryPx: m.xyzEntryPx,
+      ioEntryPx: m.ioEntryPx,
+      execOpenBp: m.openEdgeBp,
+      accruedFundingUsd: m.fundingUsd,
+      lastFundingHour: m.lastFundingHour,
+    }));
   }
-  check(orders[0].buy === (signal.side === 'buyXyz') && orders[1].buy !== orders[0].buy, 'SIDE_CHANGED');
-  // 两腿以全部委托量复核深度，正常限价不向外偏移，异常减险另走原有保护。
-  const limited = orders.map(o => ({ ...o, price: topLimit(books[o.dex], markets[o.dex], o.buy) }));
-  if (signal.kind === 'open') checkCash(limited, signal.bands.close[0]);
-  return limited;
+  const activeGroups: Group[] = [];
+  for (const g of c.intent.groups) {
+    if (g.notSent) continue;
+    if (g.kind === 'entry') activeGroups.push(g);
+    else if (g.kind === 'exit') activeGroups.pop();
+  }
+  return activeGroups.map((g, i) => {
+    const xyz = g.orders.find(o => o.dex === 'xyz');
+    const io = g.orders.find(o => o.dex === 'io');
+    const xyzPx = xyz ? Number(xyz.price) : 0;
+    const ioPx = io ? Number(io.price) : 0;
+    const qty = Number(g.orders[0].size);
+    const clipUsd = qty * Math.max(xyzPx, ioPx);
+    const execOpenBp = xyzPx > 0 && ioPx > 0
+      ? (c.side === 'buyXyz' ? (ioPx / xyzPx - 1) * 10_000 : (xyzPx / ioPx - 1) * 10_000)
+      : 0;
+    return {
+      id: i + 1,
+      side: c.side,
+      entryAt: g.nonce,
+      qty,
+      clipUsd,
+      xyzEntryPx: xyzPx,
+      ioEntryPx: ioPx,
+      execOpenBp,
+      accruedFundingUsd: 0,
+      lastFundingHour: Math.floor(g.nonce / HOUR) * HOUR,
+    };
+  });
+}
+
+// 生成符合 publicExecution 契约的 carry-v2 动态开/平档位展示（值域 [-100, 1000]）。
+export function computeDisplayBands(
+  estimator: CarryV2Estimator,
+  tick: LiveBookTick,
+  current: Cycle | null,
+  layers: readonly CarryV2Layer[],
+): Bands | null {
+  const snap = estimator.snapshot();
+  if (!snap.warmed || snap.fairBasisBp === null) return null;
+  const m = carryV2BookMetrics(tick);
+  if (!m) return null;
+  const cfg = estimator.config;
+  const costs = carryV2Costs(cfg.feeBps, cfg.ioRebateRatio);
+  const sig = snap.sigmaBp;
+  const rawDevBuy = m.basisBp - snap.fairBasisBp;
+  const side: Side = current?.side ?? (rawDevBuy >= 0 ? 'buyXyz' : 'sellXyz');
+  const d = side === 'buyXyz' ? 1 : -1;
+  const carryBuy = tick.context && tick.context.aFund !== null && tick.context.bFund !== null
+    ? (tick.context.bFund - tick.context.aFund) * 10_000
+    : snap.carryBuyBph;
+  const carryD = d * carryBuy;
+  const fc = carryV2FundingCushion(tick.observedAt, carryD, cfg);
+  const costBranch = m.baRt + costs.rtNetBp + cfg.m0Bp - fc.effCarryCreditBp;
+  const statBranch = Math.max(0.5 * sig, cfg.zOpen * sig - fc.settleCushionBp);
+  const baseOpen = Math.max(costBranch, statBranch);
+  const posCarry = carryD > 0.02;
+  const baseT0 = posCarry && layers.length <= 1 ? Math.max(cfg.t0Bp, cfg.t0PosCarrySigmaMult * sig) : cfg.t0Bp;
+  const floorBp = posCarry ? cfg.floorPosBp : cfg.floorNegBp;
+  const n = Math.max(1, Math.min(5, cfg.maxLayers));
+  const open: number[] = [];
+  const close: number[] = [];
+  for (let i = 0; i < n; i++) {
+    open.push(clamp(round2(baseOpen + i * cfg.skewOpen * sig), -100, 1000));
+    const baseClose = Math.max(floorBp, baseT0 - cfg.tLayerStepBp * i);
+    close.push(clamp(round2(baseClose + fc.imminentFundingBp - fc.negFundingReliefBp), -100, 1000));
+  }
+  return { open, close };
+}
+
+export function decideCarryV2(input: {
+  estimator: CarryV2Estimator;
+  tick: LiveBookTick;
+  current: Cycle | null;
+  layersMeta?: readonly LayerMeta[];
+  now: number;
+  allowOpen: boolean;
+  equityUsd?: number;
+  liqDistPct?: number | null;
+  isIsolated?: boolean;
+}): { decision: CarryV2Decision; signal: Signal | null; bands: Bands | null } {
+  const { estimator, tick, current, layersMeta, now, allowOpen, equityUsd, liqDistPct, isIsolated } = input;
+  const layers = cycleToCarryLayers(current, layersMeta);
+  const decision = evaluateCarryV2Signal(estimator, tick, {
+    layers,
+    equityUsd: equityUsd ?? estimator.config.equityUsd,
+    allowOpen,
+    liqDistPct: liqDistPct ?? null,
+    isIsolated: isIsolated ?? Boolean(tick.context?.aIsolated || tick.context?.bIsolated),
+  });
+  const bands = current?.bands ?? computeDisplayBands(estimator, tick, current, layers);
+  if (!eligibleTick(tick, now, estimator.symbol)) return { decision, signal: null, bands };
+
+  if (decision.action === 'close' && current && decision.side) {
+    // CarryV2Decision.side 为持仓方向；平仓执行方向为其反向（与 r17 约定一致）。
+    const execSide = opposite(decision.side);
+    const activeBands = bands ?? { open: [1], close: [0.25] };
+    return {
+      decision,
+      bands,
+      signal: {
+        kind: 'close',
+        side: execSide,
+        level: decision.layerIndex,
+        threshold: decision.thresholdBp ?? 0,
+        bands: activeBands,
+        decision,
+        urgent: decision.reason === 'liqguard',
+      },
+    };
+  }
+  if (decision.action === 'open' && allowOpen && decision.side) {
+    const activeBands = bands ?? { open: [round2(decision.thresholdBp ?? 2)], close: [round2(CARRY_V2_DEFAULT.t0Bp)] };
+    return {
+      decision,
+      bands: activeBands,
+      signal: {
+        kind: 'open',
+        side: decision.side,
+        level: decision.layerIndex,
+        threshold: decision.thresholdBp ?? 0,
+        bands: activeBands,
+        decision,
+      },
+    };
+  }
+  return { decision, signal: null, bands };
+}
+
+// 兼容旧工具的简单纯价差检查（保留导出避免破坏已有引用；carry-v2 热路径已不再使用 4bp 死门槛）。
+export function coversFees(openBp: number, exitBp: number) {
+  const costs = carryV2Costs();
+  return openBp + exitBp >= costs.rtNetBp;
+}
+
+export function prepare(
+  signal: Signal,
+  current: Cycle | null,
+  books: Pair<Book>,
+  markets: Pair<Market>,
+  now: number,
+  funds: Awaited<ReturnType<typeof availability>> | null,
+  cashUnits: bigint,
+  cfg: CarryV2Config = LADDER_CARRY_V2_CONFIG,
+): Planned[] {
+  const xQuote = checkBook(books.xyz, now);
+  const iQuote = checkBook(books.io, now);
+  check(markets.xyz.asset !== markets.io.asset, 'INVALID_MARKET');
+  if (Math.abs(books.xyz.time - books.io.time) > 1_000 || Math.abs(books.xyz.at - books.io.at) > 1_000) {
+    throw new Error('BOOK_SKEW');
+  }
+  const spread = spreads(Number(books.xyz.bid), Number(books.xyz.ask), Number(books.io.bid), Number(books.io.ask));
+  check(Number.isFinite(spread[signal.side]) && Math.abs(spread[signal.side]) <= 1000, 'MOVED');
+
+  const xStep = lot(markets.xyz), iStep = lot(markets.io);
+  const step = xStep > iStep ? xStep : iStep;
+  const xyzBuy = signal.side === 'buyXyz';
+  const ioBuy = !xyzBuy;
+
+  if (signal.kind === 'open') {
+    check(funds && signal.level < cfg.maxLayers, 'INVALID_SIZE');
+    for (const d of dexes) {
+      const capInfo = funds.capacity[d];
+      if (capInfo?.leverage !== 1) throw new Error('INVALID_LEVERAGE');
+      if (parseUnits(capInfo.markPx) <= 0n) throw new Error('INVALID_MARK');
+      if (!Array.isArray(capInfo.availableToTrade) || capInfo.availableToTrade.length !== 2 ||
+          !Array.isArray(capInfo.maxTradeSzs) || capInfo.maxTradeSzs.length !== 2) {
+        throw new Error('INSUFFICIENT_CAPACITY');
+      }
+    }
+    const maxFree = parseUnits(String(cfg.equityUsd > 0 ? Math.min(800, cfg.equityUsd) : 800));
+    const rawFree = parseUnits(funds.freeUsdc);
+    const freeCash = rawFree > maxFree ? maxFree : rawFree;
+    const venueAvail = dexes.flatMap(d => funds.capacity[d].availableToTrade.map(decimalCeiling));
+    const available = venueAvail.reduce((a, b) => a < b ? a : b, freeCash);
+    const pctCap = available * 150n / BPS;
+    const maxLayerCap = BigInt(Math.round(Math.min(12, cfg.clipMaxUsd))) * SCALE;
+    let cap = pctCap < maxLayerCap ? pctCap : maxLayerCap;
+
+    // 单轮总名义硬上限 <= 36 USDC（3 档 × 12 USDC）。
+    const activeLayers = current ? levels(current).layers : 0;
+    const usedEst = BigInt(activeLayers) * maxLayerCap;
+    const cycleRemain = BigInt(MAX_CYCLE_CAP_USD) * SCALE - usedEst;
+    if (cycleRemain < cap) cap = cycleRemain;
+
+    // 深度限流：单笔 <= bboDepthFraction (0.70) * io_BBO_depth。
+    const ioBboSz = parseUnits(ioBuy ? books.io.askSize : books.io.bidSize);
+    const ioBboPx = ioBuy ? iQuote.ask : iQuote.bid;
+    const depthFracBps = BigInt(Math.round(cfg.bboDepthFraction * 10_000));
+    const ioDepthCap = ioBboSz * ioBboPx * depthFracBps / (BPS * SCALE);
+    const minCap = BigInt(Math.round(Math.max(10, cfg.clipMinUsd))) * SCALE;
+    if (ioDepthCap < minCap) throw new Error('INSUFFICIENT_DEPTH');
+    if (ioDepthCap < cap) cap = ioDepthCap;
+    if (cap < minCap) throw new Error(available < freeCash ? 'INSUFFICIENT_CAPACITY' : 'NOTIONAL_TOO_SMALL');
+
+    const xyzLim = limitUnits(xyzBuy ? xQuote.ask : xQuote.bid, markets.xyz, xyzBuy, XYZ_LIMIT_BPS);
+    const ioLim = limitUnits(ioBuy ? iQuote.ask : iQuote.bid, markets.io, ioBuy, IO_LIMIT_BPS);
+    const xMark = parseUnits(funds.capacity.xyz.markPx);
+    const iMark = parseUnits(funds.capacity.io.markPx);
+    const peak = [xyzBuy ? xyzLim : xQuote.ask, ioBuy ? ioLim : iQuote.ask, xMark, iMark].reduce((a, b) => a > b ? a : b);
+
+    let qty = cap * SCALE * BPS / (peak * (BPS + HEADROOM_BPS) * step) * step;
+    // 确保两腿限价名义严格 <= 12 USDC 硬签名帽（不触发 signer INVALID_BATCH）。
+    const maxLim = xyzLim > ioLim ? xyzLim : ioLim;
+    if (qty * maxLim > MAX_LAYER_NOTIONAL) {
+      qty = (MAX_LAYER_NOTIONAL / maxLim) / step * step;
+    }
+    if (qty <= 0n) throw new Error('NOTIONAL_TOO_SMALL');
+
+    // 按真实手续费（~3.456bp 现金往返 + 黄金限价带宽）预估最坏单次现金损耗，保护 -1 USDC 现金硬停开线，消除 30bp 虚高阻塞。
+    const worstLoss = ceilDiv(qty * (xyzLim + ioLim) * 20n, SCALE * BPS);
+    check(cashUnits - worstLoss > -parseUnits('1'), 'LOSS_LIMIT');
+
+    const size = formatUnits(qty);
+    const legOrder = (dex: Dex, buy: boolean, quote: { bid: bigint; ask: bigint }, lim: bigint): Planned => {
+      const m = markets[dex], b = books[dex], capInfo = funds.capacity[dex];
+      // 买腿按 ask（<= lim）、卖腿按实际限价 lim（<= bid）校核 10 USDC 最小名义，避免临界值触发 minTradeNtlRejected。
+      if (qty * (buy ? quote.ask : lim) < 10n * SCALE * SCALE) throw new Error('NOTIONAL_TOO_SMALL');
+      if (qty * lim > MAX_LAYER_NOTIONAL) throw new Error('INVALID_SIZE');
+      if (parseUnits(buy ? b.askSize : b.bidSize) < qty) throw new Error('INSUFFICIENT_DEPTH');
+      if ([0, 1].some(k => decimalCeiling(capInfo.availableToTrade[k]) * SCALE < qty * peak ||
+          decimalCeiling(capInfo.maxTradeSzs[k]) < qty)) {
+        throw new Error('INSUFFICIENT_CAPACITY');
+      }
+      return { dex, asset: m.asset, buy, size, price: formatUnits(lim), reduceOnly: false };
+    };
+
+    const pairOrders = [
+      legOrder('xyz', xyzBuy, xQuote, xyzLim),
+      legOrder('io', ioBuy, iQuote, ioLim),
+    ];
+    return orderBuyFirst(pairOrders);
+  }
+
+  check(current && signal.side === opposite(current.side), 'NO_POSITION');
+  const { sizes, layers } = levels(current);
+  check(layers > 0, 'NO_POSITION');
+  const qty = parseUnits(sizes[layers - 1]);
+  check(qty > 0n, 'NO_POSITION');
+  const size = formatUnits(qty);
+  const rawOrders = dexes.map((d): Planned => {
+    const buy = (d === 'xyz') === xyzBuy;
+    const q = d === 'xyz' ? xQuote : iQuote;
+    if (!signal.urgent && parseUnits(buy ? books[d].askSize : books[d].bidSize) < qty) {
+      throw new Error('INSUFFICIENT_DEPTH');
+    }
+    const slipBps = signal.urgent ? URGENT_EXIT_BPS : dexLimitBps(d);
+    const lim = limitUnits(buy ? q.ask : q.bid, markets[d], buy, slipBps);
+    return { dex: d, asset: markets[d].asset, buy, size, price: formatUnits(lim), reduceOnly: true };
+  });
+  return orderBuyFirst(rawOrders);
+}
+
+// 兼容旧策略工厂导出（便于单测或外部引用直接构建带 NVDA 小资金限额的估计器）。
+export function createLadderEstimator(symbol = 'NVDA', override?: Partial<CarryV2Config>) {
+  return createCarryV2Estimator(symbol, { ...LADDER_CARRY_V2_CONFIG, ...override });
 }

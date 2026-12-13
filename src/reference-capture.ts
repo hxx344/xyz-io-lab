@@ -8,9 +8,10 @@ import { pipeline } from 'node:stream';
 import { setImmediate as yieldToStream } from 'node:timers/promises';
 import { SEGMENT, openSpool, segmentReader } from './reference-spool.ts';
 import { startStream } from './reference-stream.ts';
-import { rollingBands } from './reference-replay.ts';
+import { createCarryV2Shadow, EXPAND_SYMBOLS, rollingBands } from './reference-replay.ts';
 import { readTimingFills, timingFills, timingMatch, type TimingRow } from './reference-observe.ts';
 import type { InfoRequest } from './reference-history.ts';
+import type { PairContext } from './reference-types.ts';
 
 export const PORT = 18743;
 export const BATCH = { version: 1, maxFiles: 24, maxBytes: 8 * 1024 * 1024 } as const;
@@ -339,13 +340,138 @@ function publicStream(stats: Record<string, unknown> | undefined) {
   };
 }
 
+const SHADOW_LIMIT = 16 * 1024;
+const MAX_CTX_BYTES = 512 * 1024;
+const EXPAND_SET = new Set<string>(EXPAND_SYMBOLS);
+
+function parseDexContext(raw: unknown, dex: 'xyz' | 'io') {
+  const out = new Map<string, { mark: number | null; oracle: number | null; fund: number | null; isolated: boolean | null; growth: boolean | null }>();
+  if (!Array.isArray(raw) || raw.length < 2) return out;
+  const meta = raw[0] as { universe?: unknown } | null;
+  const ctxs = raw[1];
+  if (!Array.isArray(meta?.universe) || !Array.isArray(ctxs)) return out;
+  const n = Math.min(meta.universe.length, ctxs.length);
+  const prefix = dex + ':';
+  const numStr = (v: unknown) => {
+    const x = typeof v === 'string' && /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(v.trim()) ? Number(v) : typeof v === 'number' ? v : NaN;
+    return Number.isFinite(x) ? x : null;
+  };
+  const posNumStr = (v: unknown) => {
+    const x = numStr(v);
+    return x !== null && x > 0 ? x : null;
+  };
+  for (let i = 0; i < n; i++) {
+    const u = meta.universe[i] as Record<string, unknown> | null;
+    const c = ctxs[i] as Record<string, unknown> | null;
+    if (!u || !c || typeof u.name !== 'string' || !u.name.startsWith(prefix)) continue;
+    const sym = u.name.slice(prefix.length);
+    const isolated = u.onlyIsolated === true || u.marginMode === 'noCross' || u.marginMode === 'strictIsolated'
+      ? true
+      : (u.onlyIsolated === false || u.marginMode === undefined ? false : null);
+    const growth = u.growthMode === 'enabled' ? true : u.growthMode === undefined ? null : false;
+    out.set(sym, {
+      mark: posNumStr(c.markPx), oracle: posNumStr(c.oraclePx), fund: numStr(c.funding), isolated, growth,
+    });
+  }
+  return out;
+}
+
+export function parseMarketContext(xyzRaw: unknown, ioRaw: unknown, symbols: readonly string[] = EXPAND_SYMBOLS, now = Date.now()) {
+  const aMap = parseDexContext(xyzRaw, 'xyz');
+  const bMap = parseDexContext(ioRaw, 'io');
+  const result = new Map<string, PairContext>();
+  for (const s of symbols) {
+    const a = aMap.get(s), b = bMap.get(s);
+    if (!a && !b) continue;
+    result.set(s, {
+      at: now,
+      aMark: a?.mark ?? null, bMark: b?.mark ?? null,
+      aOracle: a?.oracle ?? null, bOracle: b?.oracle ?? null,
+      aFund: a?.fund ?? null, bFund: b?.fund ?? null,
+      aIsolated: a?.isolated ?? null, bIsolated: b?.isolated ?? null,
+      aGrowth: a?.growth ?? null, bGrowth: b?.growth ?? null,
+    });
+  }
+  return result;
+}
+
+async function fetchPublicContext(body: Record<string, unknown>): Promise<unknown> {
+  const response = await fetch('https://api.hyperliquid.xyz/info', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(8_000),
+  });
+  if (!response.ok || !response.body) {
+    void response.body?.cancel().catch(() => {});
+    throw Error('ctx http');
+  }
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  for await (const chunk of response.body) {
+    bytes += chunk.length;
+    if (bytes > MAX_CTX_BYTES) throw Error('ctx size');
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks, bytes).toString('utf8'));
+}
+
+function startContextPoller(symbols: readonly string[] = EXPAND_SYMBOLS, request: InfoRequest = fetchPublicContext, intervalMs = 60_000) {
+  let latest = new Map<string, PairContext>();
+  let busy = false;
+  async function poll() {
+    if (busy) return;
+    busy = true;
+    try {
+      const [xyzRaw, ioRaw] = await Promise.all([
+        request({ type: 'metaAndAssetCtxs', dex: 'xyz' }),
+        request({ type: 'metaAndAssetCtxs', dex: 'io' }),
+      ]);
+      const next = parseMarketContext(xyzRaw, ioRaw, symbols, Date.now());
+      if (next.size) latest = next;
+    } catch {
+      // 上下文查询失败静默跳过，绝不影响主 WS 与采集。
+    } finally { busy = false; }
+  }
+  void poll();
+  const timer = setInterval(() => { void poll(); }, intervalMs).unref();
+  return {
+    map: (): ReadonlyMap<string, PairContext> => latest,
+    stop() { clearInterval(timer); },
+  };
+}
+
+function readShadowRaw(path: string): string | null {
+  const before = lstatSync(path, { throwIfNoEntry: false });
+  if (!before || !before.isFile() || before.nlink !== 1 || before.size <= 0 || before.size > SHADOW_LIMIT) return null;
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== before.size || stat.dev !== before.dev || stat.ino !== before.ino) return null;
+    const data = Buffer.alloc(stat.size);
+    if (readSync(fd, data) !== data.length) return null;
+    return new TextDecoder('utf-8', { fatal: true }).decode(data);
+  } finally { closeSync(fd); }
+}
+
 // 与采集进程同寿命。重绑专网端口时仍使用同一个修订号和同一份内存快照。
 export function progressState(dir: string, version: number, reader: Reader, metrics?: () => Record<string, unknown> | undefined) {
   const startedAt = Date.now(), store = storeProgress(dir, reader, version);
   const research = storeResearch(dir, reader, version, store);
   const bands = rollingBands(LAB_SYMBOLS);
+  const shadowPath = join(dir, 'shadow-v1.json');
+  const shadow = createCarryV2Shadow(EXPAND_SYMBOLS, { startedAt });
+  try {
+    reader.checkDirectory();
+    const saved = readShadowRaw(shadowPath);
+    if (saved) shadow.importState(saved);
+  } catch { /* 影子快照不可读时以空账本重启，不影响主采集 */ }
+  function saveShadow() {
+    try {
+      const bytes = shadow.exportState();
+      if (Buffer.byteLength(bytes) <= SHADOW_LIMIT) writeSummary(dir, shadowPath, reader, bytes);
+    } catch { /* 影子落盘失败不影响主采集 */ }
+  }
   return {
-    bands,
+    bands, shadow, saveShadow,
     generation: store.generation, update: store.update, updateResearch: research.update,
     view(extended = false) {
       const { spool } = reader.index();
@@ -496,42 +622,88 @@ export function publicExecution(value: unknown, now: number) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const r = value as Record<string, unknown>;
   const at = r.at;
+  const rollingRaw = 'rolling' in r && r.rolling && typeof r.rolling === 'object' && !Array.isArray(r.rolling)
+    ? r.rolling as Record<string, unknown> : null;
+  const isCarryV2 = rollingRaw?.policy === 'carry-v2';
   const amount = (v: unknown) => v === null || typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 1e7;
   const time = (v: unknown) => v === null || typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v <= now;
-  const band = (v: unknown): v is number[] => Array.isArray(v) && v.length >= ('rolling' in r ? 1 : 3) && v.length <= 3 &&
-    v.every((x,i) => typeof x === 'number' && x > 0 && x <= 1100 && (!i || x > v[i-1]));
-  if (r.schema !== 1 || typeof at !== 'number' || !time(at) || now - at > 5000 || r.symbol !== 'NVDA' ||
-    !['waiting','watching','holding','checking','halted','attention'].some(s => s === r.state) ||
-    !['checking','stale','ready','authorization','network','external','settlement','limit','unknown','quota','paused','warming','blocked',
-      'loss','partial','uncertain','cost','noband'].some(s => s === r.reason) ||
-    ![null,'open','close','reduce'].some(s => s === r.lastAction) || ![null,'sellXyz','buyXyz'].some(s => s === r.side) ||
-    ![null,0,1,2,3].some(s => s === r.layers) || !time(r.lastAt) || !time(r.checkedAt) ||
+  const futureTime = (v: unknown) => v === null || typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v <= now + 86_400_000;
+  const bounded = (v: unknown, lo: number, hi: number) => v === null || typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi;
+  const legacyBand = (v: unknown): v is number[] => Array.isArray(v) && v.length >= ('rolling' in r ? 1 : 3) && v.length <= 3 &&
+    v.every((x, i) => typeof x === 'number' && x > 0 && x <= 1100 && (!i || x > v[i - 1]));
+  const v2Band = (v: unknown): v is number[] => Array.isArray(v) && v.length >= 1 && v.length <= 5 &&
+    v.every(x => typeof x === 'number' && Number.isFinite(x) && x >= -100 && x <= 1100);
+  const validSymbol = isCarryV2 ? (typeof r.symbol === 'string' && EXPAND_SET.has(r.symbol)) : r.symbol === 'NVDA';
+  const baseReasons = ['checking', 'stale', 'ready', 'authorization', 'network', 'external', 'settlement', 'limit',
+    'unknown', 'quota', 'paused', 'warming', 'blocked', 'loss', 'partial', 'uncertain', 'cost', 'noband'];
+  const validReason = baseReasons.some(s => s === r.reason)
+    || (isCarryV2 && (r.reason === 'circuit' || r.reason === 'liqguard' || r.reason === 'holding_for_funding'));
+  const maxLayers = isCarryV2 ? 5 : 3;
+  const validLayers = r.layers === null || (typeof r.layers === 'number' && Number.isSafeInteger(r.layers) && r.layers >= 0 && r.layers <= maxLayers);
+  if (r.schema !== 1 || typeof at !== 'number' || !time(at) || now - at > 5000 || !validSymbol ||
+    !['waiting', 'watching', 'holding', 'checking', 'halted', 'attention'].some(s => s === r.state) ||
+    !validReason ||
+    ![null, 'open', 'close', 'reduce'].some(s => s === r.lastAction) || ![null, 'sellXyz', 'buyXyz'].some(s => s === r.side) ||
+    !validLayers || !time(r.lastAt) || !time(r.checkedAt) ||
     typeof r.cycles !== 'number' || !Number.isSafeInteger(r.cycles) || r.cycles < 0 || r.cycles > 1e7 || r.receivedUsdc !== null ||
-    ![r.xyzQty,r.ioQty,r.cashUsdc,r.feeUsdc,r.fundingUsdc,r.expectedRebateUsdc,r.selfUsdc,r.referralUsdc].every(amount)) return null;
-  const b = r.bands as Record<string,unknown> | null;
-  if (b !== null && (!b || !band(b.open) || !band(b.close) || b.open.length !== b.close.length ||
-    b.close.at(-1)! >= b.open[0] || Object.keys(b).length !== 2)) return null;
-  let rolling;
+    ![r.xyzQty, r.ioQty, r.cashUsdc, r.feeUsdc, r.fundingUsdc, r.expectedRebateUsdc, r.selfUsdc, r.referralUsdc].every(amount)) return null;
+  const b = r.bands as Record<string, unknown> | null;
+  if (b !== null) {
+    if (!b || typeof b !== 'object' || Array.isArray(b) || Object.keys(b).length !== 2) return null;
+    if (isCarryV2) {
+      if (!v2Band(b.open) || !v2Band(b.close) || b.open.length !== b.close.length) return null;
+    } else if (!legacyBand(b.open) || !legacyBand(b.close) || b.open.length !== b.close.length || b.close.at(-1)! >= b.open[0]) {
+      return null;
+    }
+  }
+  let rolling: Record<string, unknown> | undefined;
   if ('rolling' in r) {
-    if (!r.rolling || typeof r.rolling !== 'object' || Array.isArray(r.rolling)) return null;
-    const w = r.rolling as Record<string, unknown>;
-    const count = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0;
-    if (w.policy !== 'percentile-v1' || ![null,'l2','l2Book'].some(k => w.book === k) ||
-      !count(w.samples) || w.samples > 3600 || !time(w.sourceAt) || !time(w.since) ||
-      ![w.sellXyz,w.buyXyz,w.peakSell,w.peakBuy].every(v => v === null || typeof v === 'number' && Math.abs(v) <= 1000) ||
-      [w.sellXyz,w.buyXyz].some(v => (v === null) !== (w.sourceAt === null)) ||
-      !count(w.reached) || !count(w.cost) || !count(w.moved) || !count(w.submitted) ||
+    if (!rollingRaw) return null;
+    const w = rollingRaw;
+    const nonNegInt = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0;
+    const maxSamples = isCarryV2 ? 1e9 : 3600;
+    if ((w.policy !== 'percentile-v1' && w.policy !== 'carry-v2') || ![null, 'l2', 'l2Book'].some(k => w.book === k) ||
+      !nonNegInt(w.samples) || w.samples > maxSamples || !time(w.sourceAt) || !time(w.since) ||
+      ![w.sellXyz, w.buyXyz, w.peakSell, w.peakBuy].every(v => bounded(v, -1000, 1000)) ||
+      [w.sellXyz, w.buyXyz].some(v => (v === null) !== (w.sourceAt === null)) ||
+      !nonNegInt(w.reached) || !nonNegInt(w.cost) || !nonNegInt(w.moved) || !nonNegInt(w.submitted) ||
       w.cost + w.moved + w.submitted > w.reached) return null;
-    rolling = { policy: w.policy, samples: w.samples, sourceAt: w.sourceAt, book: w.book, sellXyz: w.sellXyz,
+    rolling = {
+      policy: w.policy, samples: w.samples, sourceAt: w.sourceAt, book: w.book, sellXyz: w.sellXyz,
       buyXyz: w.buyXyz, since: w.since, peakSell: w.peakSell, peakBuy: w.peakBuy,
-      reached: w.reached, cost: w.cost, moved: w.moved, submitted: w.submitted };
+      reached: w.reached, cost: w.cost, moved: w.moved, submitted: w.submitted,
+    };
+    if (isCarryV2) {
+      if ('fairBasisBp' in w) { if (!bounded(w.fairBasisBp, -1000, 1000)) return null; rolling.fairBasisBp = w.fairBasisBp; }
+      if ('sigmaBp' in w) { if (!bounded(w.sigmaBp, 0, 1000)) return null; rolling.sigmaBp = w.sigmaBp; }
+      if ('carryBph' in w) { if (!bounded(w.carryBph, -1000, 1000)) return null; rolling.carryBph = w.carryBph; }
+      if ('minsToSettle' in w) { if (!bounded(w.minsToSettle, 0, 60)) return null; rolling.minsToSettle = w.minsToSettle; }
+      if ('settleCushionBp' in w) { if (!bounded(w.settleCushionBp, -100, 100)) return null; rolling.settleCushionBp = w.settleCushionBp; }
+      if ('holdingForFunding' in w) { if (typeof w.holdingForFunding !== 'boolean') return null; rolling.holdingForFunding = w.holdingForFunding; }
+      if ('confirmCount' in w) { if (!nonNegInt(w.confirmCount) || w.confirmCount > 1000) return null; rolling.confirmCount = w.confirmCount; }
+      if ('cbUntil' in w) { if (!futureTime(w.cbUntil)) return null; rolling.cbUntil = w.cbUntil; }
+      if ('liqDistPct' in w) { if (!bounded(w.liqDistPct, 0, 1000)) return null; rolling.liqDistPct = w.liqDistPct; }
+      if ('prepMs' in w) {
+        if (w.prepMs === null) {
+          rolling.prepMs = null;
+        } else {
+          if (!w.prepMs || typeof w.prepMs !== 'object' || Array.isArray(w.prepMs)) return null;
+          const p = w.prepMs as Record<string, unknown>;
+          if (Object.keys(p).length !== 2 || !('last' in p) || !('p50' in p)
+            || !bounded(p.last, 0, 600_000) || !bounded(p.p50, 0, 600_000)) return null;
+          rolling.prepMs = { last: p.last, p50: p.p50 };
+        }
+      }
+    }
     if (Object.keys(w).length !== Object.keys(rolling).length) return null;
   }
-  const projected = { schema: 1, at, symbol: 'NVDA', state: r.state, reason: r.reason, checkedAt: r.checkedAt,
+  const projected = {
+    schema: 1, at, symbol: r.symbol as string, state: r.state, reason: r.reason, checkedAt: r.checkedAt,
     ...(rolling ? { rolling } : {}),
     side: r.side, layers: r.layers, bands: b, cycles: r.cycles, xyzQty: r.xyzQty, ioQty: r.ioQty,
     cashUsdc: r.cashUsdc, feeUsdc: r.feeUsdc, fundingUsdc: r.fundingUsdc, expectedRebateUsdc: r.expectedRebateUsdc,
-    selfUsdc: r.selfUsdc, referralUsdc: r.referralUsdc, receivedUsdc: null, lastAction: r.lastAction, lastAt: r.lastAt };
+    selfUsdc: r.selfUsdc, referralUsdc: r.referralUsdc, receivedUsdc: null, lastAction: r.lastAction, lastAt: r.lastAt,
+  };
   return Object.keys(r).length === Object.keys(projected).length ? projected : null;
 }
 async function readExecution() {
@@ -542,12 +714,15 @@ async function readExecution() {
     req.on('upgrade', (_, socket) => { socket.destroy(); reject(Error('invalid')); });
   });
   if (res.statusCode !== 200 || res.headers['content-type'] !== 'application/json') { res.destroy(); return null; }
-  let body = '';
+  const chunks: Buffer[] = [];
+  let bytes = 0;
   for await (const chunk of res) {
-    body += chunk;
-    if (body.length > 2048) { res.destroy(); return null; }
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += buf.length;
+    if (bytes > 16_384) { res.destroy(); return null; }
+    chunks.push(buf);
   }
-  return res.complete ? publicExecution(JSON.parse(body), Date.now()) : null;
+  return res.complete ? publicExecution(JSON.parse(Buffer.concat(chunks, bytes).toString('utf8')), Date.now()) : null;
 }
 
 export function monitorPage(nonce: string) {
@@ -574,7 +749,7 @@ tr:last-child td{border:none}.wrap{overflow:auto;margin:15px 0 8px}.old{color:#8
 .feeRow strong{font-size:13px;color:#314b5c}
 #freshness{font-size:13px;font-weight:600;white-space:nowrap}
 .bandTitle{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 14px}
-.scrollHint{display:none}
+.scrollHint{display:none}.hide{display:none}
 @media(max-width:760px){#targets{white-space:pre-line;line-height:1.7}.wrap{margin-top:6px}.scrollHint{display:block}main{padding:16px 10px}header{margin:0 4px 14px}h1{font-size:19px}.panel{padding:15px 13px}.grid{grid-template-columns:1fr 1fr;gap:14px 8px}b{font-size:18px}table{font-size:13px}th,td{padding:10px 6px}#status{font-size:12px}header span{font-size:12px}}
 </style></head><body><main>
 <header><h1><mark>XYZ / IO</mark>三档价差</h1><span id="clock">连接原型机…</span></header>
@@ -588,6 +763,15 @@ tr:last-child td{border:none}.wrap{overflow:auto;margin:15px 0 8px}.old{color:#8
 <div><small>已完成往返</small><b id="cycles">—</b></div>
 </div><p id="income"></p><p id="event">仓位和盈亏未知</p>
 <p class="hint">每档每腿上限 12 USDC · 三档单侧上限 36 · 累计现金亏损 1 停新 · 预计返还不计入现金</p>
+</section>
+<section id="shadowPanel" class="panel hide"><div class="line"><div class="bandTitle"><h2>影子策略 carry-v2 · 24/7 实时模拟（含 130% IO 返佣）</h2><span id="shadowMeta"></span></div><small id="shadowTiming"></small></div>
+<div class="grid">
+<div><small>保守账本含返佣 MTM · USDC</small><b id="shadowConsMtm">—</b></div>
+<div><small>保守账本纯现金 · USDC</small><b id="shadowConsCash">—</b></div>
+<div><small>预计 130% IO 返佣 · USDC</small><b id="shadowRebate">—</b></div>
+<div><small>理想对照含返佣 MTM · USDC</small><b id="shadowIdealMtm">—</b></div>
+</div><p id="shadowStats" class="hint"></p>
+<div class="wrap" tabindex="0" role="region" aria-label="影子策略品种明细"><table id="shadowTable"><thead><tr><th>品种</th><th>基差/均值/σ</th><th>套息/安全垫</th><th>仓位/层数</th><th>开/平/单腿</th><th>纯现金</th><th>含返佣 MTM</th></tr></thead><tbody id="shadowRows"></tbody></table></div>
 </section>
 <section class="panel"><div class="line"><div class="bandTitle"><h2>滚动价差带 · 采集估计</h2><span id="freshness">等待采集连接</span></div><small>近 1 小时 · 单位 bp · 仅 NVDA 参与实盘</small></div>
 <div class="feeRow"><strong>NVDA 费用试算</strong><span id="feeCheck">等待采集报价</span></div>
@@ -615,7 +799,35 @@ const causes={checking:'核账中',authorization:'等待钱包授权',warming:'�
 const actions={open:'开仓',close:'平仓',reduce:'异常减仓'};
 causes.external='其他仓单占用，停止加仓';causes.network='交易所连接中断';
 causes.cost='已触档，预计不足以覆盖手续费';causes.noband='正价差不足以定档';
+causes.circuit='单腿/预言机异常熔断冷却';causes.liqguard='逐仓强平距离保护';causes.holding_for_funding='临近正资费整点暂留收息';
 let aging;
+function drawShadow(s){
+  const panel=el('shadowPanel'), rows=el('shadowRows');
+  if(!s){panel.className='panel hide';put('shadowMeta','');put('shadowTiming','');put('shadowConsMtm','—');put('shadowConsCash','—');put('shadowRebate','—');put('shadowIdealMtm','—');put('shadowStats','');if(rows&&typeof rows.replaceChildren==='function')rows.replaceChildren();return}
+  panel.className='panel';
+  const c=s.conservative,id=s.ideal;
+  put('shadowMeta','帧数 '+n(s.ticks)+' · 重启 '+n(s.restarts)+' · 距整点 '+(s.minsToSettle==null?'—':n(s.minsToSettle,1)+' 分钟'));
+  put('shadowTiming','保守 0.864bp/150ms vs 理想 0.8208bp/0ms'+(s.contextAt?' · 资金费更新 '+time(s.contextAt):' · 资金费待同步'));
+  put('shadowConsMtm',n(c?.mtmWithRebateUsd,4));el('shadowConsMtm').className=c?.mtmWithRebateUsd>0?'pos':c?.mtmWithRebateUsd<0?'neg':'';
+  put('shadowConsCash',n(c?.cashNetUsd,4));el('shadowConsCash').className=c?.cashNetUsd>0?'pos':c?.cashNetUsd<0?'neg':'';
+  put('shadowRebate',n(c?.expectedRebateUsd,4));
+  put('shadowIdealMtm',n(id?.mtmWithRebateUsd,4));el('shadowIdealMtm').className=id?.mtmWithRebateUsd>0?'pos':id?.mtmWithRebateUsd<0?'neg':'';
+  put('shadowStats',c?'开仓 '+n(c.entries)+' · 自然平 '+n(c.naturalCloses)+' · 单腿中止 '+n(c.legAborts)+' · 在仓 '+n(c.openLayers)+' 层（'+n(c.inventoryUsd,1)+' USDC） · 资金费 '+n(c.fundingUsd,4)+' · 成交额 '+n(c.turnoverUsd,1)+' · 最大回撤 '+n(c.maxDrawdownWithRebateUsd,4):'');
+  if(rows&&typeof rows.replaceChildren==='function'&&typeof rows.insertRow==='function'){
+    rows.replaceChildren();
+    for(const sym of s.symbols??[]){
+      const tr=rows.insertRow();
+      const bText=(sym.basisBp==null?'—':n(sym.basisBp,2))+' / '+(sym.fairBasisBp==null?'—':n(sym.fairBasisBp,2))+' / '+n(sym.sigmaBp,2);
+      const cText=n(sym.carryBuyBph,2)+' bp/h · 垫 '+n(sym.settleCushionBp,2)+(sym.holdingForFunding?' · 收息':'');
+      const pText=sym.layers?(sym.side==='sellXyz'?'空XYZ ':'多XYZ ')+sym.layers+'层 · '+n(sym.inventoryUsd,0):'空仓';
+      const vals=[sym.symbol,bText,cText,pText,n(sym.entries)+' / '+n(sym.naturalCloses)+' / '+n(sym.legAborts),n(sym.cashNetUsd,4),n(sym.mtmWithRebateUsd,4)];
+      vals.forEach((v,i)=>{
+        const cell=tr.insertCell();cell.textContent=v;
+        if(i===6)cell.className=sym.mtmWithRebateUsd>0?'pos':sym.mtmWithRebateUsd<0?'neg':'';
+      });
+    }
+  }
+}
 function draw(data,since=performance.now()){
   clearTimeout(aging);
   const l=data?.live, msg=l&&causes[l.reason];
@@ -627,14 +839,16 @@ function draw(data,since=performance.now()){
   put('status',data?label:'连接中断');
   el('status').className=!l||['attention','halted'].includes(l.state)?'warn':
     l.state==='watching'&&l.reason==='ready'?'ok':'';
-  const w=l?.rolling, mode=w?'动态分位':'旧版固定加点';
+  const w=l?.rolling, isV2=w?.policy==='carry-v2', mode=w?(isV2?'Carry-v2 自适应':'动态分位'):'旧版固定加点';
   put('targets',l?mode+'　'+(l.side?(l.side==='sellXyz'?'空 XYZ / 多 IO':'多 XYZ / 空 IO')+' · 本轮锁定':'执行器估计')+'\\n开 '+bands(l.bands?.open)+' bp\\n平 '+bands(l.bands?.close)+' bp':'仓位和盈亏未知');
-  put('counts',w?'本次启动以来　触及开档 '+n(w.reached)+' 组　费用不足 '+n(w.cost)+'　报价复核未过 '+n(w.moved)+'　开仓发单 '+n(w.submitted)+' 组（非成交）　往返手续费预算 4 bp':'');
+  const v2Extra=isV2?('　均值 '+(w.fairBasisBp==null?'—':n(w.fairBasisBp,2))+' bp　σ '+(w.sigmaBp==null?'—':n(w.sigmaBp,2))+' bp　套息 '+(w.carryBph==null?'—':n(w.carryBph,2))+' bp/h　资费垫 '+(w.settleCushionBp==null?'—':n(w.settleCushionBp,2))+' bp'+(w.minsToSettle==null?'':'（距整点 '+n(w.minsToSettle,1)+'m）')+(w.holdingForFunding?' · 收息暂留':'')+(w.prepMs?.p50!=null?'　准备延迟 p50 '+n(w.prepMs.p50,1)+' ms':'')):'';
+  put('counts',w?'本次启动以来　触及开档 '+n(w.reached)+' 组　费用不足 '+n(w.cost)+'　报价复核未过 '+n(w.moved)+'　开仓发单 '+n(w.submitted)+' 组（非成交）'+(isV2?v2Extra:'　往返手续费预算 4 bp'):'');
   put('layers',l?.layers==null?'—':l.layers+' / '+(l.bands?.open.length??'—'));
   put('qty',l?.xyzQty==null?'—':n(l.xyzQty)+' / '+n(l.ioQty));
   put('cycles',n(l?.cycles));put('cash',n(l?.cashUsdc));el('cash').className=l?.cashUsdc>0?'pos':l?.cashUsdc<0?'neg':'';
   put('income',l?'手续费 '+n(l.feeUsdc)+'　资金费 '+n(l.fundingUsdc)+'　预计返还 '+n(l.expectedRebateUsdc,9)+'（自返 '+n(l.selfUsdc,9)+'，推荐 '+n(l.referralUsdc,9)+'）　实收未知':'');
   put('event',l?'核账 '+time(l.checkedAt)+'　最近委托 '+(l.lastAction?actions[l.lastAction]+' '+time(l.lastAt):'暂无'):'尚未取得独立执行器回报');
+  drawShadow(data?.shadow);
   drawRows(data,since);
 }
 // 仅用采集端本次报价和档位试算，与上方执行器独立。费用比较与 coversFees 一致。
@@ -666,7 +880,8 @@ function drawRows(data,since){
     const peak=w.peakSell==null||w.peakBuy==null?'':'　此前最高 '+spreadText(Math.max(w.peakSell,w.peakBuy))+' bp';
     const source=w.book==='l2'?'增量':w.book==='l2Book'?'快照':'待接入';
     const flat=!l.side&&l.layers===0&&l.xyzQty===0&&l.ioQty===0;
-    const gap=fresh&&flat&&l.bands?l.bands.open[0]-Math.max(w.sellXyz,w.buyXyz):null;
+    const dev=w.policy==='carry-v2'?(Number.isFinite(w.fairBasisBp)?Math.abs((w.buyXyz-w.sellXyz)/2-w.fairBasisBp):null):Math.max(w.sellXyz,w.buyXyz);
+    const gap=fresh&&flat&&l.bands&&dev!==null?l.bands.open[0]-dev:null;
     const delta=gap===null?'':gap<=1e-10?'　达到首档':'　距首档 '+(gap<0.01?'<0.01':gap.toFixed(2))+' bp';
     put('quotes',q+delta+'　'+source+' · '+n(w.samples)+' 组'+peak);
     if(!fresh&&l.state==='watching'&&l.reason==='ready'){
@@ -742,10 +957,18 @@ export function exportServer(dir: string, version: number, host: string, peer: s
         res.setHeader('X-XYZ-Local', localReady() ? '1' : '0');
         res.setHeader('X-XYZ-Generation', progress.generation);
         try { sendProgress(req, res, progress); } catch { res.writeHead(503).end(); }
+      } else if (req.url === '/v1/shadow') {
+        let body = JSON.stringify(progress.shadow.view(Date.now()));
+        if (Buffer.byteLength(body) > VIEW_LIMIT) body = JSON.stringify(progress.shadow.compactView(Date.now()));
+        if (Buffer.byteLength(body) > VIEW_LIMIT) { res.writeHead(503).end(); return; }
+        res.setHeader('Content-Type', 'application/json');
+        res.end(body);
       } else if (req.url === '/v1/monitor') {
         res.setHeader('Content-Type', 'application/json');
         void readExecution().catch(() => null).then(live => {
-          if (!res.destroyed) res.end(JSON.stringify({ version, ...progress.bands.view(Date.now()), live }));
+          if (!res.destroyed) {
+            res.end(JSON.stringify({ version, ...progress.bands.view(Date.now()), live, shadow: progress.shadow.compactView(Date.now()) }));
+          }
         });
       } else if (req.url === '/v1/timing') {
         res.setHeader('Content-Type', 'application/octet-stream');
@@ -759,7 +982,7 @@ export function exportServer(dir: string, version: number, host: string, peer: s
       } else if (req.url === '/v1/index') {
         const { spool, ...index } = reader.index();
         const telemetry = { spool, stream: metrics?.() ?? null };
-        if (telemetry.stream?.comparison && !validTelemetry({ ...telemetry })) {
+        if (telemetry.stream?.comparison && (!validTelemetry({ ...telemetry }) || Buffer.byteLength(JSON.stringify(telemetry)) > 30 * 1024)) {
           const { comparison: _comparison, ...base } = telemetry.stream;
           telemetry.stream = base;
         }
@@ -826,18 +1049,38 @@ export function startCapture(dir: string, version: number, onSampleSealed?: () =
       console.error('暂时无法读取专网接口，采集继续');
     }
   }
+  const ctxPoller = startContextPoller(EXPAND_SYMBOLS);
   let stop: () => void;
   try {
     stop = startStream(reference, row => {
       spool.write(row);
       progress?.bands.record(row);
+      if (progress && (row.kind === 'gap' || row.kind === 'disconnect' || row.kind === 'connect')) {
+        try {
+          const sym = typeof row.symbol === 'string' ? row.symbol.split('|')[0].replace(/^xyz:/, '') : null;
+          const reason = typeof row.reason === 'string' ? row.reason : String(row.kind);
+          const at = typeof row.observedAt === 'number' ? row.observedAt : Date.now();
+          progress.shadow.onGap(sym || null, reason, at);
+        } catch { /* 影子异常不中断主采集 */ }
+      }
     }, () => process.kill(process.pid, 'SIGTERM'),
-      peer ? metrics => { latest = metrics; } : undefined, true);
-  } catch (err) { spool.close(); throw err; }
+      peer ? metrics => { latest = metrics; } : undefined, true, {
+        symbols: EXPAND_SYMBOLS,
+        sampleIntervalMs: 250,
+        context: ctxPoller.map,
+        onBook: progress ? tick => {
+          try { progress.shadow.onTick(tick); } catch { /* 影子异常不中断主采集 */ }
+        } : undefined,
+      });
+  } catch (err) { ctxPoller.stop(); spool.close(); throw err; }
   const timer = peer ? setInterval(serve, 30_000) : undefined;
+  const shadowTimer = progress ? setInterval(() => progress.saveShadow(), 60_000).unref() : undefined;
   if (peer) serve();
   return () => {
     clearInterval(timer);
+    clearInterval(shadowTimer);
+    ctxPoller.stop();
+    progress?.saveShadow();
     closeLocal();
     shutdown();
     try { stop(); } finally { spool.close(); }

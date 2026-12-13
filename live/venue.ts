@@ -2,7 +2,7 @@ import { account, both, check, coin, decimal, dexes, integer, list, parallel, re
   type Fill, type Info, type Position } from './common.ts';
 import { formatUnits, parseUnits, type Book, type Capacity, type Dex, type Market, type Pair } from './sizing.ts';
 
-export async function markets(info: Info) {
+export async function markets(info: Info, symbol = 'NVDA') {
   const [all, meta] = await Promise.all([info({ type: 'perpDexs' }), parallel(dex => info({ type: 'meta', dex }))]);
   const dexs = list(all);
   check(dexs[0] === null, 'NO_MAIN_DEX');
@@ -10,7 +10,7 @@ export async function markets(info: Info) {
     const indices = dexs.flatMap((row, i) => i && row && record(row).name === dex ? [i] : []);
     const data = record(meta[dex]);
     const symbols = list(data.universe);
-    const matches = symbols.flatMap((value, i) => record(value).name === coin(dex) ? [i] : []);
+    const matches = symbols.flatMap((value, i) => record(value).name === coin(dex, symbol) ? [i] : []);
     check(indices.length === 1 && indices[0] < 9990 && matches.length === 1 && matches[0] < 10000
       && data.collateralToken === 0, 'MARKET_MISMATCH');
     const instrument = record(symbols[matches[0]]);
@@ -53,9 +53,9 @@ export function freeBalance(raw: unknown) {
 
 export type MarginMode = 'cross' | 'isolated';
 export type ActiveCapacity = Capacity & {mode: MarginMode};
-export function capacity(raw: unknown, user: string, dex: Dex): ActiveCapacity {
+export function capacity(raw: unknown, user: string, dex: Dex, symbol = 'NVDA'): ActiveCapacity {
   const data = record(raw);
-  check(account(data.user) === user && data.coin === coin(dex), 'CAPACITY_IDENTITY');
+  check(account(data.user) === user && data.coin === coin(dex, symbol), 'CAPACITY_IDENTITY');
   const setting = record(data.leverage);
   check(setting.type === 'cross' || setting.type === 'isolated', 'LEVERAGE_MODE');
   const pair = (raw: unknown): [string, string] => {
@@ -67,15 +67,15 @@ export function capacity(raw: unknown, user: string, dex: Dex): ActiveCapacity {
     availableToTrade: pair(data.availableToTrade), maxTradeSzs: pair(data.maxTradeSzs) };
 }
 
-export const active = async (info: Info, user: string, dex: Dex) =>
-  capacity(await info({ type: 'activeAssetData', user, coin: coin(dex) }), user, dex);
+export const active = async (info: Info, user: string, dex: Dex, symbol = 'NVDA') =>
+  capacity(await info({ type: 'activeAssetData', user, coin: coin(dex, symbol) }), user, dex, symbol);
 
 // 此检查只提供修改设置前的可行性判断，不能为真实委托放宽杠杆约束。
-export async function preflightAvailability(info: Info, user: string) {
+export async function preflightAvailability(info: Info, user: string, symbol = 'NVDA') {
   const [mode, spot, quota, limits] = await Promise.all([
     info({ type: 'userAbstraction', user }), info({ type: 'spotClearinghouseState', user }),
     info({ type: 'userRateLimit', user }),
-    parallel(dex => active(info, user, dex)),
+    parallel(dex => active(info, user, dex, symbol)),
   ]);
   check(mode === 'unifiedAccount', 'UNIFIED_REQUIRED');
   const q = record(quota);
@@ -85,13 +85,28 @@ export async function preflightAvailability(info: Info, user: string) {
   return { freeUsdc: freeBalance(spot), capacity: limits };
 }
 
-export async function availability(info: Info, user: string) {
-  const funds = await preflightAvailability(info, user);
+export async function availability(info: Info, user: string, symbol = 'NVDA') {
+  const funds = await preflightAvailability(info, user, symbol);
   check(dexes.every(d => funds.capacity[d].leverage === 1), 'LEVERAGE_NOT_ONE');
   return funds;
 }
 
-export function position(state: unknown, orders: unknown, dex: Dex, now: number, entry: boolean): Position {
+function optionalDecimal(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  try { return decimal(v); } catch { return null; }
+}
+
+export function liqDistancePct(pos: Pick<Position, 'liquidationPx' | 'liqDistPct'>, markPx?: number | null): number | null {
+  if (pos.liquidationPx) {
+    const liq = Number(pos.liquidationPx);
+    if (Number.isFinite(liq) && liq > 0 && markPx && Number.isFinite(markPx) && markPx > 0) {
+      return Math.abs(markPx - liq) / markPx * 100;
+    }
+  }
+  return pos.liqDistPct ?? null;
+}
+
+export function position(state: unknown, orders: unknown, dex: Dex, now: number, entry: boolean, symbol = 'NVDA'): Position {
   const r = record(state);
   const time = integer(r.time, 1);
   check(now - time <= 3000 && time <= now + 500, 'OLD_POSITION');
@@ -100,26 +115,46 @@ export function position(state: unknown, orders: unknown, dex: Dex, now: number,
   // 原机授权时两个盘均无仓无单。任何其他仓位或在途单都阻止入场。
   if (entry) check(open.length === 0 && all.every(v => parseUnits(decimal(v.szi)) === 0n), 'NOT_FLAT');
   check(all.every(v => typeof v.coin === 'string' && v.coin.startsWith(dex + ':')), 'POSITION_DEX');
-  const matches = all.filter(p => p.coin === coin(dex));
+  const target = coin(dex, symbol);
+  const matches = all.filter(p => p.coin === target);
   check(matches.length <= 1, 'DUPLICATE_POSITION');
   const qty = matches.length ? parseUnits(decimal(matches[0].szi)) : 0n;
   const ids: string[] = [];
   for (const value of open) {
     const order = record(value);
     check(typeof order.coin === 'string' && order.coin.startsWith(dex + ':'), 'ORDER_DEX');
-    if (order.coin === coin(dex)) {
+    if (order.coin === target) {
       check(typeof order.cloid === 'string' && /^0x[\da-f]{32}$/.test(order.cloid), 'UNOWNED_ORDER');
       ids.push(order.cloid);
     }
   }
-  return { time, qty, open: ids };
+  const result: Position = { time, qty, open: ids };
+  if (matches.length) {
+    const p = matches[0];
+    const liq = optionalDecimal(p.liquidationPx);
+    const margin = optionalDecimal(p.marginUsed);
+    const lev = p.leverage && typeof p.leverage === 'object' && !Array.isArray(p.leverage)
+      ? (p.leverage as Record<string, unknown>).type : null;
+    const levType = lev === 'cross' || lev === 'isolated' ? lev : null;
+    if (liq !== null) result.liquidationPx = liq;
+    if (margin !== null) result.marginUsed = margin;
+    if (levType !== null) result.leverageType = levType;
+    if (liq !== null && qty !== 0n) {
+      const liqNum = Number(liq), val = optionalDecimal(p.positionValue), ent = optionalDecimal(p.entryPx);
+      const impliedMark = val ? Math.abs(Number(val) / (Number(qty) / 1e8)) : ent ? Number(ent) : NaN;
+      if (Number.isFinite(liqNum) && liqNum > 0 && Number.isFinite(impliedMark) && impliedMark > 0) {
+        result.liqDistPct = Math.abs(impliedMark - liqNum) / impliedMark * 100;
+      }
+    }
+  }
+  return result;
 }
 
-export async function quiet(info: Info, user: string, from: number) {
+export async function quiet(info: Info, user: string, from: number, symbol = 'NVDA') {
   const raw = list(await info({ type: 'userFillsByTime', user, startTime: from, aggregateByTime: false }));
   check(raw.length < 2000 && raw.every(row => {
     const value = record(row);
-    return typeof value.coin === 'string' && !dexes.some(d => value.coin === coin(d));
+    return typeof value.coin === 'string' && !dexes.some(d => value.coin === coin(d, symbol));
   }), 'RECENT_ACTIVITY');
 }
 
@@ -128,7 +163,7 @@ export function avoidFunding(now: number) {
   check(ms >= 5_000 && ms < 3_480_000, 'FUNDING_WINDOW');
 }
 
-export async function positions(info: Info, user: string, now: () => number, entry = false, independent = false) {
+export async function positions(info: Info, user: string, now: () => number, entry = false, independent = false, symbol = 'NVDA') {
   const data = await parallel(async dex => {
     const queries = Promise.all([
       info({ type: 'clearinghouseState', dex, user }), info({ type: 'frontendOpenOrders', dex, user }),
@@ -147,12 +182,57 @@ export async function positions(info: Info, user: string, now: () => number, ent
     try {
       const pair = data[d];
       check(pair, 'POSITION_UNAVAILABLE');
-      return position(pair[0], pair[1], d, time, entry);
+      return position(pair[0], pair[1], d, time, entry, symbol);
     } catch (e) {
       if (!independent || entry) throw e;
       return { time: 0, qty: 0n, open: [], unavailable: true };
     }
   });
+}
+
+export type VenuePairContext = {
+  at: number;
+  aMark: number | null; bMark: number | null;
+  aOracle: number | null; bOracle: number | null;
+  aFund: number | null; bFund: number | null;
+  aIsolated: boolean; bIsolated: boolean;
+  aGrowth: boolean; bGrowth: boolean;
+};
+
+// 轻量只读获取两盘实时资金费、标记价、预言机价与逐仓标志，异常时返回 null 不阻断主循环。
+export async function pairContext(info: Info, symbol = 'NVDA', now: () => number = Date.now): Promise<VenuePairContext | null> {
+  try {
+    const raw = await parallel(dex => info({ type: 'metaAndAssetCtxs', dex }));
+    const parseLeg = (dex: Dex) => {
+      const tuple = list(raw[dex]);
+      if (tuple.length < 2) return null;
+      const universe = list(record(tuple[0]).universe), ctxs = list(tuple[1]);
+      const target = coin(dex, symbol);
+      const idx = universe.findIndex(v => record(v).name === target);
+      if (idx < 0 || idx >= ctxs.length) return null;
+      const u = record(universe[idx]), c = record(ctxs[idx]);
+      const num = (v: unknown) => {
+        if (typeof v !== 'string') return null;
+        const n = Number(v);
+        return Number.isFinite(n) ? n : null;
+      };
+      const mark = num(c.markPx), oracle = num(c.oraclePx), fund = num(c.funding);
+      return {
+        mark: mark !== null && mark > 0 ? mark : null,
+        oracle: oracle !== null && oracle > 0 ? oracle : null,
+        fund,
+        isolated: u.onlyIsolated === true || u.marginMode === 'noCross',
+        growth: u.growthMode === 'enabled',
+      };
+    };
+    const a = parseLeg('xyz'), b = parseLeg('io');
+    if (!a || !b) return null;
+    return {
+      at: now(), aMark: a.mark, bMark: b.mark, aOracle: a.oracle, bOracle: b.oracle,
+      aFund: a.fund, bFund: b.fund, aIsolated: a.isolated, bIsolated: b.isolated,
+      aGrowth: a.growth, bGrowth: b.growth,
+    };
+  } catch { return null; }
 }
 
 export function top(value: unknown, dex: Dex, at: number): Book {

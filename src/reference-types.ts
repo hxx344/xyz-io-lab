@@ -29,4 +29,282 @@ export interface ReferenceSample {
   aDepthAt?: number | null; bDepthAt?: number | null;
   aAt: number; aIndex: number | null; aBid0: number; aAsk0: number; aBid1k: number | null; aAsk1k: number | null;
   bAt: number; bIndex: number | null; bBid0: number; bAsk0: number; bBid1k: number | null; bAsk1k: number | null;
+  /** 可选扩展市场上下文与顶档数量（r18+，旧分片缺省时省略）。 */
+  aMark?: number | null; bMark?: number | null;
+  aFund?: number | null; bFund?: number | null;
+  aBid0Sz?: number | null; aAsk0Sz?: number | null;
+  bBid0Sz?: number | null; bAsk0Sz?: number | null;
+  ctxAt?: number | null;
+}
+
+/** 定期从 metaAndAssetCtxs 采集的双盘公开上下文（纯只读）。 */
+export interface PairContext {
+  at: number;
+  aMark: number | null;
+  bMark: number | null;
+  aOracle: number | null;
+  bOracle: number | null;
+  aFund: number | null;
+  bFund: number | null;
+  aIsolated: boolean | null;
+  bIsolated: boolean | null;
+  aGrowth: boolean | null;
+  bGrowth: boolean | null;
+}
+
+/** 0ms 事件驱动双腿盘口快照，供影子策略与实盘执行器直接消费。 */
+export interface LiveBookTick {
+  symbol: string;
+  observedAt: number;
+  aAt: number;
+  bAt: number;
+  aReceivedAt: number;
+  bReceivedAt: number;
+  aBid0: number;
+  aAsk0: number;
+  aBid0Sz: number;
+  aAsk0Sz: number;
+  aBid1k: number;
+  aAsk1k: number;
+  bBid0: number;
+  bAsk0: number;
+  bBid0Sz: number;
+  bAsk0Sz: number;
+  bBid1k: number;
+  bAsk1k: number;
+  book: 'l2' | 'l2Book';
+  context: PairContext | null;
+}
+
+export type CarryV2Side = 'buyXyz' | 'sellXyz';
+
+export interface CarryV2Config {
+  ewmaHalfLifeMin: number;
+  warmupSamples: number;
+  warmupMs: number;
+  resetGapMs: number;
+  carryHours: number;
+  carryMaxBp: number;
+  m0Bp: number;
+  zOpen: number;
+  skewOpen: number;
+  t0Bp: number;
+  t0PosCarrySigmaMult: number;
+  tLayerStepBp: number;
+  decayPosBph: number;
+  decayNegBph: number;
+  floorPosBp: number;
+  floorNegBp: number;
+  confirmFrames: number;
+  minConfirmMs: number;
+  skewThresholdMs: number;
+  skewConfirmMs: number;
+  fastConfirmExcessBp: number;
+  fundingCushionEnabled: boolean;
+  fundingWindowStartMin: number;
+  fundingWindowFullMin: number;
+  holdFundingWindowMin: number;
+  fundingCushionMaxBp: number;
+  holdFundingMinCarryBph: number;
+  negFundingReliefMaxBp: number;
+  maxLayers: number;
+  maxSymbolMarginShare: number;
+  bboDepthFraction: number;
+  maxIoSlip1kBp: number;
+  cashFloorBp: number;
+  xyzLimitCushionBp: number;
+  ioLimitCushionBp: number;
+  feeBps: number;
+  ioRebateRatio: number;
+  ioSelfRebateRatio: number;
+  ioReferralRebateRatio: number;
+  cbWindowMs: number;
+  cbThreshold: number;
+  cbCooldownMs: readonly [number, number, number];
+  liqGuardPct: number;
+  liqReducePct: number;
+  clipMinUsd: number;
+  clipMaxUsd: number;
+  equityUsd: number;
+}
+
+export interface CarryV2Layer {
+  id: number;
+  side: CarryV2Side;
+  entryAt: number;
+  qty: number;
+  clipUsd: number;
+  xyzEntryPx: number;
+  ioEntryPx: number;
+  execOpenBp: number;
+  accruedFundingUsd: number;
+  lastFundingHour: number;
+}
+
+export interface CarryV2EstimatorSnapshot {
+  symbol: string;
+  warmed: boolean;
+  samples: number;
+  firstAt: number | null;
+  lastAt: number | null;
+  fairBasisBp: number | null;
+  madBasisBp: number;
+  sigmaBp: number;
+  basisBp: number | null;
+  baRtBp: number | null;
+  carryBuyBph: number;
+  confirmKind: 'open' | 'close' | null;
+  confirmSide: CarryV2Side | null;
+  confirmCount: number;
+  confirmSinceAt: number | null;
+  cbUntil: number | null;
+  cbStage: number;
+}
+
+export interface CarryV2Decision {
+  action: 'hold' | 'open' | 'close';
+  reason:
+    | 'invalid' | 'warming' | 'refresh_wait' | 'circuit' | 'liqguard'
+    | 'slip1k_guard' | 'margin_cap' | 'max_layers' | 'below_threshold'
+    | 'structural_gate' | 'cash_floor' | 'holding_for_funding' | 'confirming'
+    | 'open_confirmed' | 'close_confirmed';
+  side: CarryV2Side | null;
+  layerIndex: number;
+  clipUsd: number;
+  xyzRefPx: number | null;
+  ioRefPx: number | null;
+  xyzLimitPx: number | null;
+  ioLimitPx: number | null;
+  basisBp: number | null;
+  fairBasisBp: number | null;
+  sigmaBp: number;
+  devBp: number | null;
+  thresholdBp: number | null;
+  execOpenBp: number | null;
+  execCloseBp: number | null;
+  edgeNetBp: number | null;
+  carryBph: number;
+  carryCreditBp: number;
+  minsToSettle: number;
+  settleCushionBp: number;
+  imminentFundingBp: number;
+  holdingForFunding: boolean;
+  baRtBp: number | null;
+  walkBp: number | null;
+  ioSlip1kBp: number | null;
+  confirmCount: number;
+  confirmElapsedMs: number;
+}
+
+export interface CarryV2SymbolView {
+  symbol: string;
+  warmed: boolean;
+  samples: number;
+  sourceAt: number | null;
+  book: 'l2' | 'l2Book' | null;
+  basisBp: number | null;
+  fairBasisBp: number | null;
+  sigmaBp: number;
+  carryBuyBph: number;
+  minsToSettle: number | null;
+  settleCushionBp: number;
+  holdingForFunding: boolean;
+  aIsolated: boolean | null;
+  bIsolated: boolean | null;
+  side: CarryV2Side | null;
+  layers: number;
+  inventoryUsd: number;
+  holdHours: number;
+  openThresholdBp: number | null;
+  closeThresholdBp: number | null;
+  confirmCount: number;
+  cbUntil: number | null;
+  entries: number;
+  naturalCloses: number;
+  forcedCloses: number;
+  legAborts: number;
+  grossUsd: number;
+  feesUsd: number;
+  fundingUsd: number;
+  execSlipUsd: number;
+  cashNetUsd: number;
+  expectedRebateUsd: number;
+  selfRebateUsd: number;
+  referralRebateUsd: number;
+  netWithRebateUsd: number;
+  unrealizedUsd: number;
+  mtmNoRebateUsd: number;
+  mtmWithRebateUsd: number;
+  maxDrawdownNoRebateUsd: number;
+  maxDrawdownWithRebateUsd: number;
+}
+
+export interface CarryV2LedgerView {
+  name: string;
+  feeBps: number;
+  delayMs: number;
+  equityUsd: number;
+  entries: number;
+  naturalCloses: number;
+  forcedCloses: number;
+  legAborts: number;
+  openLayers: number;
+  inventoryUsd: number;
+  turnoverUsd: number;
+  ioTurnoverUsd: number;
+  grossUsd: number;
+  feesUsd: number;
+  fundingUsd: number;
+  execSlipUsd: number;
+  cashNetUsd: number;
+  expectedRebateUsd: number;
+  selfRebateUsd: number;
+  referralRebateUsd: number;
+  netWithRebateUsd: number;
+  unrealizedUsd: number;
+  mtmNoRebateUsd: number;
+  mtmWithRebateUsd: number;
+  maxDrawdownNoRebateUsd: number;
+  maxDrawdownWithRebateUsd: number;
+  symbols: CarryV2SymbolView[];
+}
+
+export interface CarryV2ShadowView {
+  schema: 1;
+  policy: 'carry-v2';
+  at: number;
+  startedAt: number;
+  restarts: number;
+  gapMs: number;
+  ticks: number;
+  contextAt: number | null;
+  conservative: CarryV2LedgerView;
+  ideal: CarryV2LedgerView;
+}
+
+export interface CarryV2SimInput {
+  symbols: readonly string[];
+  rows: readonly (Record<string, unknown> & { kind: string; observedAt: number })[];
+  fundingBySymbol?: ReadonlyMap<string, readonly FundingPoint[]> | Record<string, readonly FundingPoint[]>;
+  config?: Partial<CarryV2Config>;
+  feeBps?: number;
+  delayMs?: number;
+  forceCloseAtEnd?: boolean;
+  name?: string;
+}
+
+export interface CarryV2SimResult {
+  policy: 'carry-v2';
+  config: CarryV2Config;
+  feeBps: number;
+  delayMs: number;
+  from: number | null;
+  to: number | null;
+  durationHours: number;
+  ledger: CarryV2LedgerView;
+  naturalCloseRate: number | null;
+  returnToDrawdownWithRebate: number | null;
+  sharpeWithRebate: number | null;
+  sharpeNoRebate: number | null;
+  turnoverMultiple: number;
 }

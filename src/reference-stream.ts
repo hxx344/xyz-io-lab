@@ -1,10 +1,16 @@
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { inflateRawSync } from 'node:zlib';
 import { book, fixed } from './reference-observe.ts';
-import type { ReferenceFill, ReferenceSample } from './reference-types.ts';
+import type { LiveBookTick, PairContext, ReferenceFill, ReferenceSample } from './reference-types.ts';
+
+export interface StartStreamOptions {
+  symbols?: readonly string[];
+  sampleIntervalMs?: number;
+  context?: () => ReadonlyMap<string, PairContext>;
+  onBook?: (tick: LiveBookTick) => void;
+}
 
 const SYMBOLS = ['NVDA', 'DRAM', 'SNDK', 'EWY', 'MU', 'SOXL', 'NBIS'];
-const COINS = new Set(SYMBOLS.flatMap(s => [`xyz:${s}`, `io:${s}`]));
 const TTL_MS = 2_000;
 type Row = Record<string, unknown>;
 const record = (v: unknown) => v && typeof v === 'object' && !Array.isArray(v) ? v as Row : null;
@@ -37,7 +43,7 @@ function depth(levels: NonNullable<ReturnType<typeof book>>['bids']) {
   return null;
 }
 
-type Leg = { at: number; received: number; bid: number; ask: number; bid1k: number; ask1k: number };
+type Leg = { at: number; received: number; bid: number; ask: number; bidSz: number; askSz: number; bid1k: number; ask1k: number };
 type Gap = { reason: string; aAt: number | null; bAt: number | null; first: number; last: number; count: number };
 
 // 每个桶含右端点，最后一桶无上限。负值单列，提前到达的时间戳不更新盘口水位。
@@ -51,17 +57,17 @@ function observe(h: ReturnType<typeof histogram>, ms: number) {
   h.bins[i]++;
 }
 
-function diagnostics(publish: (metrics: Row) => void) {
+function diagnostics(publish: (metrics: Row) => void, symbols: readonly string[], coins: ReadonlySet<string>) {
   const loop = monitorEventLoopDelay({ resolution: 20 });
   loop.enable();
   const received = new Map<string, number>();
   function counters() {
     return {
-      legs: Object.fromEntries([...COINS].map(key => [key, {
+      legs: Object.fromEntries([...coins].map(key => [key, {
         messages: 0, advances: 0, repeats: 0, reversed: 0, future: 0, invalidTime: 0,
         intervalMs: histogram(), lagMs: histogram(),
       }])),
-      pairs: Object.fromEntries(SYMBOLS.map(s => [pairKey(s), { samples: 0, gaps: {} as Record<string, number>, gapRows: {} as Record<string, number> }])),
+      pairs: Object.fromEntries(symbols.map(s => [pairKey(s), { samples: 0, gaps: {} as Record<string, number>, gapRows: {} as Record<string, number> }])),
       gaps: {} as Record<string, number>, gapRows: {} as Record<string, number>, pulseGaps: {} as Record<string, number>,
     };
   }
@@ -142,18 +148,18 @@ function unpackDiff(data: string) {
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown;
 }
 
-function reconstruct(data: unknown, books: Map<string, DepthBook>): L2Frame {
+function reconstruct(data: unknown, books: Map<string, DepthBook>, coins: ReadonlySet<string>): L2Frame {
   const packet = record(data);
   if (!packet || Object.keys(packet).length !== 1) throw Error('增量包装无效');
   if ('s' in packet) {
     const row = record(packet.s), key = row?.coin;
-    if (typeof key !== 'string' || !COINS.has(key)) throw Error('快照标的无效');
+    if (typeof key !== 'string' || !coins.has(key)) throw Error('快照标的无效');
     const value = book(row, key);
     if (!value) throw Error('快照无效');
     return { key, value, snapshot: true };
   }
   const diff = record(typeof packet.c === 'string' ? unpackDiff(packet.c) : packet.u);
-  if (!diff || typeof diff.c !== 'string' || !COINS.has(diff.c) || !id(diff.t) || !diff.t
+  if (!diff || typeof diff.c !== 'string' || !coins.has(diff.c) || !id(diff.t) || !diff.t
     || !Array.isArray(diff.l) || diff.l.length !== 2 || !Array.isArray(diff.r) || diff.r.length !== 2) {
     throw Error('增量结构异常');
   }
@@ -189,28 +195,29 @@ function compareAtSource(main: Observation, reconstructed: Observation, counts: 
 }
 
 // 只在内存保留同源核验需要的最近几幅。统计跨 15 秒桶累计，进程重启后重新计数。
-function comparisonCounters() {
-  const legs = Object.fromEntries([...COINS].map(key => [key, {
+function comparisonCounters(symbols: readonly string[], coins: ReadonlySet<string>, sampleIntervalMs: number) {
+  const legs = Object.fromEntries([...coins].map(key => [key, {
     l2Book: tally(), l2: tally(), snapshots: 0, checked: comparison(), initial: comparison(),
   }]));
-  const pairs = Object.fromEntries(SYMBOLS.map(s => [s, { l2Book: 0, l2: 0 }]));
+  const pairs = Object.fromEntries(symbols.map(s => [s, { l2Book: 0, l2: 0 }]));
   const errors = { resets: 0, invalid: 0, order: 0, future: 0, subscription: 0, transport: 0, timeout: 0, mismatch: 0, clock: 0 };
   const totals = { started: Date.now(), sessions: 0, connected: 0, plain: 0, compressed: 0, snapshots: 0 };
-  const routing = Object.fromEntries(SYMBOLS.map(s => [s, {
+  const routing = Object.fromEntries(symbols.map(s => [s, {
     l2: 0, l2Book: 0, primary: 0, blocked: 0, xyzMatches: 0, ioMatches: 0,
   }]));
   const baseline = structuredClone(pairs);
   const state = () => ({ pending: new Map<string, Observation>(), lastPair: new Map<string, number>(), times: new Map<string, number>() });
   const candidates = { l2: state(), l2Book: state() };
   const observations = { l2: new Map<string, Observation[]>(), l2Book: new Map<string, Observation[]>() };
-  // 一秒最多写一组，保留两组就足以覆盖两秒内后到的快照。它们不能用来给新连接授予资格。
+  // 按采样步长保留两秒窗口内最近写出记录，覆盖后到的快照核验。它们不能用来给新连接授予资格。
+  const keepRecorded = Math.max(2, Math.ceil(TTL_MS / sampleIntervalMs) + 1);
   const recorded = new Map<string, Observation[]>();
   function remember(key: string, at: number, now: number) {
     const row = observations.l2.get(key)?.find(x => x.value.at === at);
     if (!row) return; // 已经同源匹配过。
     row.written = now;
     const recent = recorded.get(key)?.filter(x => now - x.value.at < TTL_MS) ?? [];
-    recorded.set(key, [...recent, row].slice(-2));
+    recorded.set(key, [...recent, row].slice(-keepRecorded));
   }
   const received = { l2: new Map<string, number>(), l2Book: new Map<string, number>() };
   const distributions = {
@@ -226,7 +233,7 @@ function comparisonCounters() {
       v.times.clear();
       v.lastPair.clear();
     }
-    for (const s of SYMBOLS) {
+    for (const s of symbols) {
       const r = routing[s];
       r.primary = r.xyzMatches = r.ioMatches = 0;
       baseline[s] = { ...pairs[s] };
@@ -257,7 +264,7 @@ function comparisonCounters() {
       pending.delete(xyz); pending.delete(io);
       return;
     }
-    if (now - (lastPair.get(s) ?? -Infinity) < 1000) return;
+    if (now - (lastPair.get(s) ?? -Infinity) < sampleIntervalMs) return;
     pending.delete(xyz); pending.delete(io);
     lastPair.set(s, now);
     a.paired = b.paired = true;
@@ -313,7 +320,7 @@ function comparisonCounters() {
   // 对照也要作废采样限频留下的半边。等下一批到齐再清理会误丢新批次的第一腿。
   function expire(source: Source, now: number) {
     const { pending, times } = candidates[source];
-    for (const s of SYMBOLS) {
+    for (const s of symbols) {
       const a = times.get('xyz:' + s), b = times.get('io:' + s);
       if (!a || !b || now - Math.min(a, b) >= TTL_MS) {
         pending.delete('xyz:' + s);
@@ -331,8 +338,8 @@ type Router = {
   failed(reason: string, now: number, conflict?: Conflict): void;
 };
 
-function startComparison(clock: () => number, route: () => Router | undefined, coins: Set<string>) {
-  const stats = comparisonCounters(), books = new Map<string, DepthBook>();
+function startComparison(clock: () => number, route: () => Router | undefined, symbols: readonly string[], coins: Set<string>, sampleIntervalMs: number) {
+  const stats = comparisonCounters(symbols, coins, sampleIntervalMs), books = new Map<string, DepthBook>();
   const { errors, totals } = stats;
   let active: WebSocket | undefined, retry: NodeJS.Timeout | undefined, stopped = false;
   let wait = 3000, started = 0, last = 0, ping = 0;
@@ -364,7 +371,7 @@ function startComparison(clock: () => number, route: () => Router | undefined, c
     if (!msg || msg.channel === 'error') return null;
     if (msg.channel === 'subscriptionResponse' || msg.channel === 'pong') return;
     if (msg.channel !== 'l2') throw Error('不是增量盘口');
-    return { ...reconstruct(msg.data, books), compressed: record(msg.data)?.c !== undefined };
+    return { ...reconstruct(msg.data, books, coins), compressed: record(msg.data)?.c !== undefined };
   }
 
   function ingest(raw: unknown, now: number, mono: number) {
@@ -467,17 +474,29 @@ function startComparison(clock: () => number, route: () => Router | undefined, c
 }
 
 /** 主连接只读采集。采样、断点、成交均保留本机收到消息的时刻，重连不能复用之前的半幅盘口。 */
-export function startStream(reference: string | null, emit: (row: Row) => void, onStuck?: () => void, onMetrics?: (metrics: Row) => void, compare = false): () => void {
+export function startStream(
+  reference: string | null,
+  emit: (row: Row) => void,
+  onStuck?: () => void,
+  onMetrics?: (metrics: Row) => void,
+  compare = false,
+  options?: StartStreamOptions,
+): () => void {
   if (reference !== null && !/^0x[0-9a-fA-F]{40}$/.test(reference)) throw new Error('公开地址无效');
   const own = (v: unknown) => reference !== null && typeof v === 'string' && v.toLowerCase() === reference.toLowerCase();
-  const symbols = reference === null ? ['NVDA'] : SYMBOLS;
-  const coins = reference === null ? new Set(['xyz:NVDA','io:NVDA']) : COINS;
+  const rawSymbols = options?.symbols ?? (reference === null ? ['NVDA'] : SYMBOLS);
+  if (!rawSymbols.length || rawSymbols.length > 32 || new Set(rawSymbols).size !== rawSymbols.length
+    || !rawSymbols.every(s => /^[A-Za-z0-9._-]{1,32}$/.test(s))) throw new Error('采集标的列表无效');
+  const symbols = [...rawSymbols];
+  const coins = new Set(symbols.flatMap(s => [`xyz:${s}`, `io:${s}`]));
+  const sampleIntervalMs = options?.sampleIntervalMs ?? 1_000;
+  if (!Number.isSafeInteger(sampleIntervalMs) || sampleIntervalMs < 50 || sampleIntervalMs > 60_000) throw new Error('采样周期无效');
   const seen = new Set<string>();
   const lastSample = new Map<string, number>(), lastGap = new Map<string, Gap>(), newest = new Map<string, number>();
-  const pending = new Map<string, Leg>();
+  const pending = new Map<string, Leg>(), latestLeg = new Map<string, Leg>();
   const routed = new Map<string, number>();
   let router: Router | undefined, trial: ReturnType<typeof startComparison> | undefined;
-  const metrics = onMetrics && diagnostics(row => onMetrics(trial ? { ...row, comparison: trial.view() } : row));
+  const metrics = onMetrics && diagnostics(row => onMetrics(trial ? { ...row, comparison: trial.view() } : row), symbols, coins);
   let latest = Date.now();
   let stopped = false, retryMs = 1_000, active: WebSocket | null = null;
   let pulse: NodeJS.Timeout | undefined, retry: NodeJS.Timeout | undefined;
@@ -509,7 +528,12 @@ export function startStream(reference: string | null, emit: (row: Row) => void, 
     if (s) {
       pending.delete('xyz:' + s);
       pending.delete('io:' + s);
-    } else pending.clear();
+      latestLeg.delete('xyz:' + s);
+      latestLeg.delete('io:' + s);
+    } else {
+      pending.clear();
+      latestLeg.clear();
+    }
     const run = lastGap.get(s);
     const repeated = reason === 'stale' || reason === 'missingLeg';
     if (run?.reason === reason && (repeated ? run.aAt === aAt && run.bAt === bAt : now - run.last < 1_000)) {
@@ -536,7 +560,7 @@ export function startStream(reference: string | null, emit: (row: Row) => void, 
       flushAll(latest);
       const previous = new Map(pending);
       gap('', 'clock_rollback', now);
-      for (const s of SYMBOLS) {
+      for (const s of symbols) {
         const a = previous.get('xyz:' + s), b = previous.get('io:' + s);
         if ((a && a.received > now) || (b && b.received > now)) gap(s, 'future', now, a?.at ?? null, b?.at ?? null);
       }
@@ -562,6 +586,7 @@ export function startStream(reference: string | null, emit: (row: Row) => void, 
     const now = clock();
     flushAll(now);
     pending.clear();
+    latestLeg.clear();
     metrics?.resetIntervals();
     trial?.reset();
     emit({ kind: 'disconnect', observedAt: now, reason });
@@ -663,21 +688,49 @@ export function startStream(reference: string | null, emit: (row: Row) => void, 
       const bid1k = depth(snapshot.bids), ask1k = depth(snapshot.asks);
       if (!bid1k || !ask1k) return reject('depth');
       flush(symbol, now);
-      pending.set(key, { at, received: now, bid: Number(snapshot.bids[0].price) / 1e8, ask: Number(snapshot.asks[0].price) / 1e8, bid1k, ask1k });
+      const leg: Leg = {
+        at, received: now,
+        bid: Number(snapshot.bids[0].price) / 1e8,
+        ask: Number(snapshot.asks[0].price) / 1e8,
+        bidSz: Number(snapshot.bids[0].size) / 1e8,
+        askSz: Number(snapshot.asks[0].size) / 1e8,
+        bid1k, ask1k,
+      };
+      pending.set(key, leg);
+      latestLeg.set(key, leg);
+      const rawCtx = options?.context?.().get(symbol) ?? null;
+      const ctx = rawCtx && rawCtx.at <= now && now - rawCtx.at <= 300_000 ? rawCtx : null;
+      if (options?.onBook) {
+        const la = latestLeg.get(xyz), lb = latestLeg.get(io);
+        if (la && lb
+          && Math.max(la.at, lb.at, la.received, lb.received) <= now
+          && now - Math.min(la.at, lb.at) < TTL_MS
+          && Math.abs(la.at - lb.at) <= 1_000) {
+          options.onBook({
+            symbol, observedAt: now,
+            aAt: la.at, bAt: lb.at, aReceivedAt: la.received, bReceivedAt: lb.received,
+            aBid0: la.bid, aAsk0: la.ask, aBid0Sz: la.bidSz, aAsk0Sz: la.askSz, aBid1k: la.bid1k, aAsk1k: la.ask1k,
+            bBid0: lb.bid, bAsk0: lb.ask, bBid0Sz: lb.bidSz, bAsk0Sz: lb.askSz, bBid1k: lb.bid1k, bAsk1k: lb.ask1k,
+            book: source, context: ctx,
+          });
+        }
+      }
       const a = pending.get(xyz), b = pending.get(io);
       if (!a || !b) return;
       // 本地时钟可能在两条消息之间回拨，合帧时重新核对较早收到的一腿。
       if (Math.max(a.at, b.at, a.received, b.received) > now) return reject('future');
       if (now - Math.min(a.at, b.at) >= TTL_MS) return reject('stale');
       if (Math.abs(a.at - b.at) > 1_000) return reject('skew');
-      if (now - (lastSample.get(symbol) ?? -Infinity) < 1_000) return;
+      if (now - (lastSample.get(symbol) ?? -Infinity) < sampleIntervalMs) return;
       lastSample.set(symbol, now);
       pending.delete(xyz);
       pending.delete(io);
       const sample: ReferenceSample = {
         symbol: pairKey(symbol), ratio: 1, t: now, receivedAt: now, decisionAt: now,
-        aAt: a.at, aDepthAt: a.at, aIndex: null, aBid0: a.bid, aAsk0: a.ask, aBid1k: a.bid1k, aAsk1k: a.ask1k,
-        bAt: b.at, bDepthAt: b.at, bIndex: null, bBid0: b.bid, bAsk0: b.ask, bBid1k: b.bid1k, bAsk1k: b.ask1k,
+        aAt: a.at, aDepthAt: a.at, aIndex: ctx?.aOracle ?? null, aBid0: a.bid, aAsk0: a.ask, aBid1k: a.bid1k, aAsk1k: a.ask1k,
+        bAt: b.at, bDepthAt: b.at, bIndex: ctx?.bOracle ?? null, bBid0: b.bid, bAsk0: b.ask, bBid1k: b.bid1k, bAsk1k: b.ask1k,
+        ...(options ? { aBid0Sz: a.bidSz, aAsk0Sz: a.askSz, bBid0Sz: b.bidSz, bAsk0Sz: b.askSz } : {}),
+        ...(ctx ? { aMark: ctx.aMark, bMark: ctx.bMark, aFund: ctx.aFund, bFund: ctx.bFund, ctxAt: ctx.at } : {}),
       };
       flush('', now);
       metrics?.sample(sample.symbol);
@@ -775,7 +828,7 @@ export function startStream(reference: string | null, emit: (row: Row) => void, 
   }
 
   connect();
-  if (compare && (metrics || reference === null)) trial = startComparison(clock, () => router, coins);
+  if (compare && (metrics || reference === null)) trial = startComparison(clock, () => router, symbols, coins, sampleIntervalMs);
   const period = setInterval(() => {
     const now = clock();
     flushAll(now, true);

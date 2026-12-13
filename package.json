@@ -15,7 +15,8 @@
     "status": "node --use-env-proxy tools/lab-status.ts",
     "sync": "node tools/lab-sync.ts",
     "report": "node --use-env-proxy tools/lab-report.ts",
-    "rounds": "node tools/lab-rounds.ts"
+    "rounds": "node tools/lab-rounds.ts",
+    "sim": "node tools/lab-strategy-replay.ts"
   },
   "devDependencies": {
     "@types/node": "24.12.0",
