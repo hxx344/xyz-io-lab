@@ -1057,9 +1057,11 @@ function createLinuxSwitchOps(params: {
     stopService: () => runCmd('/usr/bin/systemctl', ['stop', unit], 35_000).ok,
     verifyStopped: () => {
       const act = runCmd('/usr/bin/systemctl', ['show', '-p', 'ActiveState', '--value', unit], 3000).stdout.trim();
+      const sub = runCmd('/usr/bin/systemctl', ['show', '-p', 'SubState', '--value', unit], 3000).stdout.trim();
       const mpid = runCmd('/usr/bin/systemctl', ['show', '-p', 'MainPID', '--value', unit], 3000).stdout.trim();
       const cpid = runCmd('/usr/bin/systemctl', ['show', '-p', 'ControlPID', '--value', unit], 3000).stdout.trim();
-      if (act !== 'inactive' || mpid !== '0' || cpid !== '0') return false;
+      const stoppedState = (act === 'inactive' && sub === 'dead') || (act === 'failed' && sub === 'failed');
+      if (!stoppedState || mpid !== '0' || cpid !== '0') return false;
       const pg = runCmd('/usr/bin/pgrep', ['-u', 'xyz-io-ladder'], 3000);
       return pg.status === 1;
     },
