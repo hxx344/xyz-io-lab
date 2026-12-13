@@ -1,11 +1,10 @@
-## XYZ–IO Lab r20
+## XYZ–IO Lab r21
 
-`carry-v2` 独立实盘执行器 `nvda-ladder.sh` 抗抖动、自愈与运维恢复升级（采集端与只读看板 `src/` 全部 9 个文件严格保持不变）：
+`carry-v3.5` 策略全面升级（回放 / 24/7 影子 / 独立执行器三端同源）与独立实盘执行器 `nvda-ladder.sh` 12 项底层加固（严格维持 `18744/v1/progress` 零改动与 `18745/v1/ladder` `policy = 'carry-v2'` 白名单兼容）：
 
-- **核账冷却与冲突分级**：`live/reconcile.ts` 区分硬冲突（`hardConflict`）与瞬时缺数/索引延迟（`pos.unavailable`、`orderStatus === null/unknownOid`）；`ladder/engine.ts` 为 `reconcile()`（`1s/2s/4s/8s`）与 `verify()`（`1s/2s/4s/8s/15s`）增加退避冷却并门控重入，瞬时缺数不再打满锁死 `stop = 'uncertain'`；
-- **`uncertain` 自动自愈**：后续 `reconcile()` 在 100% 证明订单终态闭环、双腿归零、整点资金费与损益核账完成、无 `intent.halt`/冲突且净现金高于 `-1 USDC` 停开线时，自动清除 `stop = null` 并原子落盘与截断 WAL；永久保留 `'partial'`、`'loss'` 与无活跃轮次 WAL 损坏状态；
-- **瞬时错报阻断与时钟回拨容错**：将 `INFO_UNAVAILABLE` / `POSITION_UNAVAILABLE` / `OLD_POSITION` 映射为 `'network'`、将 `reconcile()`/`ensureCaches()` 的 `NOT_FLAT` / `RECENT_ACTIVITY` 映射为 `'external'` 并保留 45s 内有效快照；`guard()` 区分 `GUARD_TIMEOUT`（前 4 次映射 `'checking'` 阻断下单并退避复试）与真实 `OLD_WRITER`；`<= 10s` 轻微时钟回拨优雅等待不抹空账本，且回拨期间隐藏未来 `checkedAt`/`lastAt` 以兼容 `publicExecution`；
-- **旧 DEX 卸载兼容与进程内恢复**：`guard()` 与 `deploy/ladder.sh` 支持旧 `trading-platform-dex.service` 处于 `loaded | not-found | masked`（配合 `getent` + `pgrep` 杜绝孤儿进程）；`startManagedStream` 在 WS 关闭握手超时 `onStuck` 时隔离旧流并在进程内重建 `startStream`；`createSignerSupervisor` 对存活子进程连续 3 次内 `SIGN_TIMEOUT` 不误杀重建；`actRescue()` 仅在确认发单后扣减 `rescues` 且 `STALE_BOOK` 走独立退避；`systemd` 限频调整为 `StartLimitIntervalSec=300` / `StartLimitBurst=10`；
-- **脱敏日志、阻塞期遥测与官方诊断/恢复命令**：新增 60s 去重 `codeOf(err)` 业务日志（零 `0x`/凭据泄漏）；`step()` 入口在阻塞/停新/冷却期间持续刷新视图 `sourceAt`；`deploy/ladder.sh` 与 `ladder/run.ts` 新增只读 `--diagnose` 与受控 `--recover-uncertain` / `--clear-uncertain`，并新增 `r19` 基线校验哈希支持 `r11`/`r13–r17`/`r18`/`r19` 原位升级与失败回滚。
+- **`carry-v3.5` 核心策略与风控升级（`src/reference-replay.ts` 唯一真相源）**：连续时间无偏因果估计器半衰期收紧至 `60 min`（预热 30 同步样本 / 3 分钟、`syncSkewMs = 750 ms` 异步帧跳过不清确认）；新增纯因果微结构准入（`baB <= 6 bp`、`baRt <= 10 bp`、`spreadSpike <= 2×`、双腿 `slip1k <= 4.5 bp`、`walk <= 2.0 bp`、双腿顶档 `0.42 × min(xyzBboUsd, ioBboUsd)`）；开仓强制 `2` 帧且 `>= 500 ms` 推进确认（废除单帧快确认，重复同源帧不计数）；高纯现金止盈目标 `4.8 bp`（废除 8h 虚账与 `holding_for_funding`，保留负套息末 `15 min` 提前让利与整点前 `6 min` 静默保护）；新增确认制 MTM 硬止损（`-15 bp`，3 帧/`2000 ms` + 5m 同向冷却）与库存老化退场（正套息 `8 h` / 负中性 `4 h`，2 帧/`250 ms`）；单标最多 3 层、`2×` 跨所单标 `30%`/全组合 `90%` 保证金；`/v1/shadow` 与 `shadow-v1.json` 标注 `algoVersion = 'carry-v3.5'` 并自动隔离旧版影子快照。
+- **`Fix-02` 动态 IOC 限价带宽与成交后逆向滑点熔断**：统一由 `carryV2DynamicLimitBps()` 输出常规 `11–18 bp`、紧急态（`liqguard`/`mtm_stop`/`time_stop`）`20 bp` 限价带宽，消除底层平行跳价引发的单腿中止；成交后仅对常规干净双腿成交计算净逆向价差滑点（平行跳价正负抵消为 `0 bp`），单笔 `> 10 bp` 或滚动 3 笔均值 `> 6 bp` 触发三级熔断（`30s / 120s / 300s`，映射既有 `'circuit'`），`recordCleanFill()` 仅重置阶梯不清空滑窗。
+- **12 项实盘执行器与核账底座加固（`Fix-01` 及 `Fix-03~Fix-12`）**：成交后以实盘 VWAP 精确回填 `layersMeta` 与 `firstFillTime`，买腿单独校验 12 USDC 名义上限并为卖腿价格改善预留 `+5%` 周期宽容；单次 `step()` 内 0ms 非递归净差额即时追平（Branch A/B 保住已对冲底层 + 5 级滑点退避含 `fromEntryFill` 兜底 + `resolvedPartialSeqs` 防重入）；`unknownOid` 6 条件零成交证明与 `terminalOrders` 终态缓存；`userFillsByTime`/`userFunding` 边界重叠翻页去重与 `settleDetailed` 逐整点精准归层资费；`ensureCaches` 超时作废旧帧、`backgroundTick` 锁外 `structuredClone` 核账不阻塞平仓；`growthMode` fail-closed、`strictIsolated` 识别、可参数化 `cashStopUsd` / `periodCash` 与 MTM 软/硬止损，以及重启版本门控冷预热（旧 `carry-v2` 240m 状态自动冷预热 3m 且停新零写盘）。
+- **无损升级与回退基线**：`deploy/ladder.sh` 补齐现网 `r20` 校验哈希并新增 `r20 -> r21` 升级/回滚测试夹具，支持从 `r11`、`r13–r17`、`r18`、`r19`、`r20` 原位无缝升级与失败自动回滚（Phase 1 维持单标 `NVDA $12×3` 小资金验证与 `/v1/shadow` 全 11 标 24/7 观察）。
 
-[抗抖动、自愈与诊断恢复说明](https://github.com/hxx344/xyz-io-lab/blob/r20/docs/ladder-resilience.md)
+[carry-v3.5 升级说明与回滚方案](https://github.com/hxx344/xyz-io-lab/blob/r21/docs/carry-v2.md) · [r21 R3 独立审查记录](https://github.com/hxx344/xyz-io-lab/blob/r21/docs/reviews/2026-12-14-carry-v35-hardening.md)
