@@ -5,7 +5,7 @@ for path in /var/lib/lab-ci /var/lib/xyz-io-ladder /etc/xyz-io-ladder /etc/syste
   [[ ! -e $path && ! -L $path ]]
 done
 sudo useradd --system --no-create-home trading-platform-dex
-printf '[Service]\nUser=trading-platform-dex\nExecStart=/usr/bin/sleep 300\n' | sudo tee /etc/systemd/system/trading-platform-dex.service >/dev/null
+printf '[Service]\nUser=trading-platform-dex\nExecStart=/usr/bin/sleep 300\n' | sudo tee /run/systemd/system/trading-platform-dex.service >/dev/null
 sudo systemctl daemon-reload
 lab=/var/lib/lab-ci/xyz-io-lab
 sudo install -d -m 755 /var/lib/lab-ci "$lab"
@@ -40,8 +40,10 @@ if sudo bash dist/interrupted.sh --activate-nvda-12x3 >/dev/null; then exit 1; e
 keyhash=$(sudo sha256sum /etc/xyz-io-ladder/agent)
 # 验证旧 DEX 单元处于 masked 时仍可完成首次安装与接管
 sudo systemctl mask trading-platform-dex.service
+[[ $(systemctl show -p LoadState --value trading-platform-dex.service) == masked ]]
 install_ladder
 sudo systemctl unmask trading-platform-dex.service
+[[ $(systemctl show -p LoadState --value trading-platform-dex.service) == loaded ]]
 [[ $(sudo sha256sum /etc/xyz-io-ladder/agent) == "$keyhash" ]]
 pid=$(systemctl show -p MainPID --value "$unit")
 [[ $pid != 0 ]]
