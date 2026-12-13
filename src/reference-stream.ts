@@ -468,6 +468,7 @@ function startComparison(clock: () => number, route: () => Router | undefined, s
       stopped = true;
       clearTimeout(retry);
       clearInterval(timer);
+      clearInterval(expiry);
       invalidate('transport');
     },
   };
@@ -838,6 +839,7 @@ export function startStream(
     if (stopped) return;
     stopped = true;
     clearTimeout(retry);
+    clearInterval(pulse);
     clearInterval(period);
     trial?.close();
     metrics?.close();

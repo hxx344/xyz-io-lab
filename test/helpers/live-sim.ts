@@ -22,13 +22,15 @@ type Change = {
 };
 type Outcome = 'both' | 'miss' | 'one' | 'partial' | 'resting' | 'double' | 'rejectExit';
 
-export function simulator(t: TestContext) {
+const REAL_DATE_NOW = Date.now;
+
+export function simulator(t: TestContext, opts?: { realClock?: boolean }) {
   // 固定模拟窗口在同一非结算小时，避免 CI 在整点前后偶发受真实时间影响。
-  const now = Date.now;
-  if (now() % 3_600_000 < 10_000 || now() % 3_600_000 >= 3_420_000) {
-    const origin = now();
-    Date.now = () => 1_800_000_900_000 + now() - origin;
-    t.after(() => { Date.now = now; });
+  const cur = Date.now();
+  if (!opts?.realClock && (cur % 3_600_000 < 10_000 || cur % 3_600_000 >= 3_420_000)) {
+    const origin = REAL_DATE_NOW();
+    Date.now = () => 1_800_000_900_000 + REAL_DATE_NOW() - origin;
+    t.after(() => { Date.now = REAL_DATE_NOW; });
   }
   const dir = mkdtempSync(join(tmpdir(), 'xyz-one-sim-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

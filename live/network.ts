@@ -40,9 +40,11 @@ export function requestBudget(clock: () => number = () => performance.now()) {
 export function client(trace: Trace) {
   const budget = requestBudget();
   const agent = new Agent({ keepAlive: true, maxSockets: 12, maxFreeSockets: 10, scheduling: 'lifo' });
+  const readAbort = new AbortController();
   function post(body: object, seq?: number, received?: (s: BookStamp) => void) {
     const wire = Buffer.from(JSON.stringify(body));
     const writing = seq !== undefined;
+    if (!writing && readAbort.signal.aborted) return Promise.reject(Error('INFO_UNAVAILABLE'));
     const type = writing ? 'exchange' : String(record(body).type);
     budget.add(type);
     const note = (name: Parameters<Trace['mark']>[0]) => { if (writing) trace.mark(name, seq); };
@@ -51,9 +53,12 @@ export function client(trace: Trace) {
       const limit = writing ? 128 * 1024 : 6 * 1024 * 1024;
       const timeout = writing ? 2400 : received ? 850 :
         type === 'clearinghouseState' || type === 'frontendOpenOrders' ? 1300 : 4000;
+      const signal = writing
+        ? AbortSignal.timeout(timeout)
+        : AbortSignal.any([readAbort.signal, AbortSignal.timeout(timeout)]);
       const req = request({
         hostname: 'api.hyperliquid.xyz', protocol: 'https:', port: 443, method: 'POST',
-        path: writing ? '/exchange' : '/info', agent, signal: AbortSignal.timeout(timeout),
+        path: writing ? '/exchange' : '/info', agent, signal,
         headers: { accept: 'application/json', 'content-type': 'application/json', 'content-length': wire.length },
       }, res => {
         note('headers');
@@ -103,7 +108,8 @@ export function client(trace: Trace) {
       check(stamp, 'MISSING_RECEIPT');
       return { data: top(body, dex, stamp.at), stamp, http: true };
     },
-    close: () => agent.destroy() };
+    abortReads: () => readAbort.abort(),
+    close: () => { readAbort.abort(); agent.destroy(); } };
 }
 
 export function streamState(user: string, trace: Trace) {

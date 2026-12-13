@@ -36,6 +36,7 @@ export type SignerClient = {
   alive: () => boolean;
   pid: () => number | undefined;
   close: () => void;
+  closed?: Promise<void>;
 };
 
 export function startSignerClient(
@@ -43,12 +44,19 @@ export function startSignerClient(
   agent: string,
   env: NodeJS.ProcessEnv = process.env,
   onExit?: () => void,
+  signal?: AbortSignal,
+  onTrack?: (closed: Promise<void>) => void,
 ): Promise<SignerClient> {
+  if (signal?.aborted) return Promise.reject(Error('SIGNER_CLOSED'));
   return new Promise((resolve, reject) => {
     const child: ChildProcess = spawn(process.execPath, [signerPath, '--serve'], {
       stdio: ['pipe', 'pipe', 'ignore'], env, windowsHide: true,
     });
     let ready = false, dead = false, closedByCaller = false, buf = '', nextId = 1;
+    let killTimer: NodeJS.Timeout | undefined;
+    let resolveClosed!: () => void;
+    const closedPromise = new Promise<void>(r => { resolveClosed = r; });
+    onTrack?.(closedPromise);
     const pending = new Map<number, { ok: (v: object) => void; fail: (e: Error) => void; timer: NodeJS.Timeout }>();
     const failAll = (code: string, notifyExit = false) => {
       const wasDead = dead;
@@ -58,16 +66,46 @@ export function startSignerClient(
       if (!ready) reject(Error(code));
       else if (notifyExit && !wasDead && !closedByCaller) onExit?.();
     };
-    const startTimer = setTimeout(() => { child.kill(); failAll('SIGNER_TIMEOUT'); }, 8000);
-    // 挂接 stdin 错误监听，避免子进程瞬时退出导致未捕获 EPIPE 崩溃主进程。
+    const terminateChild = () => {
+      clearTimeout(startTimer);
+      try { child.stdin?.end(); } catch {}
+      try { child.stdin?.destroy(); } catch {}
+      try { child.stdout?.destroy(); } catch {}
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGTERM'); } catch {}
+        if (!killTimer) {
+          killTimer = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) {
+              try { child.kill('SIGKILL'); } catch {}
+            }
+          }, 500);
+          killTimer.unref();
+        }
+      }
+    };
+    const onAbort = () => {
+      closedByCaller = true;
+      terminateChild();
+      failAll('SIGNER_CLOSED');
+    };
+    const cleanupProcess = () => {
+      clearTimeout(startTimer);
+      clearTimeout(killTimer);
+      killTimer = undefined;
+      signal?.removeEventListener('abort', onAbort);
+      resolveClosed();
+    };
+    const startTimer = setTimeout(() => { terminateChild(); failAll('SIGNER_TIMEOUT'); }, 8000);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    // 挂接 stdin/stdout 错误监听，避免子进程瞬时退出或关闭管道导致未捕获 EPIPE 崩溃主进程。
     child.stdin!.on('error', () => { clearTimeout(startTimer); failAll('SIGNER_WRITE', true); });
-    child.once('error', () => { clearTimeout(startTimer); failAll('SIGNER_FAILED', true); });
-    child.once('exit', () => { clearTimeout(startTimer); failAll('SIGNER_EXITED', true); });
+    child.stdout!.on('error', () => {});
+    child.once('error', () => { cleanupProcess(); failAll('SIGNER_FAILED', true); });
+    child.once('exit', () => { cleanupProcess(); failAll('SIGNER_EXITED', true); });
     child.stdout!.setEncoding('utf8');
     child.stdout!.on('data', (chunk: string) => {
       if (buf.length + chunk.length > MAX_IPC_BUFFER_BYTES) {
-        clearTimeout(startTimer);
-        child.kill();
+        terminateChild();
         failAll('SIGNER_PROTOCOL', true);
         return;
       }
@@ -79,16 +117,22 @@ export function startSignerClient(
         buf = buf.slice(nl + 1);
         if (!line) continue;
         let msg: Record<string, unknown>;
-        try { msg = JSON.parse(line); } catch { child.kill(); failAll('SIGNER_PROTOCOL', true); return; }
+        try { msg = JSON.parse(line); } catch { terminateChild(); failAll('SIGNER_PROTOCOL', true); return; }
         if (!ready) {
           clearTimeout(startTimer);
+          if (closedByCaller || signal?.aborted) {
+            terminateChild();
+            failAll('SIGNER_CLOSED');
+            return;
+          }
           if (msg.ready === true && msg.agent === agent) {
             ready = true;
             resolve({
-              alive: () => !dead && child.exitCode === null,
+              alive: () => !dead && child.exitCode === null && child.signalCode === null,
               pid: () => child.pid,
+              closed: closedPromise,
               sign(group: Group) {
-                if (dead || child.exitCode !== null) return Promise.reject(Error('SIGNER_DEAD'));
+                if (dead || child.exitCode !== null || child.signalCode !== null) return Promise.reject(Error('SIGNER_DEAD'));
                 const id = nextId++;
                 return new Promise<object>((ok, fail) => {
                   const timer = setTimeout(() => { pending.delete(id); fail(Error('SIGN_TIMEOUT')); }, 1500);
@@ -106,14 +150,14 @@ export function startSignerClient(
               close() {
                 closedByCaller = true;
                 dead = true;
+                signal?.removeEventListener('abort', onAbort);
                 for (const [, p] of pending) { clearTimeout(p.timer); p.fail(Error('SIGNER_CLOSED')); }
                 pending.clear();
-                try { child.stdin?.end(); } catch {}
-                try { child.kill(); } catch {}
+                terminateChild();
               },
             });
           } else {
-            child.kill();
+            terminateChild();
             failAll('SIGNER_AGENT_MISMATCH');
           }
           continue;
@@ -147,7 +191,15 @@ export async function createSignerSupervisor(
   const maxRestarts = opts.maxRestarts ?? 3;
   const windowMs = opts.windowMs ?? 60_000;
   const backoffMs = opts.backoffMs ?? [50, 200, 500];
-  const spawnOne = opts.spawnClient ?? ((onExit: () => void) => startSignerClient(signerPath, agent, opts.env ?? process.env, onExit));
+  const closeController = new AbortController();
+  const trackedClosed = new Set<Promise<void>>();
+  const trackClosed = (p?: Promise<void>) => {
+    if (!p) return;
+    trackedClosed.add(p);
+    void p.finally(() => { trackedClosed.delete(p); });
+  };
+  const spawnOne = opts.spawnClient ?? ((onExit: () => void) =>
+    startSignerClient(signerPath, agent, opts.env ?? process.env, onExit, closeController.signal, trackClosed));
 
   let closed = false;
   let fatal = false;
@@ -161,6 +213,7 @@ export async function createSignerSupervisor(
   };
 
   let current: SignerClient = await spawnOne(handleUnexpectedExit);
+  trackClosed(current.closed);
 
   async function respawn(): Promise<SignerClient> {
     if (closed) throw Error('SIGNER_CLOSED');
@@ -177,17 +230,28 @@ export async function createSignerSupervisor(
       const delay = backoffMs[Math.min(restartTimes.length, backoffMs.length - 1)] ?? 200;
       restartTimes.push(now);
       try { current.close(); } catch {}
-      if (delay > 0) await pause(delay);
+      if (delay > 0) {
+        try { await pause(delay, undefined, { signal: closeController.signal }); }
+        catch { throw Error('SIGNER_CLOSED'); }
+      }
       if (closed) throw Error('SIGNER_CLOSED');
+      let next: SignerClient;
       try {
-        current = await spawnOne(handleUnexpectedExit);
-        restarts++;
-        return current;
+        next = await spawnOne(handleUnexpectedExit);
       } catch {
+        if (closed) throw Error('SIGNER_CLOSED');
         fatal = true;
         opts.onFatal?.();
         throw Error('SIGNER_FATAL');
       }
+      trackClosed(next.closed);
+      if (closed) {
+        try { next.close(); } catch {}
+        throw Error('SIGNER_CLOSED');
+      }
+      current = next;
+      restarts++;
+      return current;
     })();
     try { return await respawning; }
     finally { respawning = null; }
@@ -216,14 +280,22 @@ export async function createSignerSupervisor(
       }
     },
     close() {
+      if (closed) return;
       closed = true;
+      closeController.abort();
       try { current.close(); } catch {}
+    },
+    async waitClosed(): Promise<void> {
+      if (respawning) await respawning.catch(() => {});
+      if (trackedClosed.size) await Promise.allSettled([...trackedClosed]);
     },
   };
 }
 
 function serve(key: string, address: string) {
   warmupJit();
+  process.once('SIGTERM', () => process.exit(0));
+  process.once('SIGINT', () => process.exit(0));
   process.stdout.on('error', () => process.exit(1));
   process.stdout.write(JSON.stringify({ ready: true, agent: address }) + '\n');
   let buf = '';
@@ -250,6 +322,8 @@ function serve(key: string, address: string) {
     }
   });
   process.stdin.on('end', () => process.exit(0));
+  process.stdin.on('close', () => process.exit(0));
+  process.stdin.on('error', () => process.exit(0));
 }
 
 function main() {

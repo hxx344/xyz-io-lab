@@ -162,6 +162,7 @@ export function engine(s: State, api: Driver) {
 
   let bgTimer: NodeJS.Timeout | null = null;
   let bgRunning = false;
+  let stopped = false;
 
   function uncertain(g: Group) {
     return !g.ack || g.ack.length !== g.orders.length || g.ack.some(a => a.state === 'unknown' || a.state === 'resting');
@@ -435,12 +436,13 @@ export function engine(s: State, api: Driver) {
   // 持仓态核账严格获取 busy 互斥锁，致命异常经 triggerFatal 上报绝不静默吞掉。
   async function backgroundTick() {
     if (fatalError) throw fatalError;
-    if (busy || pending) return;
+    if (stopped || busy || pending) return;
     const startEpoch = fgEpoch;
     const startNonce = s.nonce;
     paused = api.pause();
     await verify();
     await runGuard();
+    if (stopped || busy || pending) return;
     const now = Date.now();
     if (!paused && !s.stop && !walPreopened) {
       api.preopenWal?.();
@@ -468,7 +470,7 @@ export function engine(s: State, api: Driver) {
 
     // 刷新账户快照（保持 checked/snapshotAt 在 15s 热路径容忍窗内，并允许 external 偶发误报自愈）。
     if (fatalError) throw fatalError;
-    if (busy || pending) return;
+    if (stopped || busy || pending) return;
     if (external || !checked || Date.now() - checked >= ACCOUNT_REFRESH_MS) {
       if (!s.cycle) {
         // 空仓只读刷新：绝不清空现有 checked/totals，返回后严格核验零并发状态变动、fgEpoch 与唯一写者守卫有效再提交。
@@ -477,14 +479,14 @@ export function engine(s: State, api: Driver) {
           flat = await positions(t.info, user, Date.now, true, false, symbol);
         } catch (err) {
           if (err instanceof Error && err.message === 'NOT_FLAT' &&
-              !fatalError && !busy && !pending && !s.cycle && s.nonce === startNonce && fgEpoch === startEpoch) {
+              !stopped && !fatalError && !busy && !pending && !s.cycle && s.nonce === startNonce && fgEpoch === startEpoch) {
             external = true;
             reason = 'external';
           }
           return;
         }
         const commitNow = Date.now();
-        if (!fatalError && !busy && !pending && !s.cycle && s.nonce === startNonce &&
+        if (!stopped && !fatalError && !busy && !pending && !s.cycle && s.nonce === startNonce &&
             fgEpoch === startEpoch && guardOk && expiry > commitNow + 120_000) {
           if (quietState.outcome === 'recent') external = true;
           else if (quietState.outcome === 'ok' || paused || commitNow - s.nonce <= 5000) external = false;
@@ -498,10 +500,10 @@ export function engine(s: State, api: Driver) {
         }
       } else {
         // 持仓态必须先同步获取 busy 互斥锁，杜绝与 step()/housekeep() 并发重入 reconcile()。
-        if (busy || pending) return;
+        if (stopped || busy || pending) return;
         busy = true;
         try {
-          if (!pending && s.cycle) await reconcile();
+          if (!stopped && !pending && s.cycle) await reconcile();
         } catch (err) {
           const code = err instanceof Error ? err.message : '';
           if (code === 'JOURNAL_FAILED' || code === 'SIGNER_FATAL') {
@@ -512,7 +514,7 @@ export function engine(s: State, api: Driver) {
           busy = false;
         }
       }
-    } else if (quietState.outcome === 'recent' && !fatalError && !busy && !pending && !s.cycle &&
+    } else if (quietState.outcome === 'recent' && !stopped && !fatalError && !busy && !pending && !s.cycle &&
         s.nonce === startNonce && fgEpoch === startEpoch && guardOk) {
       external = true;
       reason = 'external';
@@ -608,7 +610,7 @@ export function engine(s: State, api: Driver) {
     const tSign = performance.now();
 
     const now = Date.now();
-    const stillFresh = now >= nonce && now - nonce < 1000 &&
+    const stillFresh = !stopped && now >= nonce && now - nonce < 1000 &&
       checked > 0 && now - checked <= ACCOUNT_STALE_MS &&
       expiry > now + 60_000 &&
       snapshotAt > 0 && now - snapshotAt <= ACCOUNT_STALE_MS && snapshotAt <= now + 500 &&
@@ -728,7 +730,7 @@ export function engine(s: State, api: Driver) {
     if (uncertain(g)) s.stop ??= 'uncertain';
     save();
     await reconcile();
-    if (!paused && !s.stop) void refreshFunds(true).catch(() => {});
+    if (!stopped && !paused && !s.stop) void refreshFunds(true).catch(() => {});
   }
 
   async function actRescue() {
@@ -769,7 +771,7 @@ export function engine(s: State, api: Driver) {
 
   async function housekeep() {
     if (fatalError) throw fatalError;
-    if (busy) return;
+    if (stopped || busy) return;
     busy = true;
     try {
       paused = api.pause();
@@ -787,7 +789,7 @@ export function engine(s: State, api: Driver) {
         if (proof && !proof.flat && s.cycle.rescues < 3) await actRescue();
         return;
       }
-      if (!paused && !s.stop) {
+      if (!stopped && !paused && !s.stop) {
         if (!walPreopened) { api.preopenWal?.(); walPreopened = true; }
         if (!cachedMarkets || now - marketsAt >= MARKETS_REFRESH_MS) void refreshMarkets().catch(() => {});
         if (!cachedFunds || now - fundsAt >= ACCOUNT_REFRESH_MS) void refreshFunds().catch(() => {});
@@ -810,7 +812,7 @@ export function engine(s: State, api: Driver) {
 
   async function step(rawTick: LiveBookTick) {
     if (fatalError) throw fatalError;
-    if (busy) return;
+    if (stopped || busy) return;
     busy = true;
     let entry = false;
     const submittedBefore = counts.submitted;
@@ -1057,5 +1059,10 @@ export function engine(s: State, api: Driver) {
     };
   }
 
-  return { step, housekeep, refresh, backgroundTick, view, onGap, metrics, estimator, stop: stopBackground };
+  function stop() {
+    stopped = true;
+    stopBackground();
+  }
+
+  return { step, housekeep, refresh, backgroundTick, view, onGap, metrics, estimator, stop };
 }

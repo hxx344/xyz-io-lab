@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { connect as tcpConnect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -22,6 +25,9 @@ import {
 } from '../ladder/strategy.ts';
 import { ladderPackage } from '../tools/ladder-package.ts';
 import { simulator } from './helpers/live-sim.ts';
+
+// 模块加载时唯一一次捕获真实系统时钟，避免 simulator(t)/setup(t) 交错或重复调用时 t.after FIFO 顺序泄漏虚拟时钟。
+const REAL_DATE_NOW = Date.now;
 
 test('三档按同品种过去的样本估计，当前尖峰、重发、断线及已撤回的深度不参与', () => {
   const bank = rollingBands(['NVDA', 'MU']);
@@ -122,12 +128,11 @@ function makeBookTick(now: number, basisBp: number, extra: {
 }
 
 function setup(t: TestContext, opts: { config?: Partial<CarryV2Config>; startTime?: number } = {}) {
-  const sim = simulator(t), { key, transport } = sim.args();
-  const clock = Date.now;
   // 固定在一个整点后 15 分钟（minsToSettle = 45 min，常规非结算窗），除非用例显式调整。
   let now = opts.startTime ?? (1_800_000_000_000 + 15 * 60_000);
   Date.now = () => now;
-  t.after(() => { Date.now = clock; });
+  t.after(() => { Date.now = REAL_DATE_NOW; });
+  const sim = simulator(t, { realClock: true }), { key, transport } = sim.args();
   const log = journal(sim.dir, 'synthetic');
   log.init();
   t.after(() => log.close());
@@ -492,8 +497,8 @@ test('v1 账本停新升级零写盘不篡改 state.json，且 WAL 崩溃恢复�
   assert.equal(loaded.version, 1);
   assert.equal(loaded.cycles, 3);
 
-  const now = Date.now();
-  const sim = simulator(t), { key, transport } = sim.args();
+  const now = REAL_DATE_NOW();
+  const sim = simulator(t, { realClock: true }), { key, transport } = sim.args();
   const app = engine(loaded, {
     user: sim.user,
     verify: async () => now + 1e7,
@@ -714,10 +719,9 @@ test('端到端热路径实测（真实 --serve 隔离签名子进程 + 真实 i
   const signerClient = await startSignerClient(signerPath, agent, { ...process.env, CREDENTIALS_DIRECTORY: dir });
   t.after(() => signerClient.close());
 
-  const realDateNow = Date.now;
-  const sim = simulator(t), { transport } = sim.args();
   // 真实 --serve 子进程使用真实系统时钟；确保测试在任意整点前后均保持父子进程时钟一致。
-  Date.now = realDateNow;
+  Date.now = REAL_DATE_NOW;
+  const sim = simulator(t, { realClock: true }), { transport } = sim.args();
   const log = journal(dir, 'bench-hotpath');
   log.init();
   log.preopenWal();
@@ -1197,4 +1201,236 @@ test('R3 二轮 P1 #3 回归：OLD_WRITER 失败立即清 guardOk，在途 backg
   assert.equal(instance().view().reason, 'blocked');
   assert.equal(instance().view().checkedAt, null);
   assert.equal((await tick(14, 1500)).reason, 'blocked');
+});
+
+test('CI 回归：整点前 :58 窗口内交替调用 simulator(t) 与多次 setup(t) 绝不泄漏虚拟 Date.now', async t => {
+  const hourEdge = 1_800_000_000_000 + 58 * 60_000;
+  await t.test('整点临界窗口内组合调用', async st => {
+    Date.now = () => hourEdge;
+    st.after(() => { Date.now = REAL_DATE_NOW; });
+    simulator(st);
+    setup(st);
+    setup(st);
+  });
+  assert.equal(Date.now, REAL_DATE_NOW);
+  assert.ok(Math.abs(Date.now() - REAL_DATE_NOW()) < 50);
+});
+
+test('CI 回归：signerSupervisor.close() 在重建竞态下无僵尸子进程，且优雅停机释放全部句柄耗时 < 1.5s', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ladder-shutdown-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const key = randomBytes(32).toString('hex');
+  const agent = account(addressOf(key));
+  writeFileSync(join(dir, 'agent'), key, { mode: 0o600 });
+  const signerPath = fileURLToPath(new URL('../ladder/signer.ts', import.meta.url));
+  const env = { ...process.env, CREDENTIALS_DIRECTORY: dir };
+  const isAlive = (pid: number) => {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  };
+
+  // 1. 退避窗口内 close()：取消重建定时器、不触发 onFatal、无残留子进程
+  let fatal1 = false;
+  const sup1 = await createSignerSupervisor(signerPath, agent, {
+    env,
+    backoffMs: [80, 200, 500],
+    onFatal: () => { fatal1 = true; },
+  });
+  const pid1 = sup1.pid()!;
+  assert.ok(pid1 > 0);
+  const tClose1 = performance.now();
+  process.kill(pid1);
+  await new Promise(r => setTimeout(r, 10));
+  sup1.close();
+  await sup1.waitClosed();
+  assert.ok(performance.now() - tClose1 < 1000, '退避期关闭耗时必须 < 1s');
+  assert.equal(fatal1, false);
+  assert.equal(sup1.alive(), false);
+  assert.equal(isAlive(pid1), false);
+
+  // 2. 重建 spawnOne 进行中（模拟 warmupJit 期间 close()）：新子进程必须立刻被关闭且不泄漏
+  let fatal2 = false;
+  let spawnCount = 0;
+  let secondSpawned!: () => void;
+  const onSecondSpawn = new Promise<void>(r => { secondSpawned = r; });
+  let secondPid: number | undefined;
+  const sup2 = await createSignerSupervisor(signerPath, agent, {
+    env,
+    backoffMs: [10, 10, 10],
+    onFatal: () => { fatal2 = true; },
+    spawnClient: async (onExit) => {
+      spawnCount++;
+      if (spawnCount === 2) secondSpawned();
+      const c = await startSignerClient(signerPath, agent, env, onExit);
+      if (spawnCount === 2) secondPid = c.pid();
+      return c;
+    },
+  });
+  const pid2 = sup2.pid()!;
+  process.kill(pid2);
+  await onSecondSpawn;
+  const tClose2 = performance.now();
+  sup2.close();
+  await sup2.waitClosed();
+  assert.ok(performance.now() - tClose2 < 1500, '在途重建关闭耗时必须 < 1.5s');
+  assert.equal(fatal2, false);
+  assert.equal(isAlive(pid2), false);
+  if (secondPid) assert.equal(isAlive(secondPid), false);
+
+  // 3. 真实父子进程优雅停机：带保活 HTTP 连接 + background engine + 20s pause + 并发杀死 --serve，验证自然退出（无 process.exit）< 1.5s 且账本零变化
+  const stateDir = mkdtempSync(join(tmpdir(), 'ladder-shutdown-state-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const storeUrl = new URL('../ladder/store.ts', import.meta.url).href;
+  const signerUrl = new URL('../ladder/signer.ts', import.meta.url).href;
+  const engineUrl = new URL('../ladder/engine.ts', import.meta.url).href;
+  const networkUrl = new URL('../live/network.ts', import.meta.url).href;
+  const commonUrl = new URL('../live/common.ts', import.meta.url).href;
+  const runUrl = new URL('../ladder/run.ts', import.meta.url).href;
+
+  const harness = `
+    import { setTimeout as pause } from 'node:timers/promises';
+    import { Trace } from ${JSON.stringify(commonUrl)};
+    import { client } from ${JSON.stringify(networkUrl)};
+    import { createSignerSupervisor } from ${JSON.stringify(signerUrl)};
+    import { journal } from ${JSON.stringify(storeUrl)};
+    import { engine } from ${JSON.stringify(engineUrl)};
+    import { statusServer } from ${JSON.stringify(runUrl)};
+
+    const store = journal(${JSON.stringify(stateDir)}, 'shutdown-test');
+    store.init();
+    const net = client(new Trace());
+    const stopController = new AbortController();
+    let stopping = false;
+    const sup = await createSignerSupervisor(${JSON.stringify(signerPath)}, ${JSON.stringify(agent)}, {
+      env: process.env,
+      onFatal: () => { if (!stopping) process.exit(2); },
+    });
+    const app = engine(store.read(), {
+      user: '0x' + '1'.repeat(40),
+      symbol: 'NVDA',
+      guard: () => {},
+      save: store.save,
+      appendWal: store.appendWal,
+      syncWalAsync: store.syncWalAsync,
+      preopenWal: store.preopenWal,
+      background: true,
+      pause: () => true,
+      valid: () => true,
+      verify: async () => Date.now() + 3_600_000,
+      sign: g => sup.sign(g),
+      venue: {
+        ...net,
+        info: async q => q.type === 'clearinghouseState' ? { time: Date.now(), assetPositions: [] } : [],
+        feed: { ready: () => false, book: () => undefined, pushes: [], polluted: () => false },
+      },
+    });
+    const server = statusServer(() => app.view());
+    await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const pauseTimer = setInterval(() => {}, 250);
+    pauseTimer.unref();
+
+    const beginStop = () => {
+      if (stopping) return;
+      stopping = true;
+      clearInterval(pauseTimer);
+      app.stop();
+      stopController.abort();
+      sup.close();
+      net.abortReads();
+      if (server.listening) server.close();
+      server.closeIdleConnections?.();
+    };
+    process.once('SIGTERM', beginStop);
+    process.once('SIGINT', beginStop);
+    process.stdin.resume();
+    process.stdin.once('data', beginStop);
+
+    await app.housekeep();
+    process.stdout.write(JSON.stringify({ port, signerPid: sup.pid() }) + '\\n');
+    while (!stopping) {
+      try { await pause(20_000, undefined, { signal: stopController.signal }); }
+      catch { if (stopping) break; }
+    }
+    beginStop();
+    process.stdin.destroy();
+    net.close();
+    await store.flush().catch(() => {});
+    store.close();
+    await sup.waitClosed();
+    if (server.listening) server.close();
+    server.closeAllConnections?.();
+  `;
+
+  const worker = spawn(process.execPath, ['--input-type=module', '-e', harness], {
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  t.after(() => { if (worker.exitCode === null) try { worker.kill('SIGKILL'); } catch {} });
+
+  let stderr = '';
+  worker.stderr.setEncoding('utf8');
+  worker.stderr.on('data', chunk => { stderr += chunk; });
+
+  const started = await new Promise<{ port: number; signerPid: number }>((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(Error('worker startup timeout: ' + stderr)), 8000);
+    worker.once('exit', code => { clearTimeout(timer); reject(Error(`worker exited early (${code}): ${stderr}`)); });
+    worker.stdout.setEncoding('utf8');
+    worker.stdout.on('data', chunk => {
+      out += chunk;
+      const nl = out.indexOf('\n');
+      if (nl >= 0) {
+        clearTimeout(timer);
+        resolve(JSON.parse(out.slice(0, nl)));
+      }
+    });
+  });
+
+  // 挂起一条 keep-alive HTTP 连接，验证 server.closeAllConnections() 不会让停机被 keep-alive 拖住
+  const keepAliveRes = await new Promise<number>((resolve, reject) => {
+    const req = httpRequest({
+      hostname: '127.0.0.1',
+      port: started.port,
+      path: '/v1/ladder',
+      method: 'GET',
+      headers: { host: '127.0.0.1:18745', 'x-xyz-lab': '1', connection: 'keep-alive' },
+    }, res => {
+      res.resume();
+      res.once('end', () => resolve(res.statusCode ?? 0));
+    });
+    req.once('error', reject);
+    req.end();
+  });
+  assert.equal(keepAliveRes, 200);
+
+  // 再挂起一条空闲 TCP 连接到 statusServer（若缺 server.closeAllConnections 将被 4s socket timeout 拖住）
+  const idleSocket = tcpConnect(started.port, '127.0.0.1');
+  idleSocket.on('error', () => {});
+  t.after(() => idleSocket.destroy());
+  await new Promise<void>(r => idleSocket.once('connect', r));
+
+  const statePath = join(stateDir, 'state.json');
+  const stateBefore = readFileSync(statePath);
+  const tStop = performance.now();
+
+  // 模拟 systemd KillMode=control-group 同时向子进程与父进程发 SIGTERM（Windows 使用 stdin 触发同等停机逻辑）
+  try { process.kill(started.signerPid, 'SIGTERM'); } catch {}
+  if (process.platform !== 'win32') {
+    worker.kill('SIGTERM');
+  } else {
+    worker.stdin.write('stop\n');
+  }
+
+  const exitInfo = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error('graceful shutdown timed out (> 3s)')), 3000);
+    worker.once('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal }); });
+  });
+  const stopMs = performance.now() - tStop;
+
+  assert.equal(exitInfo.code, 0, `expected exit 0, got code=${exitInfo.code} signal=${exitInfo.signal} stderr=${stderr}`);
+  assert.equal(exitInfo.signal, null);
+  assert.ok(stopMs < 1500, `优雅停机耗时 ${stopMs.toFixed(1)}ms >= 1500ms`);
+  assert.equal(isAlive(started.signerPid), false, '--serve 签名子进程必须已完全退出');
+  assert.deepEqual(readFileSync(statePath), stateBefore, '停机期间 state.json 不得发生变化');
 });

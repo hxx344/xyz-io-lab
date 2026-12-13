@@ -15,9 +15,10 @@ import { digest, journal } from './store.ts';
 const signer = fileURLToPath(new URL('./signer.ts', import.meta.url));
 const syncOpts = { encoding: 'utf8' as const, timeout: 1500, maxBuffer: 8192, stdio: ['ignore', 'pipe', 'ignore'] as ('ignore' | 'pipe')[] };
 
-function execAsync(file: string, args: string[], timeout: number): Promise<{ code: number; stdout: string }> {
+function execAsync(file: string, args: string[], timeout: number, signal?: AbortSignal): Promise<{ code: number; stdout: string }> {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { encoding: 'utf8', timeout, maxBuffer: 8192 }, (err, stdout) => {
+    if (signal?.aborted) { reject(Error('ABORTED')); return; }
+    execFile(file, args, { encoding: 'utf8', timeout, maxBuffer: 8192, signal }, (err, stdout) => {
       if (!err) { resolve({ code: 0, stdout }); return; }
       const code = (err as NodeJS.ErrnoException & { code?: number | string }).code;
       if (typeof code === 'number') { resolve({ code, stdout: stdout ?? '' }); return; }
@@ -27,12 +28,12 @@ function execAsync(file: string, args: string[], timeout: number): Promise<{ cod
 }
 
 // 非阻塞异步校验旧 DEX 写入服务与进程已完全停止，避免 systemctl/pgrep 同步阻塞热路径事件循环。
-async function guard() {
+async function guard(signal?: AbortSignal) {
   const fields = ['LoadState=loaded', 'ActiveState=inactive', 'SubState=dead', 'MainPID=0', 'ControlPID=0', 'User=trading-platform-dex'];
   const [sys, other] = await Promise.all([
     execAsync('/usr/bin/systemctl', ['show', 'trading-platform-dex.service', '--all',
-      '--property=LoadState,ActiveState,SubState,MainPID,ControlPID,User'], 1500),
-    execAsync('/usr/bin/pgrep', ['-u', 'trading-platform-dex'], 1000),
+      '--property=LoadState,ActiveState,SubState,MainPID,ControlPID,User'], 1500, signal),
+    execAsync('/usr/bin/pgrep', ['-u', 'trading-platform-dex'], 1000, signal),
   ]);
   const lines = sys.stdout.trim().split('\n');
   check(sys.code === 0 && lines.length === fields.length && fields.every(f => lines.includes(f)) && other.code === 1, 'OLD_WRITER');
@@ -69,8 +70,11 @@ async function run() {
   check(process.argv[2] === '--nvda-12x3' && process.env.STATE_DIRECTORY === '/var/lib/xyz-io-ladder', 'EXPLICIT_MODE');
   const state = store.read();
   const net = client(new Trace());
+  const stopController = new AbortController();
+  let stopping = false;
   const signerSupervisor = await createSignerSupervisor(signer, agent, {
     onFatal: () => {
+      if (stopping) return;
       console.error('独立签名子进程重建失败，退出以交由 systemd 重启');
       process.exit(1);
     },
@@ -90,7 +94,7 @@ async function run() {
   const app = engine(state, {
     user,
     symbol: 'NVDA',
-    guard,
+    guard: () => guard(stopController.signal),
     save: store.save,
     appendWal: store.appendWal,
     syncWalAsync: store.syncWalAsync,
@@ -101,7 +105,7 @@ async function run() {
     venue: { ...net, feed: { ready: () => false, book: () => undefined, pushes: [], polluted: () => false } },
     verify: async () => {
       try {
-        await guard();
+        await guard(stopController.signal);
         const until = await agentExpiry(net.info, user, agent, Date.now);
         approval = 'ready';
         return until;
@@ -114,6 +118,7 @@ async function run() {
     },
     sign: (group: Group) => signerSupervisor.sign(group),
     onFatal: () => {
+      if (stopping) return;
       console.error('独立执行器遭遇致命持久化或签名异常，保留原有账本并退出');
       process.exit(1);
     },
@@ -130,23 +135,27 @@ async function run() {
   });
   await new Promise<void>((resolve, reject) => server.once('error', reject).listen(18745, '127.0.0.1', resolve));
 
-  let stopping = false;
   let queuedTick: LiveBookTick | null = null;
   let draining = false;
+  let activeStep: Promise<void> | null = null;
   function drain() {
     if (draining || stopping || !queuedTick) return;
     draining = true;
     const next = queuedTick;
     queuedTick = null;
-    void app.step(next).catch(() => {
+    const job = app.step(next).catch(() => {
+      if (stopping) return;
       console.error('独立执行器中止，保留原有账本');
       process.exit(1);
     }).finally(() => {
       draining = false;
+      if (activeStep === job) activeStep = null;
       if (queuedTick && !stopping) drain();
     });
+    activeStep = job;
   }
   const onEvent = (event: Record<string, unknown>) => {
+    if (stopping) return;
     if (event.kind === 'connect' || event.kind === 'disconnect' || (event.kind === 'gap' && !event.symbol)) {
       streamEpoch = {};
       app.onGap(false);
@@ -162,20 +171,58 @@ async function run() {
     drain();
   };
 
-  const close = startStream(null, onEvent, () => process.exit(1), undefined, true, { symbols: ['NVDA'], onBook });
-  process.once('SIGTERM', () => { stopping = true; close(); });
+  const close = startStream(null, onEvent, () => { if (!stopping) process.exit(1); }, undefined, true, { symbols: ['NVDA'], onBook });
+  const beginStop = () => {
+    if (stopping) return;
+    stopping = true;
+    queuedTick = null;
+    clearInterval(pauseTimer);
+    app.stop();
+    stopController.abort();
+    close();
+    signerSupervisor.close();
+    if (!draining) net.abortReads();
+    if (server.listening) server.close();
+    server.closeIdleConnections?.();
+  };
+  process.once('SIGTERM', beginStop);
+  process.once('SIGINT', beginStop);
   while (!stopping) {
     pausedCache = checkPaused();
     if (signerSupervisor.fatal()) throw Error('SIGNER_FATAL');
     await app.housekeep();
+    if (stopping) break;
     const view = app.view();
-    await pause(String(approval) !== 'ready' ? 20000 : view.reason === 'blocked' ? 10000 : view.reason === 'unknown' ? 2000 : 1000);
+    try {
+      await pause(
+        String(approval) !== 'ready' ? 20000 : view.reason === 'blocked' ? 10000 : view.reason === 'unknown' ? 2000 : 1000,
+        undefined,
+        { signal: stopController.signal },
+      );
+    } catch {
+      if (stopping) break;
+    }
   }
-  clearInterval(pauseTimer);
-  app.stop();
-  signerSupervisor.close();
-  store.close();
+  beginStop();
+  if (activeStep) {
+    let stepTimer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        activeStep,
+        new Promise<void>(r => { stepTimer = setTimeout(r, 4000); }),
+      ]);
+    } finally {
+      clearTimeout(stepTimer);
+    }
+  }
   net.close();
-  server.close();
+  await store.flush().catch(() => {});
+  store.close();
+  await signerSupervisor.waitClosed();
+  if (server.listening) server.close();
+  server.closeAllConnections?.();
+  // 兜底防止远端 WS 半开关闭握手拖住进程退出；正常清理完毕后所有句柄释放会提前自然退出。
+  const forceExit = setTimeout(() => process.exit(0), 1000);
+  forceExit.unref();
 }
 if (import.meta.main) run().catch(() => { console.error('独立执行器中止，保留原有账本'); process.exit(1); });
