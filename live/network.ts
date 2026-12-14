@@ -11,8 +11,17 @@ export type Feed = {
   ready: () => boolean; book: (d: Dex) => Sample | undefined;
   pushes: Push[]; snapshots?: Fill[]; polluted: (dex?: Dex) => boolean; next?: (ms: number) => Promise<void>;
 };
+export type ExchangeTiming = {
+  seq: number;
+  dispatchMono: number;
+  sendMs: number | null;
+  headersMs: number | null;
+  ackMs: number | null;
+  reusedSocket: boolean | null;
+};
 export type Transport = { info: Info; exchange: Exchange; feed: Feed;
-  snapshot?: (dex: Dex) => Promise<Sample>; budget?: ReturnType<typeof requestBudget> };
+  snapshot?: (dex: Dex) => Promise<Sample>; budget?: ReturnType<typeof requestBudget>;
+  exchangeTiming?: (seq: number) => ExchangeTiming | undefined };
 
 // 预留 140 权重给紧急撤单、只减仓与同机原型。按滚动窗口而非自然分钟计数。
 export function requestBudget(clock: () => number = () => performance.now()) {
@@ -41,6 +50,8 @@ export function client(trace: Trace) {
   const budget = requestBudget();
   const agent = new Agent({ keepAlive: true, maxSockets: 12, maxFreeSockets: 10, scheduling: 'lifo' });
   const readAbort = new AbortController();
+  const timings = new Map<number, ExchangeTiming>();
+  const round4 = (v: number) => Math.round(v * 1e4) / 1e4;
   function post(body: object, seq?: number, received?: (s: BookStamp) => void) {
     const wire = Buffer.from(JSON.stringify(body));
     const writing = seq !== undefined;
@@ -48,8 +59,17 @@ export function client(trace: Trace) {
     const type = writing ? 'exchange' : String(record(body).type);
     budget.add(type);
     const note = (name: Parameters<Trace['mark']>[0]) => { if (writing) trace.mark(name, seq); };
+    let timing: ExchangeTiming | undefined;
+    if (writing) {
+      timing = { seq, dispatchMono: performance.now(), sendMs: null, headersMs: null, ackMs: null, reusedSocket: null };
+      timings.set(seq, timing);
+      if (timings.size > 32) timings.delete(timings.keys().next().value!);
+    }
     return new Promise<unknown>((resolve, reject) => {
-      const fail = () => reject(Error(writing ? 'NO_ACK' : 'INFO_UNAVAILABLE'));
+      const fail = () => {
+        if (timing && timing.ackMs === null) timing.ackMs = round4(performance.now() - timing.dispatchMono);
+        reject(Error(writing ? 'NO_ACK' : 'INFO_UNAVAILABLE'));
+      };
       const limit = writing ? 128 * 1024 : 6 * 1024 * 1024;
       const timeout = writing ? 2400 : received ? 850 :
         type === 'clearinghouseState' || type === 'frontendOpenOrders' ? 1300 : 4000;
@@ -61,6 +81,7 @@ export function client(trace: Trace) {
         path: writing ? '/exchange' : '/info', agent, signal,
         headers: { accept: 'application/json', 'content-type': 'application/json', 'content-length': wire.length },
       }, res => {
+        if (timing && timing.headersMs === null) timing.headersMs = round4(performance.now() - timing.dispatchMono);
         note('headers');
         const chunks: Buffer[] = [];
         let total = 0;
@@ -80,6 +101,7 @@ export function client(trace: Trace) {
             if ((type === 'userFillsByTime' || type === 'userFunding') && Array.isArray(data) && data.length)
               budget.add(type, Math.ceil(data.length / 20));
             if (writing) trace.mark('ack', seq, undefined, undefined, stamp);
+            if (timing && timing.ackMs === null) timing.ackMs = round4(performance.now() - timing.dispatchMono);
             resolve(data);
           } catch { fail(); }
         });
@@ -87,6 +109,7 @@ export function client(trace: Trace) {
       req.once('error', fail);
       if (writing) {
         req.once('socket', socket => {
+          if (timing) timing.reusedSocket = Boolean(req.reusedSocket);
           note('socket');
           if (req.reusedSocket) note('reused');
           else if (socket.connecting) {
@@ -95,13 +118,16 @@ export function client(trace: Trace) {
             socket.once('secureConnect', () => note('tls'));
           }
         });
-        req.once('finish', () => note('flushed'));
+        req.once('finish', () => {
+          if (timing && timing.sendMs === null) timing.sendMs = round4(performance.now() - timing.dispatchMono);
+          note('flushed');
+        });
       }
       note('dispatch');
       req.end(wire);
     });
   }
-  return { budget, info: (body: Record<string, unknown>) => post(body), exchange: (payload: object, seq: number) => post(payload, seq),
+  return { budget, exchangeTiming: (seq: number) => timings.get(seq), info: (body: Record<string, unknown>) => post(body), exchange: (payload: object, seq: number) => post(payload, seq),
     async snapshot(dex: Dex): Promise<Sample> {
       let stamp: BookStamp | undefined;
       const body = await post({ type: 'l2Book', coin: coin(dex) }, undefined, s => { stamp = s; });

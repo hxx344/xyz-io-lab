@@ -217,6 +217,15 @@ export interface CarryV2EstimatorSnapshot {
   cbStage: number;
 }
 
+export type CarryV2GateDetail =
+  | 'invalid' | 'warming' | 'refresh_wait' | 'action_interval' | 'skew_skip'
+  | 'cooldown' | 'circuit' | 'liqguard' | 'max_layers'
+  | 'baB_guard' | 'baRt_guard' | 'spread_spike' | 'margin_cap'
+  | 'stop_cooldown' | 'pre_hour_no_open' | 'neg_carry_no_stack'
+  | 'depth_below_min' | 'slip1k_guard' | 'walk_guard' | 'confirm_mid_move'
+  | 'below_threshold' | 'confirming_open' | 'confirming_close' | 'confirming_stop' | 'confirming_time_stop'
+  | 'open_confirmed' | 'close_confirmed' | 'mtm_stop' | 'time_stop';
+
 export interface CarryV2Decision {
   action: 'hold' | 'open' | 'close';
   reason:
@@ -226,6 +235,8 @@ export interface CarryV2Decision {
     | 'below_threshold' | 'structural_gate' | 'cash_floor' | 'holding_for_funding'
     | 'confirming' | 'confirming_open' | 'confirming_close' | 'confirming_stop' | 'confirming_time_stop'
     | 'open_confirmed' | 'close_confirmed' | 'mtm_stop' | 'time_stop';
+  gateDetail?: CarryV2GateDetail;
+  wouldPassEdge?: boolean;
   urgent?: boolean;
   side: CarryV2Side | null;
   layerIndex: number;
@@ -343,6 +354,45 @@ export interface CarryV2ShadowView {
   ideal: CarryV2LedgerView;
 }
 
+export interface CarryV2SimTradeEvent {
+  symbol: string;
+  action: 'open' | 'close';
+  outcome: 'fill' | 'forced_close' | 'leg_abort' | 'ioc_zero_miss';
+  triggerReason: CarryV2Decision['reason'] | 'force_end';
+  side: CarryV2Side;
+  layerId: number | null;
+  layerCountAfter: number;
+  triggeredAt: number;
+  filledAt: number;
+  delayMs: number;
+  clipUsd: number;
+  qty: number;
+  xyzRefPx: number;
+  ioRefPx: number;
+  xyzLimitPx: number | null;
+  ioLimitPx: number | null;
+  limitCushionBp: number;
+  xyzFillPx: number | null;
+  ioFillPx: number | null;
+  execSpreadBp: number | null;
+  adverseSlipBp: number | null;
+  grossUsd: number;
+  feeUsd: number;
+  ioFeeUsd: number;
+  fundingUsd: number;
+  holdMs: number | null;
+  basisBp: number | null;
+  fairBasisBp: number | null;
+  sigmaBp: number;
+  baRtBp: number | null;
+  carryBph: number;
+}
+
+export interface CarryV2GateCount {
+  total: number;
+  wouldPassEdge: number;
+}
+
 export interface CarryV2SimInput {
   symbols: readonly string[];
   rows: readonly (Record<string, unknown> & { kind: string; observedAt: number })[];
@@ -352,6 +402,9 @@ export interface CarryV2SimInput {
   delayMs?: number;
   forceCloseAtEnd?: boolean;
   name?: string;
+  onTrade?: (event: CarryV2SimTradeEvent) => void;
+  onDecision?: (symbol: string, tick: LiveBookTick, decision: CarryV2Decision) => void;
+  collectGateSummary?: boolean;
 }
 
 export interface CarryV2SimResult {
@@ -369,4 +422,8 @@ export interface CarryV2SimResult {
   sharpeWithRebate: number | null;
   sharpeNoRebate: number | null;
   turnoverMultiple: number;
+  gateSummary?: {
+    portfolio: Record<string, CarryV2GateCount>;
+    bySymbol: Record<string, Record<string, CarryV2GateCount>>;
+  };
 }

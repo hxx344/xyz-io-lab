@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  closeSync, fdatasync, fsyncSync, ftruncateSync, lstatSync, openSync, readFileSync, renameSync, truncateSync, writeFileSync, writeSync,
+  closeSync, fdatasync, fsyncSync, ftruncateSync, lstatSync, openSync, readFileSync, readSync, renameSync, truncateSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { check, integer, type Group, type Intent, type TerminalOrderCache } from '../live/common.ts';
@@ -184,6 +184,10 @@ function validEstimatorState(raw: unknown): raw is CarryV2EstimatorPersisted {
   if (o.lastActionAt !== undefined && !ts(o.lastActionAt)) return false;
   if (o.stopCooldownUntil !== undefined && !ts(o.stopCooldownUntil)) return false;
   if (o.stopCooldownSide !== undefined && o.stopCooldownSide !== null && o.stopCooldownSide !== 'buyXyz' && o.stopCooldownSide !== 'sellXyz') return false;
+  if (o.recentFillSlips !== undefined) {
+    if (!Array.isArray(o.recentFillSlips) || o.recentFillSlips.length > 16
+      || !o.recentFillSlips.every(v => fin(v, -1000, 1000))) return false;
+  }
   return true;
 }
 
@@ -438,6 +442,11 @@ export function journal(dir: string, identity: string, opts: JournalOptions = {}
     retireWalFd();
   }
 
+  function walBytes() {
+    const info = lstatSync(walPath, { throwIfNoEntry: false });
+    return info?.isFile() ? info.size : 0;
+  }
+
   return {
     init: () => save(initial(identity), true),
     read,
@@ -445,6 +454,7 @@ export function journal(dir: string, identity: string, opts: JournalOptions = {}
     syncWalAsync,
     appendWal,
     preopenWal: () => { ensureWal(); },
+    walBytes,
     flush: () => flushChain,
     close,
   };
@@ -646,3 +656,342 @@ export function resetLossEpoch(dir: string, identity: string, log?: (line: strin
     store.close();
   }
 }
+
+// ==================== 独立只增执行事件账本（exec-events.jsonl + .1 轮转） ====================
+
+export const EXEC_EVENTS_FILE = 'exec-events.jsonl';
+export const EXEC_EVENTS_ROTATED = 'exec-events.jsonl.1';
+export const EXEC_EVENTS_MAX_FILE_BYTES = 8 * 1024 * 1024;
+export const EXEC_EVENTS_MAX_LINE_BYTES = 16 * 1024;
+export const EXEC_EVENTS_MAX_RESPONSE_BYTES = 240 * 1024;
+export const BOOT_ID_RE = /^[0-9a-f]{12}$/;
+export const CURSOR_RE = /^([0-9a-f]{12}):(0|[1-9]\d{0,11})$/;
+
+export type ExecEventType = 'dispatch' | 'reconcile' | 'cycle_close' | 'gate_summary' | 'circuit' | 'lifecycle';
+
+export type ExecEvent = {
+  schema: 1;
+  bootId: string;
+  seq: number;
+  ts: number;
+  monoMs: number;
+  type: ExecEventType;
+  [key: string]: unknown;
+};
+
+export type ExecEventsPage = {
+  schema: 1;
+  at: number;
+  bootId: string;
+  headSeq: number;
+  cursor: string | null;
+  truncated: boolean;
+  hasMore: boolean;
+  events: ExecEvent[];
+};
+
+export type ExecEventStats = {
+  bootId: string;
+  seq: number;
+  writtenBytes: number;
+  rotated: boolean;
+  lastEventAt: number | null;
+  dropped: number;
+};
+
+export type ExecEventLogOptions = {
+  bootId?: string;
+  maxFileBytes?: number;
+  isFrozen?: () => boolean;
+  now?: () => number;
+  log?: (line: string) => void;
+};
+
+export const shortHash = (input: string) => digest(input).slice(0, 16);
+
+const VALID_EVENT_TYPES = new Set<string>(['dispatch', 'reconcile', 'cycle_close', 'gate_summary', 'circuit', 'lifecycle']);
+const round4Mono = (v: number) => Math.round(v * 1e4) / 1e4;
+
+function parseValidExecEvent(line: string): ExecEvent | null {
+  if (!line || line.length > EXEC_EVENTS_MAX_LINE_BYTES || line.includes('0x') || line.includes('0X')) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(line); } catch { return null; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const o = parsed as Record<string, unknown>;
+  if (o.schema !== 1 || typeof o.bootId !== 'string' || !BOOT_ID_RE.test(o.bootId)) return null;
+  if (typeof o.seq !== 'number' || !Number.isSafeInteger(o.seq) || o.seq < 1) return null;
+  if (typeof o.ts !== 'number' || !Number.isSafeInteger(o.ts) || o.ts < 0) return null;
+  if (typeof o.monoMs !== 'number' || !Number.isFinite(o.monoMs) || o.monoMs < 0) return null;
+  if (typeof o.type !== 'string' || !VALID_EVENT_TYPES.has(o.type)) return null;
+  return o as ExecEvent;
+}
+
+// 64 KiB 分块流式按行读取（严禁整文件读入内存），兼容不完整尾行与超长损坏行。
+function scanJsonlLines(filePath: string, onLine: (line: string) => boolean): boolean {
+  const st = lstatSync(filePath, { throwIfNoEntry: false });
+  if (!st || st.isSymbolicLink() || !st.isFile() || st.size === 0) return true;
+  let rfd: number;
+  try { rfd = openSync(filePath, 'r'); } catch { return true; }
+  try {
+    const buf = Buffer.allocUnsafe(65536);
+    const maxCarry = EXEC_EVENTS_MAX_LINE_BYTES * 2;
+    let carry: Buffer = Buffer.alloc(0);
+    let dropUntilNl = false;
+    let offset = 0;
+    for (;;) {
+      const n = readSync(rfd, buf, 0, buf.length, offset);
+      if (n <= 0) break;
+      offset += n;
+      const chunk = n === buf.length ? buf : buf.subarray(0, n);
+      let start = 0;
+      for (;;) {
+        const nl = chunk.indexOf(0x0a, start);
+        if (nl < 0) break;
+        const part = chunk.subarray(start, nl);
+        start = nl + 1;
+        if (dropUntilNl) {
+          dropUntilNl = false;
+          carry = Buffer.alloc(0);
+          continue;
+        }
+        const full = carry.length > 0 ? Buffer.concat([carry, part]) : part;
+        carry = Buffer.alloc(0);
+        if (full.length > 0 && full.length <= EXEC_EVENTS_MAX_LINE_BYTES) {
+          if (!onLine(full.toString('utf8'))) return false;
+        }
+      }
+      if (start < chunk.length) {
+        const rem = chunk.subarray(start);
+        if (dropUntilNl) continue;
+        if (carry.length + rem.length > maxCarry) {
+          carry = Buffer.alloc(0);
+          dropUntilNl = true;
+        } else {
+          carry = carry.length > 0 ? Buffer.concat([carry, rem]) : Buffer.from(rem);
+        }
+      }
+    }
+    if (!dropUntilNl && carry.length > 0 && carry.length <= EXEC_EVENTS_MAX_LINE_BYTES) {
+      if (!onLine(carry.toString('utf8'))) return false;
+    }
+    return true;
+  } catch {
+    return true;
+  } finally {
+    try { closeSync(rfd); } catch {}
+  }
+}
+
+// 独立只增执行事件账本：升级冻结期零写盘、写入失败非致命、严格禁含 0x/0X、支持 8 MiB × 2 原子轮转与跨重启游标分页。
+export function createExecEventLog(dir: string, opts: ExecEventLogOptions = {}) {
+  const bootId = opts.bootId ?? randomBytes(6).toString('hex');
+  check(BOOT_ID_RE.test(bootId), 'BAD_BOOT_ID');
+  const activePath = join(dir, EXEC_EVENTS_FILE);
+  const rotatedPath = join(dir, EXEC_EVENTS_ROTATED);
+  const maxFileBytes = opts.maxFileBytes ?? EXEC_EVENTS_MAX_FILE_BYTES;
+  const nowFn = opts.now ?? Date.now;
+  let fd: number | null = null;
+  let seq = 0;
+  let dropped = 0;
+  let lastEventAt: number | null = null;
+  let writtenBytes: number | null = null;
+  let rotated = false;
+  let lastErrLogAt = -Infinity;
+
+  function logThrottled(code: string, extra?: Record<string, number | string | boolean>) {
+    const now = nowFn();
+    if (now >= lastErrLogAt && now - lastErrLogAt < 60_000) return;
+    lastErrLogAt = now;
+    emitStoreLog(opts.log, code, extra);
+  }
+
+  function syncSizes() {
+    if (writtenBytes !== null) return;
+    const act = lstatSync(activePath, { throwIfNoEntry: false });
+    writtenBytes = act?.isFile() ? act.size : 0;
+    const rot = lstatSync(rotatedPath, { throwIfNoEntry: false });
+    rotated = Boolean(rot?.isFile() && rot.size > 0);
+  }
+
+  function closeFd() {
+    if (fd === null) return;
+    const cur = fd;
+    fd = null;
+    try { closeSync(cur); } catch {}
+  }
+
+  function append(type: ExecEventType, payload: Record<string, unknown>): ExecEvent | null {
+    if (opts.isFrozen?.()) return null;
+    const ts = nowFn();
+    const event: ExecEvent = {
+      ...payload,
+      schema: 1,
+      bootId,
+      seq: seq + 1,
+      ts,
+      monoMs: round4Mono(performance.now()),
+      type,
+    };
+    const line = JSON.stringify(event) + '\n';
+    const lineBytes = Buffer.byteLength(line, 'utf8');
+    if (lineBytes > EXEC_EVENTS_MAX_LINE_BYTES || line.includes('0x') || line.includes('0X')) {
+      dropped++;
+      logThrottled('EXEC_LOG_SANITIZE_DROP', { type, bytes: lineBytes, dropped });
+      return null;
+    }
+    try {
+      syncSizes();
+      if (writtenBytes! > 0 && writtenBytes! + lineBytes > maxFileBytes) {
+        closeFd();
+        renameSync(activePath, rotatedPath);
+        rotated = true;
+        writtenBytes = 0;
+      }
+      if (fd === null) {
+        fd = openSync(activePath, 'a', 0o600);
+      }
+      writeSync(fd, line);
+      seq++;
+      writtenBytes = (writtenBytes ?? 0) + lineBytes;
+      lastEventAt = ts;
+      return event;
+    } catch {
+      closeFd();
+      dropped++;
+      logThrottled('EXEC_LOG_WRITE_FAILED', { type, dropped });
+      return null;
+    }
+  }
+
+  function readAfter(after: string | null, limit = 100, maxBodyBytes = EXEC_EVENTS_MAX_RESPONSE_BYTES): ExecEventsPage {
+    const capLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    let reqBootId: string | null = null;
+    let reqSeq = 0;
+    if (after !== null) {
+      const m = CURSOR_RE.exec(after);
+      check(m !== null, 'BAD_CURSOR');
+      reqBootId = m[1];
+      reqSeq = Number(m[2]);
+    }
+    const wantBootZero = reqBootId === bootId && reqSeq === 0;
+    let matched = after === null;
+    const events: ExecEvent[] = [];
+    let eventsBytes = 0;
+    let hasMore = false;
+
+    const fallback: ExecEvent[] = [];
+    let fallbackBytes = 0;
+    let fallbackHasMore = false;
+
+    const bootZero: ExecEvent[] = [];
+    let bootZeroBytes = 0;
+    let bootZeroHasMore = false;
+
+    const tryPush = (arr: ExecEvent[], ev: ExecEvent, lineBytes: number, curBytes: number): number | null => {
+      if (arr.length >= capLimit || (arr.length > 0 && curBytes + lineBytes + 2 > maxBodyBytes)) return null;
+      arr.push(ev);
+      return curBytes + lineBytes + 2;
+    };
+
+    for (const filePath of [rotatedPath, activePath]) {
+      const cont = scanJsonlLines(filePath, line => {
+        if (matched) {
+          const ev = parseValidExecEvent(line);
+          if (!ev) return true;
+          const next = tryPush(events, ev, Buffer.byteLength(line, 'utf8'), eventsBytes);
+          if (next === null) {
+            hasMore = true;
+            return false;
+          }
+          eventsBytes = next;
+          return true;
+        }
+        if (fallbackHasMore && !wantBootZero && !line.includes(reqBootId!)) {
+          return true;
+        }
+        const ev = parseValidExecEvent(line);
+        if (!ev) return true;
+        const lineBytes = Buffer.byteLength(line, 'utf8');
+        if (wantBootZero && ev.bootId === bootId && !bootZeroHasMore) {
+          const next = tryPush(bootZero, ev, lineBytes, bootZeroBytes);
+          if (next === null) bootZeroHasMore = true;
+          else bootZeroBytes = next;
+        }
+        if (!fallbackHasMore) {
+          const next = tryPush(fallback, ev, lineBytes, fallbackBytes);
+          if (next === null) fallbackHasMore = true;
+          else fallbackBytes = next;
+        }
+        if (ev.bootId === reqBootId && ev.seq === reqSeq) {
+          matched = true;
+        }
+        return true;
+      });
+      if (!cont) break;
+    }
+
+    const at = nowFn();
+    if (matched) {
+      const last = events.at(-1);
+      return {
+        schema: 1,
+        at,
+        bootId,
+        headSeq: seq,
+        cursor: last ? `${last.bootId}:${last.seq}` : after,
+        truncated: false,
+        hasMore,
+        events,
+      };
+    }
+    if (wantBootZero) {
+      const last = bootZero.at(-1);
+      const bootTruncated = bootZero.length > 0 && bootZero[0].seq > 1;
+      return {
+        schema: 1,
+        at,
+        bootId,
+        headSeq: seq,
+        cursor: last ? `${last.bootId}:${last.seq}` : after,
+        truncated: bootTruncated,
+        hasMore: bootZeroHasMore,
+        events: bootZero,
+      };
+    }
+    const lastFb = fallback.at(-1);
+    return {
+      schema: 1,
+      at,
+      bootId,
+      headSeq: seq,
+      cursor: lastFb ? `${lastFb.bootId}:${lastFb.seq}` : `${bootId}:${seq}`,
+      truncated: true,
+      hasMore: fallbackHasMore,
+      events: fallback,
+    };
+  }
+
+  function stats(): ExecEventStats {
+    syncSizes();
+    return {
+      bootId,
+      seq,
+      writtenBytes: writtenBytes ?? 0,
+      rotated,
+      lastEventAt,
+      dropped,
+    };
+  }
+
+  return {
+    bootId,
+    activePath,
+    rotatedPath,
+    append,
+    readAfter,
+    stats,
+    close: closeFd,
+  };
+}
+
+export type ExecEventLog = ReturnType<typeof createExecEventLog>;

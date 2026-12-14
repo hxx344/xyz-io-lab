@@ -8,7 +8,7 @@ import { gzipSync } from 'node:zlib';
 export const SEGMENT = /^(\d{13})-([0-9a-f]{16})-([0-9a-f]{64})\.jsonl\.gz$/;
 const KINDS = new Set(['sample', 'gap', 'fill', 'order', 'connect', 'disconnect']);
 const MINUTE = 60_000, MIB = 1024 * 1024;
-export const MAX_SEGMENT_BYTES = 4 * MIB, MAX_RAW_BYTES = 3 * MIB, MAX_INDEX_FILES = 4096;
+export const MAX_SEGMENT_BYTES = 4 * MIB, MAX_RAW_BYTES = 3 * MIB, MAX_INDEX_FILES = 4096, MAX_SPOOL_BYTES = 512 * MIB;
 export const eventKind = (kind: unknown) => typeof kind === 'string' && KINDS.has(kind);
 const digest = (data: Buffer) => createHash('sha256').update(data).digest('hex');
 
@@ -105,7 +105,7 @@ export function openSpool(dir: string, version: number, onSampleSealed?: () => v
 
   function trim() {
     const cutoff = Date.now() - 48 * 60 * MINUTE;
-    while (files.length && (files[0].at <= cutoff || used > 256 * MIB)) {
+    while (files.length && (files[0].at <= cutoff || used > MAX_SPOOL_BYTES)) {
       const { name, size } = files[0];
       // 目录里可能有别的文件。链接、被替换的内容和只有文件名相像的文件都保留。
       try {

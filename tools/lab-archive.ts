@@ -1,14 +1,14 @@
 // 本机专用。原始 gzip 保持不变，SQLite 管理时间范围和每个分片的列式压缩块。
 // 服务端没有这个文件，所有现场证据均来自已校验的服务器分片。
-import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, unlinkSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, lstatSync, openSync, readdirSync, renameSync, unlinkSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { eventKind, listSegments, MAX_RAW_BYTES, readSegment, SEGMENT } from '../src/reference-spool.ts';
 
 const MIB = 1024 * 1024;
-export const HOT_LIMIT = 512 * MIB, ARCHIVE_LIMIT = 1024 * MIB;
+export const HOT_LIMIT = 1024 * MIB, ARCHIVE_LIMIT = 4096 * MIB;
 const APP = 0x58595a49;
 const DB = 'columns-v1.sqlite';
 export type LabRow = Record<string, unknown> & { kind: string; observedAt: number; version: number };
@@ -240,4 +240,173 @@ export function readWindow(dir: string, from: number, to: number, consume: (row:
   } finally { db?.close(); }
 }
 
-if (import.meta.main) console.log(JSON.stringify(archiveSegments(resolve(process.argv[2]))));
+function unlinkQuiet(path: string) {
+  try { unlinkSync(path); } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+}
+
+function lockTargetForDir(resolved: string) {
+  const name = basename(resolved);
+  if (/^[a-f0-9]{64}$/.test(name)) return { root: dirname(resolved), source: name };
+  return { root: resolved, source: createHash('sha256').update(resolved).digest('hex') };
+}
+
+function verifyBlocksAndSpans(db: DatabaseSync) {
+  if (db.prepare('PRAGMA integrity_check(1)').get()?.integrity_check !== 'ok') {
+    throw Error('本地归档完整性校验失败，停止剪枝');
+  }
+  const blocks = db.prepare('SELECT name, lo, hi FROM blocks ORDER BY name').all();
+  const spans = db.prepare('SELECT name, lo, hi FROM spans ORDER BY name').all();
+  if (blocks.length !== spans.length) throw Error('归档时间索引不一致，停止剪枝');
+  for (let i = 0; i < blocks.length; i++) {
+    if (blocks[i].name !== spans[i].name || blocks[i].lo !== spans[i].lo || blocks[i].hi !== spans[i].hi) {
+      throw Error('归档时间索引不一致，停止剪枝');
+    }
+  }
+  return blocks.length;
+}
+
+function verifyBlockChecksum(block: Stored) {
+  if (!SEGMENT.test(block.name) || typeof block.lo !== 'number' || typeof block.hi !== 'number'
+    || !Number.isSafeInteger(block.lo) || !Number.isSafeInteger(block.hi) || block.lo > block.hi
+    || checksum(block.name, block.lo, block.hi, block.payload) !== block.digest) {
+    throw Error('本地列式归档校验失败');
+  }
+}
+
+export function pruneArchive(dir: string, cutoffMs: number, options: { limitBytes?: number } = {}) {
+  if (!Number.isSafeInteger(cutoffMs) || cutoffMs < 0 || cutoffMs >= 1e13) throw Error('剪枝截止时间无效');
+  const resolved = resolve(dir);
+  const originalDir = lstatSync(resolved, { bigint: true });
+  if (!originalDir.isDirectory()) throw Error('本地归档目录异常');
+  const { root: lockRoot, source: lockSource } = lockTargetForDir(resolved);
+  const lock = syncLock(lockRoot, lockSource);
+  let src: DatabaseSync | undefined;
+  let tmp: DatabaseSync | undefined;
+  let tempPath: string | undefined;
+  try {
+    const dbPath = checkedPath(resolved, DB);
+    const beforeDb = safeFile(dbPath);
+    if (!beforeDb || beforeDb.size === 0n) {
+      return { pruned: 0, kept: 0, beforeBytes: Number(beforeDb?.size ?? 0n), afterBytes: Number(beforeDb?.size ?? 0n), cutoffMs };
+    }
+    const limit = options.limitBytes ?? ARCHIVE_LIMIT;
+    src = open(resolved, true);
+    src.exec('BEGIN');
+    const total = verifyBlocksAndSpans(src);
+    let kept = 0, pruned = 0;
+    for (const row of src.prepare('SELECT name, lo, hi, digest, payload FROM blocks ORDER BY name').iterate()) {
+      const block = row as Stored;
+      verifyBlockChecksum(block);
+      if (block.hi >= cutoffMs) kept++;
+      else pruned++;
+    }
+    if (kept + pruned !== total) throw Error('归档块数量不一致，停止剪枝');
+    if (pruned === 0) {
+      return { pruned: 0, kept, beforeBytes: Number(beforeDb.size), afterBytes: Number(beforeDb.size), cutoffMs };
+    }
+
+    tempPath = join(resolved, '.' + randomBytes(16).toString('hex') + '.sqlite.part');
+    const fd = openSync(tempPath, 'wx', 0o600);
+    closeSync(fd);
+    const tempInitial = lstatSync(tempPath, { bigint: true });
+    tmp = new DatabaseSync(tempPath, { timeout: 2000 });
+    tmp.exec('PRAGMA trusted_schema = OFF');
+    const pageSize = Number(tmp.prepare('PRAGMA page_size').get()?.page_size);
+    const pages = Math.floor(limit / pageSize);
+    if (!Number.isSafeInteger(pages) || pages < 1) throw Error('本机列式归档容量参数无效');
+    tmp.exec(`BEGIN IMMEDIATE;
+      PRAGMA application_id = ${APP};
+      CREATE TABLE blocks (
+        name TEXT PRIMARY KEY, lo INTEGER NOT NULL, hi INTEGER NOT NULL,
+        digest TEXT NOT NULL, payload BLOB NOT NULL, CHECK(lo <= hi)
+      ) WITHOUT ROWID;
+      CREATE INDEX intervals ON blocks(hi,lo);
+      CREATE TABLE spans(name TEXT PRIMARY KEY,lo INTEGER NOT NULL,hi INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE INDEX span_intervals ON spans(hi,lo);
+      PRAGMA user_version = 1;
+      COMMIT`);
+    tmp.exec('PRAGMA synchronous = FULL; PRAGMA max_page_count = ' + pages);
+
+    const put = tmp.prepare('INSERT INTO blocks(name,lo,hi,digest,payload) VALUES (?,?,?,?,?)');
+    const putSpan = tmp.prepare('INSERT INTO spans(name,lo,hi) VALUES (?,?,?)');
+    tmp.exec('BEGIN IMMEDIATE');
+    let copied = 0;
+    for (const row of src.prepare('SELECT name, lo, hi, digest, payload FROM blocks WHERE hi >= ? ORDER BY name').iterate(cutoffMs)) {
+      const block = row as Stored;
+      verifyBlockChecksum(block);
+      put.run(block.name, block.lo, block.hi, block.digest, block.payload);
+      putSpan.run(block.name, block.lo, block.hi);
+      copied++;
+    }
+    tmp.exec('COMMIT');
+    if (copied !== kept) throw Error('剪枝写入数量不一致，已放弃替换');
+
+    const verifiedCount = verifyBlocksAndSpans(tmp);
+    if (verifiedCount !== kept) throw Error('剪枝后索引数量不一致，已放弃替换');
+    for (const row of tmp.prepare('SELECT name, lo, hi, digest, payload FROM blocks ORDER BY name').iterate()) {
+      verifyBlockChecksum(row as Stored);
+    }
+
+    src.close();
+    src = undefined;
+    tmp.close();
+    tmp = undefined;
+
+    const currentDir = lstatSync(resolved, { bigint: true });
+    const currentDb = safeFile(dbPath);
+    const currentTemp = safeFile(tempPath);
+    if (!currentDir.isDirectory() || currentDir.dev !== originalDir.dev || currentDir.ino !== originalDir.ino
+      || !currentDb || currentDb.dev !== beforeDb.dev || currentDb.ino !== beforeDb.ino
+      || currentDb.size !== beforeDb.size || currentDb.ctimeNs !== beforeDb.ctimeNs
+      || !currentTemp || currentTemp.dev !== tempInitial.dev || currentTemp.ino !== tempInitial.ino) {
+      throw Error('归档文件在剪枝期间已变动，已放弃替换');
+    }
+    for (const suffix of ['-journal', '-wal', '-shm']) {
+      safeFile(dbPath + suffix);
+      unlinkQuiet(tempPath + suffix);
+    }
+    renameSync(tempPath, dbPath);
+    tempPath = undefined;
+    const afterBytes = Number(lstatSync(dbPath, { bigint: true }).size);
+    return { pruned, kept, beforeBytes: Number(beforeDb.size), afterBytes, cutoffMs };
+  } catch (err) {
+    try { src?.close(); } catch { /* ignore */ }
+    src = undefined;
+    try { tmp?.close(); } catch { /* ignore */ }
+    tmp = undefined;
+    if (tempPath) {
+      for (const suffix of ['', '-journal', '-wal', '-shm']) {
+        try { unlinkQuiet(tempPath + suffix); } catch { /* ignore */ }
+      }
+    }
+    archiveError(err);
+  } finally {
+    try { src?.close(); } catch { /* ignore */ }
+    try { tmp?.close(); } catch { /* ignore */ }
+    lock.close();
+  }
+}
+
+if (import.meta.main) {
+  try {
+    if (process.argv[2] === '--prune-before') {
+      const rawMs = process.argv[3], target = process.argv[4];
+      if (!rawMs || !target || !/^\d{1,13}$/.test(rawMs) || process.argv.length > 5) {
+        console.error('用法: node tools/lab-archive.ts --prune-before <ms> <dir>');
+        process.exitCode = 1;
+      } else {
+        console.log(JSON.stringify(pruneArchive(resolve(target), Number(rawMs))));
+      }
+    } else if (process.argv[2] && process.argv.length === 3 && !process.argv[2].startsWith('-')) {
+      console.log(JSON.stringify(archiveSegments(resolve(process.argv[2]))));
+    } else {
+      console.error('用法: node tools/lab-archive.ts <dir> | --prune-before <ms> <dir>');
+      process.exitCode = 1;
+    }
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  }
+}

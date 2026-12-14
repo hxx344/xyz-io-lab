@@ -16,7 +16,8 @@
     "sync": "node tools/lab-sync.ts",
     "report": "node --use-env-proxy tools/lab-report.ts",
     "rounds": "node tools/lab-rounds.ts",
-    "sim": "node tools/lab-strategy-replay.ts"
+    "sim": "node tools/lab-strategy-replay.ts",
+    "posttrade": "node tools/lab-posttrade.ts"
   },
   "devDependencies": {
     "@types/node": "24.12.0",

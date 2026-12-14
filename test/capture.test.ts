@@ -2,9 +2,13 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { exportServer, parseMarketContext, PORT, progressServer, progressState, publicExecution, tailAddress } from '../src/reference-capture.ts';
+import {
+  exportServer, fetchLadderLoopback, parseLadderEventsQuery, parseMarketContext, PORT,
+  progressServer, progressState, publicExecution, tailAddress, type LadderProxy,
+} from '../src/reference-capture.ts';
 import { listSegments, openSpool, readSegment } from '../src/reference-spool.ts';
 import { sync } from '../tools/lab-sync.ts';
 import { windowReport } from '../tools/lab-window.ts';
@@ -160,7 +164,7 @@ test('采集启动核实签名和内容，坏版退回旧版并在停止时封�
   assert.equal(readFileSync(join(dir, 'segments.closed'), 'utf8'), '4');
 });
 
-test('GET /v1/shadow 仅限专网对端、不含地址、拒绝回环，且支持 shadow-v1.json 持久化和 metaAndAssetCtxs 解析', t => {
+test('GET /v1/shadow 专网完整视图与回环 compactView 鉴权、限长及零 0x 保护，且支持持久化与 metaAndAssetCtxs', t => {
   const dir = fixture(t);
   const spool = openSpool(dir, 18);
   spool.write({ kind: 'connect' });
@@ -198,15 +202,82 @@ test('GET /v1/shadow 仅限专网对端、不含地址、拒绝回环，且支�
   assert.equal(parsed.policy, 'carry-v2');
   assert.equal(parsed.conservative.symbols.length, 11);
 
-  // 回环 progressServer 绝不开放 /v1/shadow
+  // 回环 progressServer (127.0.0.1:18744) 开放 GET /v1/shadow，但永远只输出 compactView 且受严格鉴权/尺寸/零 0x 约束
   const localSrv = progressServer(reloaded);
-  let localStatus = 200;
-  localSrv.emit('request', {
-    url: '/v1/shadow', method: 'GET',
-    socket: { localAddress: '127.0.0.1', remoteAddress: '127.0.0.1' },
-    headers: { 'x-xyz-lab': '1', host: '127.0.0.1:18744' },
-  }, { setHeader() {}, writeHead(n: number) { localStatus = n; return this; }, end() {} });
-  assert.equal(localStatus, 403);
+  const queryLocal = (overrides: {
+    url?: string; method?: string; localAddress?: string; remoteAddress?: string;
+    hostHeader?: string; origin?: string; labHeader?: string | undefined;
+  } = {}) => {
+    let status = 200, data: unknown;
+    const headers: Record<string, string | undefined> = {
+      host: overrides.hostHeader ?? '127.0.0.1:18744',
+      'x-xyz-lab': 'labHeader' in overrides ? overrides.labHeader : '1',
+      origin: overrides.origin,
+    };
+    const res = {
+      headersSent: false,
+      setHeader() {},
+      writeHead(n: number) { status = n; res.headersSent = true; return res; },
+      end(b?: unknown) { data = b; res.headersSent = true; },
+    };
+    localSrv.emit('request', {
+      url: overrides.url ?? '/v1/shadow',
+      method: overrides.method ?? 'GET',
+      socket: {
+        localAddress: overrides.localAddress ?? '127.0.0.1',
+        remoteAddress: overrides.remoteAddress ?? '127.0.0.1',
+      },
+      headers,
+    }, res);
+    return { status, data };
+  };
+
+  const localOk = queryLocal();
+  assert.equal(localOk.status, 200);
+  const localBody = String(localOk.data);
+  assert.ok(Buffer.byteLength(localBody) <= 32 * 1024);
+  assert.ok(!localBody.includes('0x') && !localBody.includes('0X'));
+  const localParsed = JSON.parse(localBody);
+  assert.equal(localParsed.schema, 1);
+  assert.equal(localParsed.policy, 'carry-v2');
+  assert.equal(Object.hasOwn(localParsed.conservative, 'symbols'), false);
+  assert.equal(typeof localParsed.minsToSettle, 'number');
+
+  // 回环鉴权失败均返回 403
+  assert.equal(queryLocal({ method: 'POST' }).status, 403);
+  assert.equal(queryLocal({ remoteAddress: '100.72.1.2' }).status, 403);
+  assert.equal(queryLocal({ hostHeader: 'localhost:18744' }).status, 403);
+  assert.equal(queryLocal({ origin: 'http://127.0.0.1:18744' }).status, 403);
+  assert.equal(queryLocal({ labHeader: undefined }).status, 403);
+  assert.equal(queryLocal({ url: '/v1/ladder/metrics' }).status, 403);
+
+  // compactView 异常、超 32 KiB 或含 0x/0X 时回环必须返回 503
+  const fakeProgress = (compactView: () => unknown) => progressServer({
+    ...reloaded,
+    shadow: { ...reloaded.shadow, compactView } as typeof reloaded.shadow,
+  });
+  for (const broken of [
+    () => { throw Error('boom'); },
+    () => null,
+    () => ({ schema: 1, pad: 'a'.repeat(33 * 1024) }),
+    () => ({ schema: 1, note: '0x1234' }),
+    () => ({ schema: 1, note: '0X1234' }),
+  ]) {
+    const srv = fakeProgress(broken);
+    let status = 200;
+    const res = {
+      headersSent: false,
+      setHeader() {},
+      writeHead(n: number) { status = n; res.headersSent = true; return res; },
+      end() { res.headersSent = true; },
+    };
+    srv.emit('request', {
+      url: '/v1/shadow', method: 'GET',
+      socket: { localAddress: '127.0.0.1', remoteAddress: '127.0.0.1' },
+      headers: { 'x-xyz-lab': '1', host: '127.0.0.1:18744' },
+    }, res);
+    assert.equal(status, 503);
+  }
 
   // metaAndAssetCtxs 解析
   const ctxs = parseMarketContext(
@@ -222,6 +293,166 @@ test('GET /v1/shadow 仅限专网对端、不含地址、拒绝回环，且支�
     [120.4, 120.5, 0.0001, 0.00025, false, true, true]);
   const muCtx = ctxs.get('MU')!;
   assert.deepEqual([muCtx.aMark, muCtx.aOracle, muCtx.aFund], [null, null, 0]);
+});
+
+test('18743 /v1/ladder/metrics 与 /v1/ladder/events 严格校验查询、鉴权、状态映射、大小与零 0x 过滤', async t => {
+  const dir = fixture(t);
+  const spool = openSpool(dir, 23);
+  spool.write({ kind: 'connect' });
+  spool.close();
+
+  // 查询解析白名单测试
+  assert.equal(parseLadderEventsQuery('/v1/ladder/events'), '/v1/events');
+  assert.equal(parseLadderEventsQuery('/v1/ladder/events?limit=200'), '/v1/events?limit=200');
+  assert.equal(parseLadderEventsQuery('/v1/ladder/events?after=abcdef012345:0'), '/v1/events?after=abcdef012345:0');
+  assert.equal(parseLadderEventsQuery('/v1/ladder/events?limit=50&after=abcdef012345:42'), '/v1/events?after=abcdef012345:42&limit=50');
+  for (const bad of [
+    '/v1/ladder/events?',
+    '/v1/ladder/events?foo=1',
+    '/v1/ladder/events?limit=0',
+    '/v1/ladder/events?limit=201',
+    '/v1/ladder/events?limit=01',
+    '/v1/ladder/events?limit=10&limit=20',
+    '/v1/ladder/events?after=ABCDEF012345:1',
+    '/v1/ladder/events?after=abcdef01234:1',
+    '/v1/ladder/events?after=abcdef012345:01',
+    '/v1/ladder/events?after=abcdef012345:-1',
+    '/v1/ladder/events?after=abcdef012345:1&after=abcdef012345:2',
+    '/v1/ladder/events?limit=10#frag',
+    '/v1/ladder/events#frag',
+    '/v1/ladder/events?' + 'a'.repeat(129),
+  ]) {
+    assert.equal(parseLadderEventsQuery(bad), null, `expected null for ${bad}`);
+  }
+
+  const forwarded: Array<{ path: string; timeoutMs: number; maxBytes: number }> = [];
+  let nextReply: Awaited<ReturnType<LadderProxy>> = { ok: true, status: 200, body: '{}' };
+  const proxy: LadderProxy = async (path, timeoutMs, maxBytes) => {
+    forwarded.push({ path, timeoutMs, maxBytes });
+    return nextReply;
+  };
+  const server = exportServer(dir, 23, host, peer, spool.reader, undefined, undefined, undefined, proxy);
+
+  const queryAsync = (url: string, remoteAddress = peer, method = 'GET', labHeader: string | null = '1') =>
+    new Promise<{ status: number; data: unknown; contentType: string | undefined }>(resolve => {
+      let status = 200, data: unknown, contentType: string | undefined;
+      const res = {
+        destroyed: false,
+        headersSent: false,
+        setHeader(k: string, v: string) { if (k.toLowerCase() === 'content-type') contentType = v; },
+        writeHead(n: number) { status = n; res.headersSent = true; return res; },
+        end(b?: unknown) { data = b; res.headersSent = true; resolve({ status, data, contentType }); },
+      };
+      server.emit('request', {
+        url, method,
+        socket: { localAddress: host, remoteAddress },
+        headers: { ...(labHeader !== null ? { 'x-xyz-lab': labHeader } : {}), host: host + ':' + PORT },
+      }, res);
+    });
+
+  // 鉴权失败 -> 403 且不转发
+  assert.equal((await queryAsync('/v1/ladder/metrics', '100.72.1.3')).status, 403);
+  assert.equal((await queryAsync('/v1/ladder/metrics', peer, 'POST')).status, 403);
+  assert.equal((await queryAsync('/v1/ladder/metrics', peer, 'GET', null)).status, 403);
+  assert.equal((await queryAsync('/v1/ladder/events', '100.72.1.3')).status, 403);
+  assert.equal((await queryAsync('/v1/ladder/events', peer, 'GET', null)).status, 403);
+  assert.equal(forwarded.length, 0);
+
+  // 非法 query -> 400 且绝不转发
+  assert.equal((await queryAsync('/v1/ladder/events?limit=999')).status, 400);
+  assert.equal((await queryAsync('/v1/ladder/events?after=bad:1')).status, 400);
+  assert.equal((await queryAsync('/v1/ladder/events?extra=1')).status, 400);
+  assert.equal((await queryAsync('/v1/ladder/events#x')).status, 400);
+  assert.equal(forwarded.length, 0);
+
+  // /v1/ladder/metrics 正常转发 (timeout 1200ms, maxBytes 8192)
+  const validMetrics = JSON.stringify({ schema: 1, at: Date.now(), bootId: 'abcdef012345', headSeq: 12 });
+  nextReply = { ok: true, status: 200, body: validMetrics };
+  const mOk = await queryAsync('/v1/ladder/metrics');
+  assert.equal(mOk.status, 200);
+  assert.equal(mOk.contentType, 'application/json');
+  assert.equal(mOk.data, validMetrics);
+  assert.deepEqual(forwarded.pop(), { path: '/v1/metrics', timeoutMs: 1200, maxBytes: 8192 });
+
+  // /v1/ladder/events 正常转发 (timeout 2000ms, maxBytes 262_144)
+  const validEvents = JSON.stringify({
+    schema: 1, at: Date.now(), bootId: 'abcdef012345', headSeq: 2,
+    cursor: 'abcdef012345:2', truncated: false, hasMore: false,
+    events: [{ schema: 1, bootId: 'abcdef012345', seq: 2, ts: Date.now(), type: 'fill' }],
+  });
+  nextReply = { ok: true, status: 200, body: validEvents };
+  const eOk = await queryAsync('/v1/ladder/events?after=abcdef012345:1&limit=100');
+  assert.equal(eOk.status, 200);
+  assert.equal(eOk.data, validEvents);
+  assert.deepEqual(forwarded.pop(), { path: '/v1/events?after=abcdef012345:1&limit=100', timeoutMs: 2000, maxBytes: 262_144 });
+
+  // 上游 403/404 -> 404 (兼容 pre-r23)
+  for (const upstreamStatus of [403, 404]) {
+    nextReply = { ok: true, status: upstreamStatus, body: '' };
+    assert.equal((await queryAsync('/v1/ladder/metrics')).status, 404);
+    assert.equal((await queryAsync('/v1/ladder/events')).status, 404);
+  }
+
+  // 上游超时/拒绝/坏 JSON/错 schema/缺 events/超限/含 0x 或 0X -> 503
+  const badMetricsReplies: Array<Awaited<ReturnType<LadderProxy>>> = [
+    { ok: false },
+    { ok: true, status: 500, body: '' },
+    { ok: true, status: 200, body: 'not-json' },
+    { ok: true, status: 200, body: JSON.stringify({ schema: 2 }) },
+    { ok: true, status: 200, body: JSON.stringify([1, 2]) },
+    { ok: true, status: 200, body: JSON.stringify({ schema: 1, pad: 'a'.repeat(9000) }) },
+    { ok: true, status: 200, body: JSON.stringify({ schema: 1, leak: '0xdead' }) },
+    { ok: true, status: 200, body: JSON.stringify({ schema: 1, leak: '0XDEAD' }) },
+  ];
+  for (const r of badMetricsReplies) {
+    nextReply = r;
+    assert.equal((await queryAsync('/v1/ladder/metrics')).status, 503);
+  }
+  const badEventsReplies: Array<Awaited<ReturnType<LadderProxy>>> = [
+    { ok: false },
+    { ok: true, status: 200, body: JSON.stringify({ schema: 1, events: 'not-array' }) },
+    { ok: true, status: 200, body: JSON.stringify({ schema: 2, events: [] }) },
+    { ok: true, status: 200, body: JSON.stringify({ schema: 1, events: [{ note: '0xabc' }] }) },
+    { ok: true, status: 200, body: JSON.stringify({ schema: 1, events: [{ note: '0XABC' }] }) },
+    { ok: true, status: 200, body: JSON.stringify({ schema: 1, events: ['x'.repeat(270_000)] }) },
+  ];
+  for (const r of badEventsReplies) {
+    nextReply = r;
+    assert.equal((await queryAsync('/v1/ladder/events')).status, 503);
+  }
+
+  // 真实回环 HTTP fetchLadderLoopback 冒烟：校验 X-XYZ-Lab 头、200/403/超限/超时
+  const seenHeaders: Array<string | string[] | undefined> = [];
+  const upstream = createServer((req, res) => {
+    seenHeaders.push(req.headers['x-xyz-lab']);
+    if (req.url === '/v1/metrics') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ schema: 1, ok: true }));
+    } else if (req.url === '/v1/pre-r23') {
+      res.writeHead(403).end();
+    } else if (req.url === '/v1/big') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ schema: 1, pad: 'z'.repeat(9000) }));
+    } else if (req.url === '/v1/slow') {
+      setTimeout(() => { if (!res.destroyed) { res.writeHead(200).end('{}'); } }, 400).unref();
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => { upstream.closeAllConnections(); upstream.close(() => resolve()); }));
+  const addr = upstream.address();
+  assert.ok(addr && typeof addr !== 'string');
+
+  const okRes = await fetchLadderLoopback('/v1/metrics', 1200, 8192, addr.port);
+  assert.deepEqual(okRes, { ok: true, status: 200, body: JSON.stringify({ schema: 1, ok: true }) });
+  assert.equal(seenHeaders[0], '1');
+  const preRes = await fetchLadderLoopback('/v1/pre-r23', 1200, 8192, addr.port);
+  assert.deepEqual(preRes, { ok: true, status: 403, body: '' });
+  const bigRes = await fetchLadderLoopback('/v1/big', 1200, 8192, addr.port);
+  assert.deepEqual(bigRes, { ok: false });
+  const slowRes = await fetchLadderLoopback('/v1/slow', 80, 8192, addr.port);
+  assert.deepEqual(slowRes, { ok: false });
 });
 
 test('publicExecution 支持 carry-v2 5 档、负平仓底线、可选资费垫/延迟字段并拒绝非法输入', () => {

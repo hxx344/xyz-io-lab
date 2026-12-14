@@ -64,6 +64,12 @@ install_ladder
 [[ $(systemctl show -p MainPID --value "$unit") == "$pid" ]]
 [[ $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18745/v1/ladder) == 403 ]]
 [[ $(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-XYZ-Lab: 1' http://127.0.0.1:18745/v1/ladder) == 403 ]]
+[[ $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18745/v1/metrics) == 403 ]]
+[[ $(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-XYZ-Lab: 1' http://127.0.0.1:18745/v1/metrics) == 403 ]]
+[[ $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18745/v1/events) == 403 ]]
+[[ $(curl -s -o /dev/null -w '%{http_code}' -H 'X-XYZ-Lab: 1' 'http://127.0.0.1:18745/v1/events?after=bad') == 400 ]]
+[[ $(curl -s -o /dev/null -w '%{http_code}' -H 'X-XYZ-Lab: 1' 'http://127.0.0.1:18745/v1/events?limit=201') == 400 ]]
+[[ $(curl -s -o /dev/null -w '%{http_code}' -H 'X-XYZ-Lab: 1' 'http://127.0.0.1:18745/v1/events?unknown=1') == 400 ]]
 for i in {1..10}; do
   answer=$(curl -fsS -H 'X-XYZ-Lab: 1' http://127.0.0.1:18745/v1/ladder)
   if [[ $answer == *'"reason":"network"'* ]]; then break; fi
@@ -71,6 +77,12 @@ for i in {1..10}; do
 done
 printf 'isolated state: %s\n' "$(node -e 'const r=JSON.parse(process.argv[1]);console.log(r.state,r.reason)' "$answer")"
 [[ $answer == *'"reason":"network"'* && $answer == *'"xyzQty":null'* && $answer != *'0x'* ]]
+metrics_out=$(curl -fsS -H 'X-XYZ-Lab: 1' http://127.0.0.1:18745/v1/metrics)
+[[ $metrics_out != *'0x'* && $metrics_out != *'0X'* && ${#metrics_out} -le 8192 ]]
+node -e 'const m=JSON.parse(process.argv[1]); if(m.schema!==1||m.algoVersion!=="carry-v3.5"||Object.keys(m).length!==15||!/^[0-9a-f]{12}$/.test(m.events?.bootId)) process.exit(1);' "$metrics_out"
+events_out=$(curl -fsS -H 'X-XYZ-Lab: 1' 'http://127.0.0.1:18745/v1/events?limit=50')
+[[ $events_out != *'0x'* && $events_out != *'0X'* && ${#events_out} -le 262144 ]]
+node -e 'const e=JSON.parse(process.argv[1]); if(e.schema!==1||!/^[0-9a-f]{12}$/.test(e.bootId)||!Array.isArray(e.events)||typeof e.truncated!=="boolean"||typeof e.hasMore!=="boolean") process.exit(1);' "$events_out"
 sudo -u nobody test ! -r /etc/xyz-io-ladder/agent
 sudo -u nobody test ! -r /var/lib/xyz-io-ladder/state.json
 sudo systemctl restart "$unit"
@@ -605,11 +617,13 @@ sudo grep -Fq '"lastStatus":"ignored"' /var/lib/xyz-io-ladder-updater/state.json
 cleanup_channel
 trap - EXIT
 
-# 夹具 8：/etc/xyz-io-ladder/flatten 权限隔离、18745 兼容与 --diagnose 输出
+# 夹具 8：/etc/xyz-io-ladder/flatten 权限隔离、18745 兼容、/v1/metrics modeFlags 与 --diagnose 输出
 sudo touch "$conf/flatten"
 sudo -u xyz-io-ladder test ! -w "$conf/flatten"
 wait_for '"reason":"paused"'
 [[ $answer == *'"state":"halted"'* && $answer == *'"reason":"paused"'* ]]
+metrics_flat=$(curl -fsS -H 'X-XYZ-Lab: 1' http://127.0.0.1:18745/v1/metrics)
+[[ $metrics_flat != *'0x'* && $metrics_flat == *'"flatten":true'* ]]
 diag_flat=$(sudo bash dist/isolated.sh --diagnose)
 grep -Fq 'flatten=yes' <<<"$diag_flat"
 grep -Fq 'updater_state=' <<<"$diag_flat"
@@ -618,6 +632,8 @@ grep -Fq '"cycleSide":"sellXyz"' <<<"$diag_flat"
 [[ $diag_flat != *'0x'* ]]
 sudo rm -- "$conf/flatten"
 wait_for '"state":"holding"'
+metrics_hold=$(curl -fsS -H 'X-XYZ-Lab: 1' http://127.0.0.1:18745/v1/metrics)
+[[ $metrics_hold != *'0x'* && $metrics_hold == *'"flatten":false'* ]]
 
 # 验证在线 --diagnose 与停机 --recover-uncertain（以及运行中、非空 WAL、partial 拦截）
 sudo systemctl stop "$unit"

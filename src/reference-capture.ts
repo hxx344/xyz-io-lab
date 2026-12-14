@@ -71,6 +71,12 @@ function sendBatch(res: ServerResponse, path: string, reader: Reader) {
 export const LAB_SYMBOLS = ['NVDA', 'DRAM', 'SNDK', 'EWY', 'MU', 'SOXL', 'NBIS'] as const;
 export const PROGRESS_PORT = 18744;
 const LOCAL = '127.0.0.1', POST_LIMIT = 4096, VIEW_LIMIT = 32 * 1024;
+const LADDER_PORT = 18745;
+const LADDER_METRICS_TIMEOUT_MS = 1200, LADDER_METRICS_MAX_BYTES = 8192;
+const LADDER_EVENTS_TIMEOUT_MS = 2000, LADDER_EVENTS_MAX_BYTES = 262_144;
+const LADDER_EVENTS_URL = /^\/v1\/ladder\/events(?:\?([^#]{1,128}))?$/;
+const LADDER_AFTER = /^[0-9a-f]{12}:(0|[1-9]\d{0,11})$/;
+const hasHexPrefix = (text: string) => text.includes('0x') || text.includes('0X');
 const stages = ['sync', 'replay', 'review', 'done', 'blocked'] as const;
 export type Stage = typeof stages[number];
 type Score = { symbol: string; samples: number; gaps: number; signals: number; entries: number;
@@ -512,7 +518,7 @@ async function receiveProgress(req: IncomingMessage, res: ServerResponse, progre
 
 function limitedServer(handler: (req: IncomingMessage, res: ServerResponse) => void) {
   const server = createServer({ requestTimeout: 5000, headersTimeout: 5000, maxHeaderSize: 4096 }, handler);
-  server.maxConnections = 4;
+  server.maxConnections = 12;
   server.maxRequestsPerSocket = 1;
   server.setTimeout(15_000);
   return server;
@@ -527,11 +533,22 @@ function authorized(req: IncomingMessage, local: string, remote: string, port: n
 export function progressServer(progress: Progress) {
   return limitedServer((req, res) => {
     if (!authorized(req, LOCAL, LOCAL, PROGRESS_PORT) || req.method !== 'GET' ||
-      (req.url !== '/v1/progress' && req.url !== '/v1/bands')) {
+      (req.url !== '/v1/progress' && req.url !== '/v1/bands' && req.url !== '/v1/shadow')) {
       res.writeHead(403).end(); return;
     }
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (req.url === '/v1/shadow') {
+      try {
+        const view = progress.shadow?.compactView(Date.now());
+        if (!view || typeof view !== 'object' || Array.isArray(view)) { res.writeHead(503).end(); return; }
+        const body = JSON.stringify(view);
+        if (Buffer.byteLength(body) > VIEW_LIMIT || hasHexPrefix(body)) { res.writeHead(503).end(); return; }
+        res.setHeader('Content-Type', 'application/json');
+        res.end(body);
+      } catch { if (!res.headersSent) res.writeHead(503).end(); }
+      return;
+    }
     try { sendProgress(req, res, progress); } catch { res.writeHead(503).end(); }
   });
 }
@@ -930,10 +947,90 @@ document.addEventListener('visibilitychange',refresh);refresh();
 </script></body></html>`.replaceAll('@nonce',nonce);
 }
 
+export type LadderProxyResult = { ok: true; status: number; body: string } | { ok: false };
+export type LadderProxy = (path: string, timeoutMs: number, maxBytes: number) => Promise<LadderProxyResult>;
+
+export function parseLadderEventsQuery(url: string): string | null {
+  const m = LADDER_EVENTS_URL.exec(url);
+  if (!m) return null;
+  if (m[1] === undefined) return '/v1/events';
+  let after: string | undefined, limit: number | undefined;
+  for (const pair of m[1].split('&')) {
+    const eq = pair.indexOf('=');
+    if (eq <= 0 || pair.indexOf('=', eq + 1) !== -1) return null;
+    const key = pair.slice(0, eq), val = pair.slice(eq + 1);
+    if (key === 'after') {
+      if (after !== undefined || !LADDER_AFTER.test(val)) return null;
+      after = val;
+    } else if (key === 'limit') {
+      if (limit !== undefined || !/^[1-9]\d{0,2}$/.test(val)) return null;
+      const n = Number(val);
+      if (!Number.isSafeInteger(n) || n < 1 || n > 200) return null;
+      limit = n;
+    } else {
+      return null;
+    }
+  }
+  const qs: string[] = [];
+  if (after !== undefined) qs.push('after=' + after);
+  if (limit !== undefined) qs.push('limit=' + limit);
+  return qs.length ? '/v1/events?' + qs.join('&') : '/v1/events';
+}
+
+export async function fetchLadderLoopback(path: string, timeoutMs: number, maxBytes: number, port = LADDER_PORT): Promise<LadderProxyResult> {
+  try {
+    const res = await new Promise<IncomingMessage>((resolve, reject) => {
+      const req = get({ hostname: LOCAL, port, path, agent: false, maxHeaderSize: 4096,
+        signal: AbortSignal.timeout(timeoutMs), headers: { 'X-XYZ-Lab': '1' } }, resolve);
+      req.on('error', reject);
+      req.on('upgrade', (_, socket) => { socket.destroy(); reject(Error('invalid')); });
+    });
+    const status = res.statusCode ?? 0;
+    if (status === 403 || status === 404) { res.destroy(); return { ok: true, status, body: '' }; }
+    if (status !== 200) { res.destroy(); return { ok: false }; }
+    const ct = res.headers['content-type'];
+    if (ct !== undefined && ct.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      res.destroy(); return { ok: false };
+    }
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    for await (const chunk of res) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buf.length;
+      if (bytes > maxBytes) { res.destroy(); return { ok: false }; }
+      chunks.push(buf);
+    }
+    if (!res.complete) return { ok: false };
+    const body = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes));
+    return { ok: true, status: 200, body };
+  } catch { return { ok: false }; }
+}
+
+function sendLadderProxy(res: ServerResponse, promise: Promise<LadderProxyResult>, maxBytes: number, requireEvents: boolean) {
+  void promise.then(result => {
+    if (res.destroyed || res.headersSent) return;
+    if (!result.ok) { res.writeHead(503).end(); return; }
+    if (result.status === 403 || result.status === 404) { res.writeHead(404).end(); return; }
+    if (result.status !== 200 || Buffer.byteLength(result.body) > maxBytes || hasHexPrefix(result.body)) {
+      res.writeHead(503).end(); return;
+    }
+    let parsed: unknown;
+    try { parsed = JSON.parse(result.body); } catch { res.writeHead(503).end(); return; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { res.writeHead(503).end(); return; }
+    const obj = parsed as Record<string, unknown>;
+    if (obj.schema !== 1 || (requireEvents && !Array.isArray(obj.events))) { res.writeHead(503).end(); return; }
+    res.setHeader('Content-Type', 'application/json');
+    res.end(result.body);
+  }, () => {
+    if (!res.destroyed && !res.headersSent) res.writeHead(503).end();
+  });
+}
+
 // 只接受指定设备直接发来的请求，不信任转发头。没有配置时不开端口。
 export function exportServer(dir: string, version: number, host: string, peer: string,
   reader = segmentReader(dir), metrics?: () => Record<string, unknown> | undefined,
-  progress = progressState(dir, version, reader, metrics), localReady = () => false) {
+  progress = progressState(dir, version, reader, metrics), localReady = () => false,
+  ladderProxy: LadderProxy = fetchLadderLoopback) {
   if (!tailAddress(host) || !tailAddress(peer) || host === peer) throw Error('专网地址无效');
   return limitedServer((req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -970,6 +1067,12 @@ export function exportServer(dir: string, version: number, host: string, peer: s
             res.end(JSON.stringify({ version, ...progress.bands.view(Date.now()), live, shadow: progress.shadow.compactView(Date.now()) }));
           }
         });
+      } else if (req.url === '/v1/ladder/metrics') {
+        sendLadderProxy(res, ladderProxy('/v1/metrics', LADDER_METRICS_TIMEOUT_MS, LADDER_METRICS_MAX_BYTES), LADDER_METRICS_MAX_BYTES, false);
+      } else if (req.url === '/v1/ladder/events' || req.url.startsWith('/v1/ladder/events?') || req.url.startsWith('/v1/ladder/events#')) {
+        const upstream = parseLadderEventsQuery(req.url);
+        if (!upstream) { res.writeHead(400).end(); return; }
+        sendLadderProxy(res, ladderProxy(upstream, LADDER_EVENTS_TIMEOUT_MS, LADDER_EVENTS_MAX_BYTES), LADDER_EVENTS_MAX_BYTES, true);
       } else if (req.url === '/v1/timing') {
         res.setHeader('Content-Type', 'application/octet-stream');
         res.end(timingBox());

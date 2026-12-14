@@ -14,7 +14,47 @@ import {
   MAX_CYCLE_CAP_USD, MAX_LAYER_NOTIONAL, MAX_RESCUES, opposite, orderBuyFirst, planImbalanceRescue, prepare,
   reconcileLayersToHedgedQty, tickToBooks, type Signal,
 } from './strategy.ts';
-import { DEFAULT_CASH_STOP_UNITS, periodCash, type LayerMeta, type State, type WalEntry } from './store.ts';
+import { DEFAULT_CASH_STOP_UNITS, periodCash, shortHash, type ExecEventLog, type ExecEventStats, type LayerMeta, type State, type WalEntry } from './store.ts';
+
+export const LADDER_RUNTIME_VERSION = 23;
+
+export type RejectCode =
+  | 'ioc_cancel' | 'oracle' | 'min_ntl' | 'margin' | 'reduce_only'
+  | 'tick' | 'oi_cap' | 'max_pos' | 'rate_limit' | 'other';
+
+export type LadderMetricsView = {
+  schema: 1;
+  at: number;
+  version: number | null;
+  algoVersion: typeof CARRY_ALGO_VERSION;
+  modeFlags: { paused: boolean; flatten: boolean; upgrading: boolean };
+  events: ExecEventStats;
+  session: {
+    startedAt: number;
+    fills: number;
+    zeroMisses: number;
+    partials: number;
+    rescues: number;
+    rejectsByCode: Record<string, number>;
+  };
+  lifetime: {
+    cycles: number;
+    cashUsdc: number | null;
+    feeUsdc: number | null;
+    fundingUsdc: number | null;
+    expectedRebateUsdc: number | null;
+  };
+  adverseSlipBp: { last: number | null; max: number | null; recent3: number[] };
+  prepMs: {
+    last: number | null; p50: number | null; p95: number | null;
+    lastDecision: number | null; lastSign: number | null; lastWal: number | null;
+  };
+  httpRttMs: { last: number | null; p50: number | null; p95: number | null };
+  unrealizedUsd: number | null;
+  periodCashUsdc: number | null;
+  topGateBlocks: Array<{ reason: string; count: number }>;
+  walBytes: number;
+};
 
 export interface Driver {
   user: string;
@@ -27,6 +67,9 @@ export interface Driver {
   appendWal?: (entry: WalEntry) => void;
   syncWalAsync?: () => Promise<void>;
   preopenWal?: () => void;
+  walBytes?: () => number;
+  events?: ExecEventLog;
+  version?: number | null;
   pause: () => boolean;
   upgrading?: () => boolean;
   flatten?: () => boolean;
@@ -80,6 +123,11 @@ const AUTH_ERROR_CODES = new Set([
 ]);
 
 const round4 = (v: number) => Math.round(v * 1e4) / 1e4;
+const round6 = (v: number) => Math.round(v * 1e6) / 1e6;
+const fin4 = (v: number | null | undefined): number | null => (typeof v === 'number' && Number.isFinite(v) ? round4(v) : null);
+const fin6 = (v: number | null | undefined): number | null => (typeof v === 'number' && Number.isFinite(v) ? round6(v) : null);
+const GATE_KEY_RE = /^[A-Za-z0-9_]{1,40}$/;
+const NON_BLOCK_REASONS = new Set(['open_confirmed', 'close_confirmed', 'mtm_stop', 'time_stop']);
 
 function percentile(values: readonly number[], p: number): number | null {
   if (!values.length) return null;
@@ -87,17 +135,122 @@ function percentile(values: readonly number[], p: number): number | null {
   return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
 }
 
-function hasOracleReject(raw: unknown): boolean {
+// 将 Hyperliquid 同步回执中的原始错误文案映射为脱敏固定白名单枚举，绝不透传原始字符串或地址。
+export function classifyExchangeErrorText(msg: string): RejectCode {
+  if (/oracle/i.test(msg)) return 'oracle';
+  if (/ioc|could not immediately match/i.test(msg)) return 'ioc_cancel';
+  if (/minimum value|min.*notional|minTradeNtl/i.test(msg)) return 'min_ntl';
+  if (/insufficient margin|perpMargin|margin/i.test(msg)) return 'margin';
+  if (/reduce.?only/i.test(msg)) return 'reduce_only';
+  if (/tick|invalid price|price.*tick/i.test(msg)) return 'tick';
+  if (/open interest|oi cap/i.test(msg)) return 'oi_cap';
+  if (/max.*position|perpMaxPosition/i.test(msg)) return 'max_pos';
+  if (/rate limit|too many/i.test(msg)) return 'rate_limit';
+  return 'other';
+}
+
+export function classifyExchangeErrors(raw: unknown): (RejectCode | null)[] {
   try {
     const r = record(raw), resp = record(r.response), data = record(resp.data);
-    for (const st of list(data.statuses)) {
+    return list(data.statuses).map(st => {
       if (st && typeof st === 'object' && 'error' in st && typeof (st as { error?: unknown }).error === 'string') {
-        if (/oracle/i.test((st as { error: string }).error)) return true;
+        const msg = (st as { error: string }).error;
+        return msg.length > 0 ? classifyExchangeErrorText(msg) : null;
       }
-    }
+      return null;
+    });
   } catch { /* receipts() 会做严格结构校验 */ }
-  return false;
+  return [];
 }
+
+type LegFillSummary = {
+  cloidHash: string | null;
+  oid: number | null;
+  placedAt: number | null;
+  statusAt: number | null;
+  firstFillAt: number | null;
+  lastFillAt: number | null;
+  fillCount: number;
+  filledQty: number;
+  vwapPx: number | null;
+  feeUsdc: number;
+  closedPnlUsdc: number;
+  tids: number[];
+  provenZeroRejected: boolean;
+};
+
+function summarizeLegOrder(
+  dex: Dex,
+  groupOrders: readonly Group['orders'][number][],
+  slice: readonly Proof['evidence']['orders'][number][],
+): LegFillSummary {
+  const ord = groupOrders.find(o => o.dex === dex);
+  const ev = ord ? slice.find(e => e.cloid === ord.cloid) : slice.find(e => e.dex === dex);
+  const rows = ev?.rows ?? [];
+  const vwap = rows.length ? fillVwapOf(rows) : null;
+  const firstFillAt = rows.length ? Math.min(...rows.map(f => f.time)) : null;
+  const lastFillAt = rows.length ? Math.max(...rows.map(f => f.time)) : null;
+  const feeUnits = rows.reduce((acc, f) => acc + parseUnits(f.fee), 0n);
+  const pnlUnits = rows.reduce((acc, f) => acc + parseUnits(f.closedPnl), 0n);
+  return {
+    cloidHash: ord ? shortHash(ord.cloid) : null,
+    oid: ev?.status?.oid ?? (rows[0]?.oid ?? null),
+    placedAt: ev?.status?.placed ?? null,
+    statusAt: ev?.status?.at ?? null,
+    firstFillAt,
+    lastFillAt,
+    fillCount: rows.length,
+    filledQty: vwap ? round6(Number(vwap.qtyUnits) / 1e8) : 0,
+    vwapPx: vwap ? round6(vwap.px) : null,
+    feeUsdc: round6(Number(feeUnits) / 1e8),
+    closedPnlUsdc: round6(Number(pnlUnits) / 1e8),
+    tids: rows.map(f => f.tid),
+    provenZeroRejected: Boolean(ev?.provenZeroRejected),
+  };
+}
+
+function legSlipBp(buy: boolean, refPx: number | null, fillPx: number | null): number | null {
+  if (!(refPx && refPx > 0 && fillPx && fillPx > 0)) return null;
+  const v = (buy ? (fillPx - refPx) : (refPx - fillPx)) / refPx * 10_000;
+  return Number.isFinite(v) ? round4(v) : null;
+}
+
+type CycleTrack = {
+  cycleId: number;
+  openAt: number;
+  side: 'buyXyz' | 'sellXyz';
+  maxLayers: number;
+  entries: number;
+  exits: number;
+  misses: number;
+  rescues: number;
+};
+
+type PendingDispatch = {
+  cycleId: number;
+  groupSeq: number;
+  action: 'open' | 'close' | 'reduce';
+  kind: 'entry' | 'exit';
+  side: 'buyXyz' | 'sellXyz';
+  xyzBuy: boolean;
+  xyzRefPx: number | null;
+  ioRefPx: number | null;
+  dispatchMono: number;
+  cloidHash: { xyz: string | null; io: string | null };
+  emittedConflict?: boolean;
+};
+
+type DispatchContext = {
+  limitCushionBp: number;
+  usingWsTick: boolean;
+  depth1kOk: boolean;
+  enrichedTick?: LiveBookTick | null;
+  booksPair?: Pair<ReturnType<typeof tickToBooks>['xyz']>;
+  rescueAttempt?: number;
+  rescueBranch?: 'A' | 'B' | 'full' | 'single';
+  rescueBookSrc?: 'ws' | 'rest' | 'anchor';
+  unrealizedUsd?: number | null;
+};
 
 // 计算当前活跃 LIFO 在仓名义额（按每笔开仓实际成交额入栈、平仓出栈），避免累计开仓额误伤正常高抛低吸。
 function activeLifoNotional(groups: readonly Group[], evidenceOrders: Proof['evidence']['orders']): Pair<bigint> {
@@ -295,6 +448,14 @@ export function engine(s: State, api: Driver) {
     s.stop = next;
     if (prev !== next) {
       emitLog('stop', causeCode, { from: prev ?? 'null', to: next ?? 'null', cycles: s.cycles }, 0);
+      emitEvent('lifecycle', {
+        event: next ? 'stop_set' : 'stop_healed',
+        code: causeCode,
+        stop: next,
+        layers: activeLayerCount(),
+        cycles: s.cycles,
+        cashUsdc: totals ? round6(Number(cash(totals)) / 1e8) : null,
+      });
     }
   }
   function scheduleReconcileBackoff() {
@@ -369,6 +530,150 @@ export function engine(s: State, api: Driver) {
   let lastSignMs: number | null = null;
   let lastWalMs: number | null = null;
   let lastTotalMs: number | null = null;
+  const httpRttSamples: number[] = [];
+  let lastHttpRttMs: number | null = null;
+
+  const startedAt = Date.now();
+  const runtimeVersion = api.version === undefined ? LADDER_RUNTIME_VERSION : api.version;
+  const fallbackBootId = randomBytes(6).toString('hex');
+  let startLifecycleEmitted = false;
+  const sessionStats = {
+    fills: 0,
+    zeroMisses: 0,
+    partials: 0,
+    rescues: 0,
+    rejectsByCode: {} as Record<string, number>,
+  };
+  let lastAdverseSlipBp: number | null = null;
+  let maxAdverseSlipBp: number | null = null;
+  const recent3AdverseSlips: number[] = (() => {
+    const saved = (s.estimatorState as { recentFillSlips?: unknown } | undefined)?.recentFillSlips;
+    return Array.isArray(saved)
+      ? saved.filter((v): v is number => typeof v === 'number' && Number.isFinite(v)).slice(-3).map(round4)
+      : [];
+  })();
+
+  let gateWindowStart = Date.now();
+  let gateWindowTicks = 0;
+  let gateWindowSyncTicks = 0;
+  let gateWindowReasons: Record<string, number> = {};
+  const recentGateBuckets: Array<Record<string, number>> = [];
+
+  let cycleTrack: CycleTrack | null = s.cycle ? (() => {
+    const activeG = s.cycle.intent.groups.filter(g => !g.notSent && g.kind !== 'cancel');
+    return {
+      cycleId: s.cycle.intent.at,
+      openAt: s.cycle.intent.at,
+      side: s.cycle.side,
+      maxLayers: activeLayerCount(),
+      entries: activeG.filter(g => g.kind === 'entry').length,
+      exits: activeG.filter(g => g.kind === 'exit').length,
+      misses: s.cycle.lastMiss ? 1 : 0,
+      rescues: s.cycle.rescues,
+    };
+  })() : null;
+  let pendingDispatch: PendingDispatch | null = null;
+
+  function emitEvent(type: Parameters<ExecEventLog['append']>[0], payload: Record<string, unknown>) {
+    if (!api.events || isUpgradeFrozen()) return;
+    api.events.append(type, payload);
+  }
+
+  function maybeEmitStartLifecycle() {
+    if (startLifecycleEmitted || isUpgradeFrozen()) return;
+    startLifecycleEmitted = true;
+    emitEvent('lifecycle', {
+      event: 'start',
+      code: null,
+      stop: s.stop,
+      layers: activeLayerCount(),
+      cycles: s.cycles,
+      cashUsdc: totals ? round6(Number(cash(totals)) / 1e8) : null,
+    });
+  }
+
+  function recordLifecycle(event: string, code: string | null = null) {
+    emitEvent('lifecycle', {
+      event,
+      code,
+      stop: s.stop,
+      layers: activeLayerCount(),
+      cycles: s.cycles,
+      cashUsdc: totals ? round6(Number(cash(totals)) / 1e8) : null,
+    });
+  }
+
+  function recordHttpRtt(ms: number | null) {
+    if (ms === null || !Number.isFinite(ms) || ms < 0) return;
+    const v = round4(ms);
+    lastHttpRttMs = v;
+    httpRttSamples.push(v);
+    if (httpRttSamples.length > 64) httpRttSamples.shift();
+  }
+
+  function recordAdverseSlip(slipBp: number) {
+    if (!Number.isFinite(slipBp)) return;
+    const v = round4(Math.max(-1000, Math.min(1000, slipBp)));
+    lastAdverseSlipBp = v;
+    maxAdverseSlipBp = maxAdverseSlipBp === null ? v : Math.max(maxAdverseSlipBp, v);
+    recent3AdverseSlips.push(v);
+    if (recent3AdverseSlips.length > 3) recent3AdverseSlips.shift();
+  }
+
+  function emitCircuitEvent(trigger: 'adverse_slippage' | 'oracle_reject' | 'single_leg' | 'clean_fill_reset', adverseSlipBp: number | null) {
+    const snap = estimator.snapshot();
+    emitEvent('circuit', {
+      trigger,
+      cbStage: snap.cbStage,
+      cbUntil: snap.cbUntil,
+      adverseSlipBp: fin4(adverseSlipBp),
+      recent3Slips: [...recent3AdverseSlips],
+    });
+  }
+
+  function recordGateBlock(code: string) {
+    if (!GATE_KEY_RE.test(code) || code.includes('0x') || code.includes('0X')) return;
+    gateWindowReasons[code] = (gateWindowReasons[code] ?? 0) + 1;
+  }
+
+  function flushGateSummary(now: number, force = false) {
+    if (isUpgradeFrozen()) return;
+    if (!force && now - gateWindowStart < 60_000) return;
+    if (gateWindowTicks > 0 || Object.keys(gateWindowReasons).length > 0) {
+      const snap = estimator.snapshot();
+      emitEvent('gate_summary', {
+        windowMs: Math.max(0, now - gateWindowStart),
+        ticks: gateWindowTicks,
+        syncTicks: gateWindowSyncTicks,
+        byReason: { ...gateWindowReasons },
+        fairBasisBp: fin4(snap.fairBasisBp),
+        sigmaBp: fin4(snap.sigmaBp),
+        baRtBp: fin4(snap.baRtBp),
+        ewmaBaRtBp: fin4(snap.ewmaBaRtBp),
+        carryBph: fin4(snap.carryBuyBph),
+      });
+      recentGateBuckets.push(gateWindowReasons);
+      if (recentGateBuckets.length > 5) recentGateBuckets.shift();
+    }
+    gateWindowStart = now;
+    gateWindowTicks = 0;
+    gateWindowSyncTicks = 0;
+    gateWindowReasons = {};
+  }
+
+  function computeTopGateBlocks(): Array<{ reason: string; count: number }> {
+    const totalsMap = new Map<string, number>();
+    for (const bucket of [...recentGateBuckets, gateWindowReasons]) {
+      for (const [k, v] of Object.entries(bucket)) {
+        if (NON_BLOCK_REASONS.has(k) || !GATE_KEY_RE.test(k) || v <= 0) continue;
+        totalsMap.set(k, (totalsMap.get(k) ?? 0) + v);
+      }
+    }
+    return [...totalsMap.entries()]
+      .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
+      .slice(0, 8)
+      .map(([r, c]) => ({ reason: r, count: c }));
+  }
 
   let bgTimer: NodeJS.Timeout | null = null;
   let bgRunning = false;
@@ -734,8 +1039,47 @@ export function engine(s: State, api: Driver) {
           proof = p;
           if (cycle.rescues >= MAX_RESCUES) {
             setStop('partial', 'SINGLE_LEG_RESCUE_EXHAUSTED');
+            const cbPrev = estimator.snapshot();
             estimator.recordReject(Date.now(), 'singleLeg');
             syncCircuitState();
+            const cbNext = estimator.snapshot();
+            if (cbNext.cbUntil !== cbPrev.cbUntil || cbNext.cbStage !== cbPrev.cbStage) {
+              emitCircuitEvent('single_leg', null);
+            }
+          }
+          if (pendingDispatch && pendingDispatch.groupSeq === last.seq) {
+            const pd = pendingDispatch;
+            pendingDispatch = null;
+            const rejSlice = p.evidence.orders.slice(-last.orders.length);
+            const legs = {
+              xyz: summarizeLegOrder('xyz', last.orders, rejSlice),
+              io: summarizeLegOrder('io', last.orders, rejSlice),
+            };
+            sessionStats.partials++;
+            emitEvent('reconcile', {
+              cycleId: pd.cycleId,
+              groupSeq: pd.groupSeq,
+              action: pd.action,
+              kind: pd.kind,
+              side: pd.side,
+              reconcileMs: round4(performance.now() - pd.dispatchMono),
+              outcome: 'single_leg',
+              issue: p.issue,
+              wasHalted: true,
+              isBalanced: false,
+              activeLayers: activeLayerCount(),
+              netXyz: round6(Number(p.net.xyz) / 1e8),
+              netIo: round6(Number(p.net.io) / 1e8),
+              legs,
+              legFillDeltaMs: null,
+              xyzRefPx: fin6(pd.xyzRefPx),
+              ioRefPx: fin6(pd.ioRefPx),
+              xyzSlipBp: legSlipBp(pd.xyzBuy, pd.xyzRefPx, legs.xyz.vwapPx),
+              ioSlipBp: legSlipBp(!pd.xyzBuy, pd.ioRefPx, legs.io.vwapPx),
+              adverseSlipBp: null,
+              slipTripped: false,
+              realizedExecSpreadBp: null,
+            });
           }
           checked = Date.now();
           resetReconcileBackoff();
@@ -748,6 +1092,40 @@ export function engine(s: State, api: Driver) {
           if (!s.stop) {
             setStop('uncertain', p.issue ?? 'RECONCILE_CONFLICT');
             save();
+          }
+          if (pendingDispatch && pendingDispatch.groupSeq === last.seq && !pendingDispatch.emittedConflict) {
+            pendingDispatch.emittedConflict = true;
+            const pd = pendingDispatch;
+            const confSlice = p.evidence.orders.slice(-last.orders.length);
+            const legs = {
+              xyz: summarizeLegOrder('xyz', last.orders, confSlice),
+              io: summarizeLegOrder('io', last.orders, confSlice),
+            };
+            emitEvent('reconcile', {
+              cycleId: pd.cycleId,
+              groupSeq: pd.groupSeq,
+              action: pd.action,
+              kind: pd.kind,
+              side: pd.side,
+              reconcileMs: round4(performance.now() - pd.dispatchMono),
+              outcome: 'conflict',
+              issue: p.issue ?? 'RECONCILE_CONFLICT',
+              wasHalted: Boolean(intent.halt),
+              isBalanced: p.net.xyz === -p.net.io,
+              activeLayers: activeLayerCount(),
+              netXyz: round6(Number(p.net.xyz) / 1e8),
+              netIo: round6(Number(p.net.io) / 1e8),
+              legs,
+              legFillDeltaMs: legs.xyz.firstFillAt !== null && legs.io.firstFillAt !== null
+                ? legs.io.firstFillAt - legs.xyz.firstFillAt : null,
+              xyzRefPx: fin6(pd.xyzRefPx),
+              ioRefPx: fin6(pd.ioRefPx),
+              xyzSlipBp: legSlipBp(pd.xyzBuy, pd.xyzRefPx, legs.xyz.vwapPx),
+              ioSlipBp: legSlipBp(!pd.xyzBuy, pd.ioRefPx, legs.io.vwapPx),
+              adverseSlipBp: null,
+              slipTripped: false,
+              realizedExecSpreadBp: null,
+            });
           }
           emitLog('reconcile', p.issue ?? 'RECONCILE_CONFLICT', { hardConflict: true, failures, retryMs, stop: s.stop ?? 'null' });
         } else {
@@ -820,13 +1198,20 @@ export function engine(s: State, api: Driver) {
 
       const lastGroupFilled = !missedLast && lastSlice.length > 0 && lastSlice.every(o => o.status && o.status.qty > 0n);
       const wasHalted = intent.halt;
+      let fillAdverseSlipBp: number | null = null;
+      let slipTripped = false;
 
       if (p.fills && (!isBalanced || activeOverCap)) {
         intent.halt = true;
         if (cycle.rescues >= MAX_RESCUES) {
           setStop('partial', activeOverCap ? 'OVER_CAP' : 'RESCUE_EXHAUSTED');
+          const cbPrev = estimator.snapshot();
           estimator.recordReject(Date.now(), 'singleLeg');
           syncCircuitState();
+          const cbNext = estimator.snapshot();
+          if (cbNext.cbUntil !== cbPrev.cbUntil || cbNext.cbStage !== cbPrev.cbStage) {
+            emitCircuitEvent('single_leg', null);
+          }
         }
         save();
       } else if (p.fills && isBalanced && (partial || wasHalted)) {
@@ -841,15 +1226,19 @@ export function engine(s: State, api: Driver) {
         intent.halt = false;
         cycle.rescues = 0;
         if (awaitingFillCheck || wasHalted || partial) {
+          const cbPrev = estimator.snapshot();
           estimator.recordReject(Date.now(), 'singleLeg');
           syncCircuitState();
+          const cbNext = estimator.snapshot();
+          if (cbNext.cbUntil !== cbPrev.cbUntil || cbNext.cbStage !== cbPrev.cbStage) {
+            emitCircuitEvent('single_leg', null);
+          }
         }
         save();
       } else {
         if (alignedMeta !== null) s.layersMeta = alignedMeta;
         if (awaitingFillCheck && p.fills && lastGroupFilled && !wasHalted) {
           // 仅对常规干净双腿成交计算净逆向价差滑点并先经 recordFillSlippage 护栏；未触发熔断时再调 recordCleanFill（绝不对追平/部分成交计入）。
-          let fillAdverseSlipBp: number | null = null;
           if (last.kind === 'entry') {
             fillAdverseSlipBp = openReconcile.adverseSlipBp;
           } else if (last.kind === 'exit' && exitRef) {
@@ -861,18 +1250,84 @@ export function engine(s: State, api: Driver) {
               fillAdverseSlipBp = calcAdverseSlipBp(exitRef.xyzBuy, exitRef.xyzRefPx, exitRef.ioRefPx, xVwap.px, iVwap.px);
             }
           }
-          const slipTripped = fillAdverseSlipBp !== null
+          if (fillAdverseSlipBp !== null) recordAdverseSlip(fillAdverseSlipBp);
+          const cbBefore = estimator.snapshot();
+          slipTripped = fillAdverseSlipBp !== null
             ? estimator.recordFillSlippage(Date.now(), fillAdverseSlipBp)
             : false;
           if (slipTripped) {
             syncCircuitState();
             emitLog('circuit', 'ADVERSE_SLIPPAGE_CIRCUIT', { adverseSlipBp: round4(fillAdverseSlipBp!) }, 0);
+            emitCircuitEvent('adverse_slippage', fillAdverseSlipBp);
           } else {
             // 仅当本次发单真正产生干净双腿成交且未触发滑点熔断时清零熔断退避等级，防止持仓期 oracleRejected 或滑点熔断当笔误清 cbStage。
             estimator.recordCleanFill();
             syncCircuitState();
+            if (cbBefore.cbStage > 0) {
+              emitCircuitEvent('clean_fill_reset', fillAdverseSlipBp);
+            }
           }
         }
+      }
+      if (cycleTrack) {
+        const curLayers = activeLayerCount();
+        if (curLayers > cycleTrack.maxLayers) cycleTrack.maxLayers = curLayers;
+      }
+      if (pendingDispatch && pendingDispatch.groupSeq === last.seq) {
+        const pd = pendingDispatch;
+        pendingDispatch = null;
+        const legs = {
+          xyz: summarizeLegOrder('xyz', last.orders, lastSlice),
+          io: summarizeLegOrder('io', last.orders, lastSlice),
+        };
+        const isZeroMiss = missedLast || (lastIsZero && p.flat);
+        const outcome: 'full' | 'partial' | 'single_leg' | 'zero_miss' | 'rescued' =
+          isZeroMiss ? 'zero_miss'
+            : (p.fills && (!isBalanced || activeOverCap))
+              ? ((legs.xyz.filledQty === 0 || legs.io.filledQty === 0) ? 'single_leg' : 'partial')
+            : (p.fills && isBalanced && (partial || wasHalted)) ? 'rescued'
+            : 'full';
+        if (outcome === 'full') sessionStats.fills++;
+        else if (outcome === 'zero_miss') {
+          sessionStats.zeroMisses++;
+          if (cycleTrack) cycleTrack.misses++;
+        } else if (outcome === 'partial' || outcome === 'single_leg') sessionStats.partials++;
+        else if (outcome === 'rescued') sessionStats.rescues++;
+        const xSlip = legSlipBp(pd.xyzBuy, pd.xyzRefPx, legs.xyz.vwapPx);
+        const iSlip = legSlipBp(!pd.xyzBuy, pd.ioRefPx, legs.io.vwapPx);
+        const effAdvSlip = fillAdverseSlipBp !== null
+          ? round4(fillAdverseSlipBp)
+          : (xSlip !== null && iSlip !== null ? round4(xSlip + iSlip) : null);
+        const realizedExecSpreadBp = legs.xyz.vwapPx && legs.io.vwapPx
+          ? round4(pd.xyzBuy
+              ? (legs.io.vwapPx / legs.xyz.vwapPx - 1) * 10_000
+              : (legs.xyz.vwapPx / legs.io.vwapPx - 1) * 10_000)
+          : null;
+        emitEvent('reconcile', {
+          cycleId: pd.cycleId,
+          groupSeq: pd.groupSeq,
+          action: pd.action,
+          kind: pd.kind,
+          side: pd.side,
+          reconcileMs: round4(performance.now() - pd.dispatchMono),
+          outcome,
+          issue: p.issue,
+          wasHalted,
+          isBalanced,
+          activeLayers: activeLayerCount(),
+          netXyz: round6(Number(p.net.xyz) / 1e8),
+          netIo: round6(Number(p.net.io) / 1e8),
+          legs,
+          legFillDeltaMs: legs.xyz.firstFillAt !== null && legs.io.firstFillAt !== null
+            ? legs.io.firstFillAt - legs.xyz.firstFillAt : null,
+          xyzRefPx: fin6(pd.xyzRefPx),
+          ioRefPx: fin6(pd.ioRefPx),
+          xyzSlipBp: xSlip,
+          ioSlipBp: iSlip,
+          adverseSlipBp: effAdvSlip,
+          slipTripped,
+          realizedExecSpreadBp,
+        });
       }
       awaitingFillCheck = false;
       proof = p;
@@ -894,11 +1349,43 @@ export function engine(s: State, api: Driver) {
         totals = accountTotals(s.total, p, settlement.total);
         if (periodCash(s, totals) <= cashStopUnits && s.stop !== 'partial') setStop('loss', 'CASH_STOP_LINE');
         if (p.flat) {
-          if (p.fills && !wasHalted && !partial) s.cycles++;
+          const countedCycle = Boolean(p.fills && !wasHalted && !partial);
+          if (p.fills > 0) {
+            const posIoDelta = parseUnits(totals.positiveIo) - parseUnits(s.total.positiveIo);
+            const cashDelta = cash(totals) - cash(s.total);
+            const closeAt = Date.now();
+            const tr = cycleTrack;
+            const nextCycles = countedCycle ? s.cycles + 1 : s.cycles;
+            emitEvent('cycle_close', {
+              cycleId: intent.at,
+              openAt: tr?.openAt ?? intent.at,
+              closeAt,
+              durationMs: Math.max(0, closeAt - (tr?.openAt ?? intent.at)),
+              side: cycle.side,
+              maxLayers: tr?.maxLayers ?? 0,
+              entries: tr?.entries ?? 0,
+              exits: tr?.exits ?? 0,
+              misses: tr?.misses ?? 0,
+              rescues: tr?.rescues ?? cycle.rescues,
+              wasHalted,
+              partial,
+              countedCycle,
+              cyclesTotal: nextCycles,
+              grossUsdc: round6(Number(p.pnl) / 1e8),
+              feeUsdc: round6(Number(p.fee) / 1e8),
+              fundingUsdc: round6(Number(settlement.total) / 1e8),
+              positiveIoUsdc: round6(Number(posIoDelta) / 1e8),
+              expectedRebateUsdc: round6(Number(posIoDelta * 13n) / 1e9),
+              cashDeltaUsdc: round6(Number(cashDelta) / 1e8),
+              fundingHours: settlement.byHour.size,
+            });
+          }
+          if (countedCycle) s.cycles++;
           s.total = totals;
           s.cycle = null;
           s.layersMeta = [];
           s.appliedFundingHours = [];
+          cycleTrack = null;
           cachedSettlement = null;
           cycleFundingTracked = 0n;
           s.cycleFundingUnits = '0';
@@ -1245,6 +1732,7 @@ export function engine(s: State, api: Driver) {
     tick: LiveBookTick | null,
     t0: number,
     tDecision: number,
+    dispatchCtx?: DispatchContext,
   ) {
     const opening = signal?.kind === 'open';
     const nonce = Date.now();
@@ -1271,6 +1759,7 @@ export function engine(s: State, api: Driver) {
       (!opening || (!external && !api.pause() && !isFlatten()));
     if (!stillFresh) {
       if (opening) counts.moved++;
+      recordGateBlock('still_fresh_expired');
       reason = 'stale';
       return;
     }
@@ -1295,18 +1784,46 @@ export function engine(s: State, api: Driver) {
       createdIntent = newIntent;
       cachedSettlement = null;
       s.cycle = { bands: signal.bands, side: signal.side, rescues: 0, intent: newIntent };
+      cycleTrack = {
+        cycleId: nonce,
+        openAt: nonce,
+        side: signal.side,
+        maxLayers: 1,
+        entries: 0,
+        exits: 0,
+        misses: 0,
+        rescues: 0,
+      };
     }
     s.cycle.intent.groups.push(g);
-    if (!signal) s.cycle.rescues++;
+    if (!signal) {
+      s.cycle.rescues++;
+      if (cycleTrack) cycleTrack.rescues++;
+    } else if (cycleTrack) {
+      if (opening) cycleTrack.entries++;
+      else cycleTrack.exits++;
+    }
     s.nonce = nonce;
     s.action = signal?.kind ?? 'reduce';
 
+    const xyzOrd = g.orders.find(o => o.dex === 'xyz');
+    const ioOrd = g.orders.find(o => o.dex === 'io');
+    const featTick = dispatchCtx?.enrichedTick ?? tick;
+    const xyzRefPx: number | null = xyzOrd
+      ? (tick ? (xyzOrd.buy ? tick.aAsk0 : tick.aBid0)
+          : dispatchCtx?.booksPair ? Number(xyzOrd.buy ? dispatchCtx.booksPair.xyz.ask : dispatchCtx.booksPair.xyz.bid)
+          : Number(xyzOrd.price))
+      : null;
+    const ioRefPx: number | null = ioOrd
+      ? (tick ? (ioOrd.buy ? tick.bAsk0 : tick.bBid0)
+          : dispatchCtx?.booksPair ? Number(ioOrd.buy ? dispatchCtx.booksPair.io.ask : dispatchCtx.booksPair.io.bid)
+          : Number(ioOrd.price))
+      : null;
+
     let layerMeta: LayerMeta | undefined;
-    if (opening && signal) {
-      const xyzOrd = g.orders.find(o => o.dex === 'xyz')!;
-      const ioOrd = g.orders.find(o => o.dex === 'io')!;
-      const xyzPx = tick ? (xyzOrd.buy ? tick.aAsk0 : tick.aBid0) : Number(xyzOrd.price);
-      const ioPx = tick ? (ioOrd.buy ? tick.bAsk0 : tick.bBid0) : Number(ioOrd.price);
+    if (opening && signal && xyzOrd && ioOrd) {
+      const xyzPx = xyzRefPx ?? Number(xyzOrd.price);
+      const ioPx = ioRefPx ?? Number(ioOrd.price);
       const qtyNum = Number(xyzOrd.size);
       const openEdgeBp = signal.decision?.execOpenBp ??
         (signal.side === 'buyXyz' ? (ioPx / xyzPx - 1) * 10_000 : (xyzPx / ioPx - 1) * 10_000);
@@ -1327,11 +1844,7 @@ export function engine(s: State, api: Driver) {
       s.layersMeta.push(layerMeta);
       pendingExitRef = null;
     } else if (!opening && signal) {
-      const xyzOrd = g.orders.find(o => o.dex === 'xyz');
-      const ioOrd = g.orders.find(o => o.dex === 'io');
-      if (xyzOrd && ioOrd) {
-        const xyzRefPx = tick ? (xyzOrd.buy ? tick.aAsk0 : tick.aBid0) : Number(xyzOrd.price);
-        const ioRefPx = tick ? (ioOrd.buy ? tick.bAsk0 : tick.bBid0) : Number(ioOrd.price);
+      if (xyzOrd && ioOrd && xyzRefPx !== null && ioRefPx !== null) {
         pendingExitRef = { seq: g.seq, xyzBuy: xyzOrd.buy, xyzRefPx, ioRefPx };
       } else {
         pendingExitRef = null;
@@ -1373,8 +1886,12 @@ export function engine(s: State, api: Driver) {
       }
 
       const tWal = performance.now();
+      const decisionMs = tDecision - t0;
+      const signMs = tSign - tDecision;
+      const walMs = tWal - tSign;
+      const prepTotalMs = tWal - t0;
       if (signal) {
-        recordPrep(tDecision - t0, tSign - tDecision, tWal - tSign, tWal - t0);
+        recordPrep(decisionMs, signMs, walMs, prepTotalMs);
       }
 
       pending = true;
@@ -1387,21 +1904,163 @@ export function engine(s: State, api: Driver) {
       reason = 'checking';
       if (opening) counts.submitted++;
 
-      // 发出 POST /exchange 后立刻非阻塞刷盘 WAL，绝不阻塞发单前热路径。
+      // 发出 POST /exchange 后立刻非阻塞刷盘 WAL，绝不阻塞发单前热路径（热路径零 exec-events.jsonl I/O）。
+      const tExchangeStart = performance.now();
       const exchangeCall = t.exchange(payload, g.seq);
       void api.syncWalAsync?.();
+      let rejectCodes: (RejectCode | null)[] = [];
+      let ackError: string | null = null;
       try {
         const rawReply = await exchangeCall;
-        if (hasOracleReject(rawReply)) {
+        rejectCodes = classifyExchangeErrors(rawReply);
+        for (const rc of rejectCodes) {
+          if (rc) sessionStats.rejectsByCode[rc] = (sessionStats.rejectsByCode[rc] ?? 0) + 1;
+        }
+        if (rejectCodes.includes('oracle')) {
+          const cbPrev = estimator.snapshot();
           estimator.recordReject(Date.now(), 'oracle');
           syncCircuitState();
+          const cbNext = estimator.snapshot();
+          if (cbNext.cbUntil !== cbPrev.cbUntil || cbNext.cbStage !== cbPrev.cbStage) {
+            emitCircuitEvent('oracle_reject', null);
+          }
         }
         g.ack = receipts(rawReply, g);
       } catch (err) {
-        setStop(s.stop ?? 'uncertain', codeOf(err));
+        ackError = codeOf(err);
+        setStop(s.stop ?? 'uncertain', ackError);
       }
+      const exTiming = t.exchangeTiming?.(g.seq);
+      const ackMs = exTiming?.ackMs ?? round4(performance.now() - tExchangeStart);
+      recordHttpRtt(ackMs);
       if (uncertain(g)) setStop(s.stop ?? 'uncertain', 'UNCERTAIN_ACK');
       save();
+
+      const cloidHash = {
+        xyz: xyzOrd ? shortHash(xyzOrd.cloid) : null,
+        io: ioOrd ? shortHash(ioOrd.cloid) : null,
+      };
+      const cycleId = s.cycle.intent.at;
+      const xyzBuy = xyzOrd ? xyzOrd.buy : (ioOrd ? !ioOrd.buy : s.cycle.side === 'buyXyz');
+      const groupKind: 'entry' | 'exit' = opening ? 'entry' : 'exit';
+      pendingDispatch = {
+        cycleId,
+        groupSeq: g.seq,
+        action: s.action,
+        kind: groupKind,
+        side: s.cycle.side,
+        xyzBuy,
+        xyzRefPx,
+        ioRefPx,
+        dispatchMono: tExchangeStart,
+        cloidHash,
+      };
+
+      const d = signal?.decision;
+      const snap = estimator.snapshot();
+      const mTick = featTick ? carryV2BookMetrics(featTick) : null;
+      const topMeta = !opening && s.layersMeta?.length ? s.layersMeta[s.layersMeta.length - 1] : null;
+      const expectedExecSpreadBp = xyzRefPx && ioRefPx
+        ? round4(xyzBuy ? (ioRefPx / xyzRefPx - 1) * 10_000 : (xyzRefPx / ioRefPx - 1) * 10_000)
+        : null;
+      const triggerReason = !signal ? 'rescue'
+        : signal.flatten ? 'flatten'
+        : d?.reason ?? (opening ? 'open_confirmed' : 'close_confirmed');
+      const features = signal ? {
+        basisBp: fin4(d?.basisBp ?? mTick?.basisBp),
+        fairBasisBp: fin4(d?.fairBasisBp ?? snap.fairBasisBp),
+        sigmaBp: fin4(d?.sigmaBp ?? snap.sigmaBp),
+        devBp: fin4(d?.devBp),
+        thresholdBp: fin4(d?.thresholdBp),
+        baA: fin4(mTick?.baA),
+        baB: fin4(mTick?.baB),
+        baRtBp: fin4(d?.baRtBp ?? mTick?.baRt),
+        ewmaBaRtBp: fin4(snap.ewmaBaRtBp),
+        skewMs: fin4(mTick?.skewMs),
+        walkBp: fin4(d?.walkBp),
+        xyzSlip1kBp: fin4(mTick ? (xyzBuy ? mTick.slip1kXyzBuyXyz : mTick.slip1kXyzSellXyz) : null),
+        ioSlip1kBp: fin4(d?.ioSlip1kBp ?? (mTick ? (xyzBuy ? mTick.slip1kIoBuyXyz : mTick.slip1kIoSellXyz) : null)),
+        carryBph: fin4(d?.carryBph ?? snap.carryBuyBph),
+        aFund: fin6(featTick?.context?.aFund ?? cachedContext?.aFund),
+        bFund: fin6(featTick?.context?.bFund ?? cachedContext?.bFund),
+        minsToSettle: fin4(d?.minsToSettle),
+        negReliefBp: fin4(
+          d && !opening && d.carryBph <= -cfg.negFundingMinBph && d.minsToSettle <= cfg.negFundingGuardMin
+            ? Math.min(cfg.negFundingReliefMaxBp, Math.abs(d.carryBph)) : 0,
+        ),
+        confirmCount: d?.confirmCount ?? snap.confirmCount,
+        confirmElapsedMs: d?.confirmElapsedMs ?? 0,
+        holdAgeH: topMeta ? round4(Math.max(0, (nonce - topMeta.entryAt) / HOUR)) : null,
+        mtmBp: !opening && d?.reason === 'mtm_stop' ? fin4(d.edgeNetBp) : null,
+        accruedFundingUsd: topMeta ? round6(topMeta.fundingUsd) : null,
+        unrealizedUsd: fin6(dispatchCtx?.unrealizedUsd),
+        cbStage: snap.cbStage,
+        liqDistPct: fin4(cachedLiqDistPct),
+      } : null;
+
+      const bp = dispatchCtx?.booksPair;
+      const useWsBook = Boolean(dispatchCtx?.usingWsTick && featTick);
+      emitEvent('dispatch', {
+        cycleId,
+        groupSeq: g.seq,
+        action: s.action,
+        kind: g.kind,
+        triggerReason,
+        side: s.cycle.side,
+        layerIndex: signal ? signal.level : Math.max(0, activeLayerCount() - 1),
+        urgent: Boolean(signal?.urgent),
+        flatten: Boolean(signal?.flatten),
+        rescueAttempt: dispatchCtx?.rescueAttempt ?? null,
+        rescueBranch: dispatchCtx?.rescueBranch ?? null,
+        rescueBookSrc: dispatchCtx?.rescueBookSrc ?? null,
+        qty: g.orders[0].size,
+        cloidHash,
+        limitCushionBp: fin4(dispatchCtx?.limitCushionBp ?? d?.limitCushionBp) ?? 0,
+        xyzRefPx: fin6(xyzRefPx),
+        ioRefPx: fin6(ioRefPx),
+        xyzLimitPx: xyzOrd ? fin6(Number(xyzOrd.price)) : null,
+        ioLimitPx: ioOrd ? fin6(Number(ioOrd.price)) : null,
+        expectedExecSpreadBp,
+        usingWsTick: Boolean(dispatchCtx?.usingWsTick),
+        depth1kOk: Boolean(dispatchCtx?.depth1kOk),
+        book: useWsBook ? featTick!.book : (dispatchCtx?.rescueBookSrc ?? (bp ? 'rest' : null)),
+        aAt: useWsBook ? featTick!.aAt : (bp?.xyz.time ?? null),
+        bAt: useWsBook ? featTick!.bAt : (bp?.io.time ?? null),
+        aReceivedAt: useWsBook ? featTick!.aReceivedAt : (bp?.xyz.at ?? null),
+        bReceivedAt: useWsBook ? featTick!.bReceivedAt : (bp?.io.at ?? null),
+        observedAt: useWsBook ? featTick!.observedAt : null,
+        aBid0: fin6(useWsBook ? featTick!.aBid0 : (bp ? Number(bp.xyz.bid) : null)),
+        aAsk0: fin6(useWsBook ? featTick!.aAsk0 : (bp ? Number(bp.xyz.ask) : null)),
+        aBid0Sz: fin6(useWsBook ? featTick!.aBid0Sz : (bp ? Number(bp.xyz.bidSize) : null)),
+        aAsk0Sz: fin6(useWsBook ? featTick!.aAsk0Sz : (bp ? Number(bp.xyz.askSize) : null)),
+        aBid1k: fin6(useWsBook ? featTick!.aBid1k : null),
+        aAsk1k: fin6(useWsBook ? featTick!.aAsk1k : null),
+        bBid0: fin6(useWsBook ? featTick!.bBid0 : (bp ? Number(bp.io.bid) : null)),
+        bAsk0: fin6(useWsBook ? featTick!.bAsk0 : (bp ? Number(bp.io.ask) : null)),
+        bBid0Sz: fin6(useWsBook ? featTick!.bBid0Sz : (bp ? Number(bp.io.bidSize) : null)),
+        bAsk0Sz: fin6(useWsBook ? featTick!.bAsk0Sz : (bp ? Number(bp.io.askSize) : null)),
+        bBid1k: fin6(useWsBook ? featTick!.bBid1k : null),
+        bAsk1k: fin6(useWsBook ? featTick!.bAsk1k : null),
+        decisionMs: round4(decisionMs),
+        signMs: round4(signMs),
+        walMs: round4(walMs),
+        prepTotalMs: round4(prepTotalMs),
+        sendMs: exTiming?.sendMs ?? null,
+        headersMs: exTiming?.headersMs ?? null,
+        ackMs,
+        reusedSocket: exTiming?.reusedSocket ?? null,
+        ackError,
+        acks: g.orders.map((o, i) => ({
+          dex: o.dex,
+          buy: o.buy,
+          state: g.ack?.[i]?.state ?? 'unknown',
+          oid: g.ack?.[i]?.oid ?? null,
+          size: g.ack?.[i]?.size ?? null,
+          rejectCode: rejectCodes[i] ?? null,
+        })),
+        features,
+      });
+
       await reconcile();
       if (!stopped && !paused && !isUpgrading() && !s.stop) void refreshFunds(true).catch(() => {});
     } finally {
@@ -1419,15 +2078,18 @@ export function engine(s: State, api: Driver) {
       if (!checked || c !== s.cycle || !proof || proof.flat || !cachedMarkets) return false;
       const nowPre = Date.now();
       let rescueBooks: Partial<Pair<ReturnType<typeof tickToBooks>['xyz']>> = {};
+      let rescueBookSrc: 'ws' | 'rest' | 'anchor' = 'anchor';
       if (latestTick && eligibleTick(latestTick, nowPre, symbol) && api.valid(latestTick) &&
           nowPre - Math.min(latestTick.aAt, latestTick.bAt) <= 1_000) {
         rescueBooks = tickToBooks(latestTick);
+        rescueBookSrc = 'ws';
       } else {
         const fetched = await Promise.all(proof.toReduce.map(async d => {
           try { return [d, (await t.snapshot(d)).data] as const; }
           catch { return [d, undefined] as const; }
         }));
         for (const [d, b] of fetched) if (b) rescueBooks[d] = b;
+        if (rescueBooks.xyz || rescueBooks.io) rescueBookSrc = 'rest';
       }
       const now = Date.now();
       if (now <= s.nonce) {
@@ -1437,18 +2099,39 @@ export function engine(s: State, api: Driver) {
         return false;
       }
       const topLayerQty = s.layersMeta?.length ? parseUnits(s.layersMeta[s.layersMeta.length - 1].qty) : 0n;
+      const attemptIdx = c.rescues;
       const orders = planImbalanceRescue({
         net: proof.net,
         markets: cachedMarkets,
         books: rescueBooks,
         anchors: proof.anchors,
         now,
-        attempt: c.rescues,
+        attempt: attemptIdx,
         topLayerQty,
         allowedDexes: proof.toReduce,
       });
+      const rescueSlipBp = [5, 15, 30, 60, 120][Math.min(Math.max(0, attemptIdx), 4)];
+      let rescueBranch: 'A' | 'B' | 'full' | 'single' = 'full';
+      if (orders.length === 1) {
+        rescueBranch = proof.net.xyz * proof.net.io < 0n ? 'A' : 'single';
+      } else if (orders.length === 2) {
+        const firstNet = proof.net[orders[0].dex];
+        const absFirst = firstNet < 0n ? -firstNet : firstNet;
+        rescueBranch = parseUnits(orders[0].size) < absFirst ? 'B' : 'full';
+      }
+      const fullBooks = rescueBooks.xyz && rescueBooks.io
+        ? { xyz: rescueBooks.xyz, io: rescueBooks.io } : undefined;
       const t0 = performance.now();
-      await dispatchBatch(orders, cachedMarkets, null, null, t0, t0);
+      await dispatchBatch(orders, cachedMarkets, null, null, t0, t0, {
+        limitCushionBp: rescueSlipBp,
+        usingWsTick: rescueBookSrc === 'ws',
+        depth1kOk: false,
+        enrichedTick: rescueBookSrc === 'ws' ? (latestTick ?? null) : null,
+        booksPair: fullBooks,
+        rescueAttempt: attemptIdx,
+        rescueBranch,
+        rescueBookSrc,
+      });
       if (!s.cycle || !s.cycle.intent.halt || proof?.flat) {
         rescueRetryAt = 0;
         rescueBackoffIdx = 0;
@@ -1509,11 +2192,19 @@ export function engine(s: State, api: Driver) {
     }
     if (STALE_ERROR_CODES.has(code)) {
       if (countMoved) counts.moved++;
+      recordGateBlock(code === 'INSUFFICIENT_DEPTH' ? 'prep_depth' : 'prep_stale');
       if (isFlatten()) scheduleFlattenBackoff();
       setReason('stale', code);
       return;
     }
     if (LIMIT_ERROR_CODES.has(code)) {
+      recordGateBlock(
+        code === 'INSUFFICIENT_CAPACITY' ? 'prep_capacity'
+          : code === 'NOTIONAL_TOO_SMALL' ? 'prep_notional'
+          : code === 'LOSS_LIMIT' ? 'prep_loss_limit'
+          : code === 'LOW_REQUEST_BUDGET' ? 'budget_quota'
+          : 'prep_notional',
+      );
       if (isFlatten()) scheduleFlattenBackoff();
       setReason('limit', code);
       return;
@@ -1592,6 +2283,8 @@ export function engine(s: State, api: Driver) {
         if (!checked || before !== s.cycle) return;
       }
       if (isUpgradeFrozen()) return;
+      maybeEmitStartLifecycle();
+      flushGateSummary(now, false);
       if (s.cycle?.intent.halt) {
         while (!stopped && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
           if (!(await actRescueOnce(lastTick))) break;
@@ -1623,6 +2316,8 @@ export function engine(s: State, api: Driver) {
     if (stopped || busy) return;
     busy = true;
     let entry = false;
+    let postStepTelemetry = false;
+    let pendingFlattenStart = false;
     const submittedBefore = counts.submitted;
     try {
       const t0 = performance.now();
@@ -1666,6 +2361,7 @@ export function engine(s: State, api: Driver) {
         if (!checked || before !== s.cycle) return;
       }
       if (isUpgradeFrozen()) return;
+      postStepTelemetry = true;
       if (s.cycle?.intent.halt) {
         while (!stopped && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
           if (!(await actRescueOnce(rawTick))) break;
@@ -1683,6 +2379,7 @@ export function engine(s: State, api: Driver) {
       } else if (!flattenActiveLogged) {
         flattenActiveLogged = true;
         emitLog('flatten', 'FLATTEN_ACTIVE', { hasCycle: Boolean(s.cycle), layers: activeLayerCount(), stop: s.stop ?? 'null' }, 0);
+        pendingFlattenStart = true;
       }
 
       if (!tickValid) return;
@@ -1699,8 +2396,10 @@ export function engine(s: State, api: Driver) {
 
       let allowOpen = !external && !paused && !flattening && !s.stop && !!totals && !s.cycle?.intent.halt;
       let mtmHardTriggered = false;
+      let curUnrealizedUsd: number | null = null;
       if (s.cycle && s.layersMeta?.length && !s.cycle.intent.halt && eligibleTick(tick, now, symbol)) {
         const unrealizedUsd = computeUnrealizedUsd(s.layersMeta, tick);
+        curUnrealizedUsd = unrealizedUsd;
         const pCashUsd = totals ? Number(periodCash(s, totals)) / 1e8 : 0;
         if (unrealizedUsd <= -mtmHardStopUsd) {
           mtmHardTriggered = true;
@@ -1723,6 +2422,10 @@ export function engine(s: State, api: Driver) {
       });
       lastDecision = decision;
       if (bands) lastBands = bands;
+      gateWindowTicks++;
+      if (Math.abs(tick.aAt - tick.bAt) <= cfg.syncSkewMs) gateWindowSyncTicks++;
+      const gateCode = decision.gateDetail ?? decision.reason;
+      recordGateBlock(gateCode);
 
       if (!eligibleTick(tick, now, symbol)) {
         if (!external) reason = 'stale';
@@ -1800,13 +2503,20 @@ export function engine(s: State, api: Driver) {
       }
       // 真实成交归零后保留 >=6s 防串单与余额释放窗口；首单零成交（未更新 lastFilledAt）不再盲锁。
       const flatCooldownMs = Math.max(cfg.postFlatCooldownMs, 6_000);
-      if (activeSignal.kind === 'open' && !s.cycle && s.lastFilledAt && now - s.lastFilledAt < flatCooldownMs) return;
+      if (activeSignal.kind === 'open' && !s.cycle && s.lastFilledAt && now - s.lastFilledAt < flatCooldownMs) {
+        recordGateBlock('flat_cooldown');
+        return;
+      }
 
       if (activeSignal.kind === 'open') {
         entry = true;
         counts.reached++;
       }
-      if (t.budget?.waitFor(400)) { reason = 'quota'; return; }
+      if (t.budget?.waitFor(400)) {
+        recordGateBlock('budget_quota');
+        reason = 'quota';
+        return;
+      }
 
       const opening = activeSignal.kind === 'open';
       const needsContext = opening && tick.context === null;
@@ -1823,6 +2533,7 @@ export function engine(s: State, api: Driver) {
             ensureElapsedMs > 50 || afterEnsure - tick.observedAt > 250 ||
             api.hasNewerTick?.(rawTick) === true) {
           if (entry && counts.submitted === submittedBefore) counts.moved++;
+          recordGateBlock('ensure_cache_expired');
           reason = external ? 'external' : 'stale';
           return;
         }
@@ -1831,11 +2542,13 @@ export function engine(s: State, api: Driver) {
         const effCtx = tick.context ?? (cachedContext && Date.now() - contextAt <= CONTEXT_STALE_MS ? cachedContext : null);
         if (!effCtx) {
           if (entry && counts.submitted === submittedBefore) counts.moved++;
+          recordGateBlock('prep_ctx_missing');
           setReason(lastContextError ? 'network' : 'stale', 'CONTEXT_MISSING');
           return;
         }
         if ((effCtx.aGrowth === false || effCtx.bGrowth === false) && cfg.feeBps <= 1.5) {
           counts.cost++;
+          recordGateBlock('prep_growth_off');
           setReason('cost', 'GROWTH_MODE_DISABLED');
           return;
         }
@@ -1884,12 +2597,24 @@ export function engine(s: State, api: Driver) {
         cfg,
         { layersMeta: s.layersMeta, net: proof?.net, cashStopUnits, depth1kOk },
       );
+      const effCushionBp = activeSignal.urgent
+        ? cfg.urgentLimitCushionBp
+        : (activeSignal.decision?.limitCushionBp && activeSignal.decision.limitCushionBp > 0
+            ? activeSignal.decision.limitCushionBp
+            : carryV2DynamicLimitBps(lastDecision?.baRtBp ?? 0, cfg, false));
       const flattenBeforeLayers = activeSignal.flatten ? activeLayerCount() : 0;
       const flattenBeforeHedged = activeSignal.flatten && proof
         ? (proof.net.xyz < 0n ? -proof.net.xyz : proof.net.xyz)
         : 0n;
       const tDecision = performance.now();
-      await dispatchBatch(orders, cachedMarkets!, activeSignal, rawTick, t0, tDecision);
+      await dispatchBatch(orders, cachedMarkets!, activeSignal, rawTick, t0, tDecision, {
+        limitCushionBp: effCushionBp,
+        usingWsTick,
+        depth1kOk,
+        enrichedTick: tick,
+        booksPair,
+        unrealizedUsd: curUnrealizedUsd,
+      });
       // 单腿/部分成交在同一次 busy 内立刻非递归追平（即使期间 .upgrading 到达也必须先收敛刚产生的单腿敞口）。
       if (!stopped && s.cycle?.intent.halt && proof && !proof.flat && !proof.hardConflict && s.cycle.rescues < MAX_RESCUES) {
         const prevInFlight = inFlightSettlement;
@@ -1903,12 +2628,17 @@ export function engine(s: State, api: Driver) {
         }
       }
       if (activeSignal.flatten) {
+        if (pendingFlattenStart) {
+          pendingFlattenStart = false;
+          recordLifecycle('flatten_start', 'FLATTEN_ACTIVE');
+        }
         if (!s.cycle) {
           resetFlattenBackoff();
           emitLog('flatten', 'FLATTEN_COMPLETE', {
             cycles: s.cycles,
             cashUsdc: totals ? round4(Number(cash(totals)) / 1e8) : null,
           }, 0);
+          recordLifecycle('flatten_complete', 'FLATTEN_COMPLETE');
         } else {
           const afterLayers = activeLayerCount();
           const afterHedged = proof ? (proof.net.xyz < 0n ? -proof.net.xyz : proof.net.xyz) : flattenBeforeHedged;
@@ -1924,6 +2654,14 @@ export function engine(s: State, api: Driver) {
     } catch (err) {
       classifyEngineError(err, entry && counts.submitted === submittedBefore);
     } finally {
+      if (postStepTelemetry && !fatalError && !isUpgradeFrozen()) {
+        maybeEmitStartLifecycle();
+        if (pendingFlattenStart) {
+          pendingFlattenStart = false;
+          recordLifecycle('flatten_start', 'FLATTEN_ACTIVE');
+        }
+        flushGateSummary(Date.now(), false);
+      }
       busy = false;
     }
   }
@@ -1954,6 +2692,7 @@ export function engine(s: State, api: Driver) {
 
   function onGap(fullReset: boolean) {
     estimator.reset(fullReset);
+    recordLifecycle('ws_reset', fullReset ? 'WS_L2_CONFLICT' : 'WS_GAP');
     if (fullReset) {
       lastBands = null;
       lastSourceAt = null;
@@ -2032,10 +2771,78 @@ export function engine(s: State, api: Driver) {
     };
   }
 
+  function metricsView(): LadderMetricsView {
+    const at = Date.now();
+    const known = !pending && checked > 0 && at >= checked && at - checked <= 45_000;
+    const amt = amounts(known ? totals : null);
+    const evStats: ExecEventStats = api.events
+      ? api.events.stats()
+      : { bootId: fallbackBootId, seq: 0, writtenBytes: 0, rotated: false, lastEventAt: null, dropped: 0 };
+    let unrealizedUsd: number | null = null;
+    if (known) {
+      if (!s.cycle) {
+        unrealizedUsd = 0;
+      } else if (s.layersMeta?.length && lastTick && eligibleTick(lastTick, at, symbol)) {
+        unrealizedUsd = round6(computeUnrealizedUsd(s.layersMeta, lastTick));
+      }
+    }
+    const periodCashUsdc = known && totals ? round6(Number(periodCash(s, totals)) / 1e8) : null;
+    return {
+      schema: 1,
+      at,
+      version: runtimeVersion,
+      algoVersion: CARRY_ALGO_VERSION,
+      modeFlags: {
+        paused: api.pause(),
+        flatten: isFlatten(),
+        upgrading: isUpgrading(),
+      },
+      events: evStats,
+      session: {
+        startedAt,
+        fills: sessionStats.fills,
+        zeroMisses: sessionStats.zeroMisses,
+        partials: sessionStats.partials,
+        rescues: sessionStats.rescues,
+        rejectsByCode: { ...sessionStats.rejectsByCode },
+      },
+      lifetime: {
+        cycles: s.cycles,
+        cashUsdc: amt.cashUsdc,
+        feeUsdc: amt.feeUsdc,
+        fundingUsdc: amt.fundingUsdc,
+        expectedRebateUsdc: amt.expectedRebateUsdc,
+      },
+      adverseSlipBp: {
+        last: lastAdverseSlipBp,
+        max: maxAdverseSlipBp,
+        recent3: [...recent3AdverseSlips],
+      },
+      prepMs: {
+        last: fin4(lastTotalMs),
+        p50: fin4(percentile(prepSamples, 0.5)),
+        p95: fin4(percentile(prepSamples, 0.95)),
+        lastDecision: fin4(lastDecisionMs),
+        lastSign: fin4(lastSignMs),
+        lastWal: fin4(lastWalMs),
+      },
+      httpRttMs: {
+        last: fin4(lastHttpRttMs),
+        p50: fin4(percentile(httpRttSamples, 0.5)),
+        p95: fin4(percentile(httpRttSamples, 0.95)),
+      },
+      unrealizedUsd,
+      periodCashUsdc,
+      topGateBlocks: computeTopGateBlocks(),
+      walBytes: api.walBytes ? api.walBytes() : 0,
+    };
+  }
+
   function stop() {
+    flushGateSummary(Date.now(), true);
     stopped = true;
     stopBackground();
   }
 
-  return { step, housekeep, refresh, backgroundTick, view, onGap, metrics, estimator, stop };
+  return { step, housekeep, refresh, backgroundTick, view, metricsView, recordLifecycle, onGap, metrics, estimator, stop };
 }

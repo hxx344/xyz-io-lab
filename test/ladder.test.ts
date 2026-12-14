@@ -20,10 +20,12 @@ import {
 } from '../src/reference-replay.ts';
 import type { CarryV2Config, LiveBookTick, PairContext } from '../src/reference-types.ts';
 import { amounts, settle, settleDetailed } from '../ladder/accounting.ts';
-import { engine, type Driver } from '../ladder/engine.ts';
-import { guard, isOldDexStopped, startManagedStream } from '../ladder/run.ts';
+import { classifyExchangeErrors, classifyExchangeErrorText, engine, LADDER_RUNTIME_VERSION, type Driver } from '../ladder/engine.ts';
+import { guard, isOldDexStopped, startManagedStream, statusServer } from '../ladder/run.ts';
 import { createSignerSupervisor, startSignerClient } from '../ladder/signer.ts';
-import { clearUncertain, diagnoseStore, digest, journal, periodCash, resetLossEpoch } from '../ladder/store.ts';
+import {
+  clearUncertain, createExecEventLog, diagnoseStore, digest, journal, periodCash, resetLossEpoch, shortHash,
+} from '../ladder/store.ts';
 import {
   coversFees, createLadderEstimator, decideCarryV2, IO_LIMIT_BPS, LADDER_CARRY_V2_CONFIG, limitUnits, orderBuyFirst,
   planImbalanceRescue, prepare, reconcileLayersToHedgedQty, XYZ_LIMIT_BPS,
@@ -782,6 +784,8 @@ test('端到端热路径实测（真实 --serve 隔离签名子进程 + 真实 i
   const app = engine(log.read(), {
     user: sim.user,
     symbol: 'NVDA',
+    // 基准压测使用真实时钟以匹配 --serve 签名子进程，需屏蔽 :54–:00 整点停开窗避免 CI 按分钟偶发空采样。
+    config: { preHourNoOpenMin: 0 },
     verify: async () => Date.now() + 1e7,
     guard: () => {},
     sign: g => signerClient.sign(g),
@@ -851,6 +855,7 @@ test('端到端热路径实测（真实 --serve 隔离签名子进程 + 真实 i
     const benchApp = engine(log.read(), {
       user: sim.user,
       symbol: 'NVDA',
+      config: { preHourNoOpenMin: 0 },
       verify: async () => tkNow + 1e7,
       guard: () => {},
       sign: g => signerClient.sign(g),
@@ -3745,4 +3750,542 @@ test('R3 P0-1 / P1-1 回归：POST /exchange 在途遇 .upgrading 仍完成 ack 
   await bgApp.backgroundTick();
   assert.equal(flipped, true);
   assert.deepEqual(readFileSync(statePath), bytesBefore, 'backgroundTick 提交临界区发现 upgrading 必须放弃写盘');
+});
+
+test('r23 exec-events.jsonl 账本：轮转(.1)、跨重启游标续读、断电半行跳过、升级冻结零写盘、0x 拦截与非致命 I/O 容错', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ladder-events-unit-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1) 升级冻结态严格零写盘（绝不新建 exec-events.jsonl）
+  let frozen = true;
+  let now = 1_765_700_000_000;
+  const log1 = createExecEventLog(dir, {
+    bootId: '111111111111',
+    maxFileBytes: 750,
+    isFrozen: () => frozen,
+    now: () => (now += 10),
+  });
+  t.after(() => log1.close());
+  assert.equal(log1.append('lifecycle', { event: 'start', code: null }), null);
+  assert.equal(log1.stats().seq, 0);
+  assert.equal(log1.stats().writtenBytes, 0);
+  assert.throws(() => statSync(log1.activePath), /ENOENT/);
+
+  // 2) 解冻后正常写入、拦截 0x/0X 与 >16KiB 超大行并计数 dropped
+  frozen = false;
+  assert.equal(log1.append('lifecycle', { event: 'bad', addr: '0x1234abcd' }), null);
+  assert.equal(log1.append('lifecycle', { event: 'bad2', addr: '0XABCD' }), null);
+  assert.equal(log1.append('lifecycle', { event: 'huge', pad: 'a'.repeat(17_000) }), null);
+  assert.equal(log1.stats().dropped, 3);
+  assert.equal(log1.stats().seq, 0);
+
+  // 3) 写入多条触发 .1 轮转
+  for (let i = 1; i <= 6; i++) {
+    const ev = log1.append('lifecycle', { event: 'step_' + i, code: null, pad: 'z'.repeat(60) });
+    assert.ok(ev && ev.seq === i);
+  }
+  assert.equal(log1.stats().rotated, true);
+  assert.ok(statSync(log1.rotatedPath).size > 0);
+  assert.ok(statSync(log1.activePath).size > 0);
+  log1.close();
+
+  // 4) 模拟重启新 bootId 继续追加，并在末尾注入断电半行损坏（不阻断读取）
+  const log2 = createExecEventLog(dir, {
+    bootId: '222222222222',
+    maxFileBytes: 1024 * 1024,
+    now: () => (now += 10),
+  });
+  t.after(() => log2.close());
+  assert.ok(log2.append('lifecycle', { event: 'reboot_1', code: null }));
+  assert.ok(log2.append('lifecycle', { event: 'reboot_2', code: null }));
+  appendFileSync(log2.activePath, '{"schema":1,"bootId":"222222222222","seq":3'); // 损坏半行
+
+  // 5) 分页读取跨越 .1 -> active 且无缝跨越 boot1 -> boot2（truncated=false）
+  const collected: Array<{ bootId: string; seq: number; event: string }> = [];
+  let cursor: string | null = null;
+  for (let page = 0; page < 10; page++) {
+    const res = log2.readAfter(cursor, 2);
+    assert.equal(res.schema, 1);
+    assert.equal(res.bootId, '222222222222');
+    assert.equal(res.headSeq, 2);
+    assert.equal(res.truncated, false);
+    for (const ev of res.events) {
+      collected.push({ bootId: ev.bootId, seq: ev.seq, event: String(ev.event) });
+    }
+    cursor = res.cursor;
+    if (!res.hasMore) break;
+  }
+  assert.equal(collected.length, 8);
+  assert.deepEqual(collected.map(x => `${x.bootId}:${x.seq}`), [
+    '111111111111:1', '111111111111:2', '111111111111:3', '111111111111:4',
+    '111111111111:5', '111111111111:6', '222222222222:1', '222222222222:2',
+  ]);
+
+  // 6) 已被轮转淘汰的旧游标 -> truncated=true 并返回最早可用事件
+  const evicted = log2.readAfter('aaaaaaaaaaaa:99', 3);
+  assert.equal(evicted.truncated, true);
+  assert.equal(evicted.events.length, 3);
+  assert.equal(evicted.events[0].bootId, '111111111111');
+  assert.equal(evicted.events[0].seq, 1);
+  assert.equal(evicted.hasMore, true);
+
+  // 7) 当前 bootId:0 游标 -> truncated=false，从当前 bootId 首条开始
+  const bootZero = log2.readAfter('222222222222:0', 10);
+  assert.equal(bootZero.truncated, false);
+  assert.equal(bootZero.events.length, 2);
+  assert.equal(bootZero.events[0].bootId, '222222222222');
+  assert.equal(bootZero.events[0].seq, 1);
+
+  // 8) 非致命磁盘异常（目录不存在）绝不抛错，递增 dropped
+  const badLog = createExecEventLog(join(dir, 'nonexistent', 'nested'), { bootId: '333333333333' });
+  assert.equal(badLog.append('lifecycle', { event: 'fail_safe' }), null);
+  assert.equal(badLog.stats().dropped, 1);
+  assert.equal(badLog.stats().seq, 0);
+
+  // 9) store.ts validEstimatorState 兼容可选 recentFillSlips 且拦截越界值
+  const sStore = journal(dir, 'slip-persist');
+  sStore.init();
+  const st = sStore.read();
+  st.estimatorState = {
+    algoVersion: CARRY_ALGO_VERSION,
+    fairBasisBp: 1.2,
+    madBasisBp: 0.5,
+    samples: 40,
+    firstAt: now - 200_000,
+    lastAt: now - 1000,
+    lastFillAAt: 0,
+    lastFillBAt: 0,
+    cbUntil: null,
+    cbStage: 0,
+    recentFillSlips: [1.5, -0.4, 3.2],
+  };
+  sStore.save(st);
+  const reloaded = sStore.read();
+  assert.deepEqual(reloaded.estimatorState?.recentFillSlips, [1.5, -0.4, 3.2]);
+  const badState = { ...reloaded, estimatorState: { ...reloaded.estimatorState!, recentFillSlips: Array(17).fill(1) } };
+  const badData = JSON.stringify(badState);
+  writeFileSync(join(dir, 'state.json'), JSON.stringify({ data: badData, checksum: digest(badData) }));
+  assert.throws(() => sStore.read(), /WRONG_STATE/);
+  sStore.close();
+});
+
+test('r23 classifyExchangeErrors 白名单映射：覆盖 10 类拒单且零泄露原始错误串与 0x', () => {
+  const cases: Array<[string, string]> = [
+    ['Order rejected: oracle price deviation', 'oracle'],
+    ['Order could not immediately match (iocCancelRejected)', 'ioc_cancel'],
+    ['Order must have minimum value of $10 (minTradeNtlRejected)', 'min_ntl'],
+    ['Insufficient margin to place order (perpMarginRejected)', 'margin'],
+    ['Reduce only order would increase position', 'reduce_only'],
+    ['Invalid tick price', 'tick'],
+    ['Exceeded open interest cap', 'oi_cap'],
+    ['Exceeds max position limit', 'max_pos'],
+    ['Too many requests: rate limit', 'rate_limit'],
+    ['Unrecognized error referencing 0xdeadbeef12345678', 'other'],
+  ];
+  for (const [raw, expected] of cases) {
+    assert.equal(classifyExchangeErrorText(raw), expected);
+    assert.match(expected, /^[a-z_]{1,24}$/);
+  }
+  const codes = classifyExchangeErrors({
+    status: 'ok',
+    response: { type: 'order', data: { statuses: [{ filled: { oid: 1, totalSz: '0.1' } }, { error: 'oracleRejected 0xabc' }] } },
+  });
+  assert.deepEqual(codes, [null, 'oracle']);
+});
+
+test('r23 全链路事件记录（6 类事件）、保留发单前参考价、/v1/metrics 精确 15 键、/v1/events 分页与升级冻结零写盘', async t => {
+  const ctx = setup(t);
+  let upgrading = false;
+  let flattening = false;
+  const evLog = createExecEventLog(ctx.sim.dir, {
+    bootId: 'abcdef012345',
+    isFrozen: () => upgrading,
+    now: () => ctx.now(),
+  });
+  t.after(() => evLog.close());
+
+  const origEx = ctx.api.venue.exchange;
+  const fakeTimings = new Map<number, { seq: number; dispatchMono: number; sendMs: number; headersMs: number; ackMs: number; reusedSocket: boolean }>();
+  let curTick: LiveBookTick | null = null;
+  // 让开仓成交价与发单前 BBO 产生可控滑点，验证 reconcile 保留了发单前 xyzRefPx/ioRefPx（不被 VWAP 覆盖）
+  let slipDelta = 0.04;
+  ctx.sim.state.fillPx = (d, buy, lim) => {
+    if (!curTick) return lim;
+    const bbo = d === 'xyz' ? (buy ? curTick.aAsk0 : curTick.aBid0) : (buy ? curTick.bAsk0 : curTick.bBid0);
+    const px = buy ? Math.min(Number(lim), bbo + slipDelta) : Math.max(Number(lim), bbo - slipDelta);
+    return String(Math.round(px * 100) / 100);
+  };
+
+  const app = engine(ctx.log.read(), {
+    ...ctx.api,
+    events: evLog,
+    walBytes: ctx.log.walBytes,
+    version: LADDER_RUNTIME_VERSION,
+    upgrading: () => upgrading,
+    flatten: () => flattening,
+    venue: {
+      ...ctx.api.venue,
+      exchange: async (payload, seq) => {
+        const res = await origEx(payload, seq);
+        fakeTimings.set(seq, { seq, dispatchMono: performance.now(), sendMs: 0.4, headersMs: 12.5, ackMs: 18.2, reusedSocket: true });
+        return res;
+      },
+      exchangeTiming: seq => fakeTimings.get(seq),
+    },
+  });
+
+  // 1) 冻结期 housekeep + step 严格零写盘（exec-events.jsonl 尚未创建）
+  upgrading = true;
+  await app.housekeep();
+  ctx.delay(1000);
+  curTick = makeBookTick(ctx.now(), 0);
+  await app.step(curTick);
+  assert.throws(() => statSync(evLog.activePath), /ENOENT/, 'upgrading 冻结期严禁创建或写入 exec-events.jsonl');
+  upgrading = false;
+
+  const feed = async (bp: number, dt = 10_000) => {
+    ctx.delay(dt);
+    curTick = makeBookTick(ctx.now(), bp);
+    await app.step(curTick);
+    return app.view();
+  };
+
+  // 2) 预热 32 帧（跨越 >60s 自动落盘 gate_summary + lifecycle:start）
+  for (let i = 0; i < 32; i++) await feed(0, 10_000);
+
+  // 3) 常规开仓 -> 成交滑点 -> 常规平仓归零（产出 dispatch, reconcile, cycle_close）
+  slipDelta = 0.04; // ~3.33bp/腿 -> ~6.67bp 净逆向滑点（不触发 10bp 单笔熔断）
+  await feed(18, 2500);
+  const opened = await feed(18, 600);
+  assert.equal(opened.layers, 1);
+  assert.ok(publicExecution(opened, ctx.now()) !== null, '18745/v1/ladder 必须 100% 保持既有白名单兼容');
+
+  slipDelta = 0;
+  const closed = await feed(-20, 2500);
+  assert.equal(closed.layers, 0);
+  assert.equal(closed.cycles, 1);
+
+  // 4) 触发单笔 >10bp 逆向滑点熔断（产出 circuit:adverse_slippage），随后 flatten 归零（产出 flatten_start + flatten_complete + clean_fill_reset）
+  ctx.sim.fills.length = 0; // live-sim 用 fills.find 首笔价算 closedPnl，新一轮改 slipDelta 前清空旧轮模拟成交
+  ctx.delay(7000);
+  slipDelta = 0.08; // ~6.67bp/腿 -> ~13.3bp > 10bp 单笔熔断！
+  await feed(18, 2500);
+  const opened2 = await feed(18, 600);
+  assert.equal(opened2.layers, 1);
+
+  // 开启 flatten 触发 flatten_start + flatten_complete lifecycle
+  slipDelta = 0;
+  flattening = true;
+  const flatRes = await feed(0, 2500);
+  assert.equal(flatRes.layers, 0);
+  assert.equal(flatRes.cycles, 2);
+  flattening = false;
+
+  // 5) 冷却后模拟双腿 IOC 零成交 miss（产出 rejectCode: 'other' + outcome: 'zero_miss'，不产出虚假 cycle_close）
+  for (let i = 0; i < 4; i++) await feed(0, 10_000);
+  ctx.sim.state.mode = 'miss';
+  await feed(18, 2500);
+  await feed(18, 600);
+  ctx.sim.state.mode = 'both';
+
+  // 6) 触发 WS reset lifecycle + stop 刷出尾窗 gate_summary
+  app.onGap(true);
+  app.stop();
+
+  // 核验落盘 NDJSON：零 0x、全 6 类事件齐全、字段完整
+  const rawText = readFileSync(evLog.activePath, 'utf8');
+  assert.ok(!rawText.includes('0x') && !rawText.includes('0X'), 'exec-events.jsonl 绝不可含 0x/0X');
+  const allEvents = evLog.readAfter(null, 200).events;
+  const types = new Set(allEvents.map(e => e.type));
+  for (const required of ['lifecycle', 'gate_summary', 'dispatch', 'reconcile', 'cycle_close', 'circuit'] as const) {
+    assert.ok(types.has(required), `缺少事件类型 ${required}`);
+  }
+  const firstDispatch = allEvents.find(e => e.type === 'dispatch')!;
+  assert.equal(firstDispatch.action, 'open');
+  assert.equal(firstDispatch.sendMs, 0.4);
+  assert.equal(firstDispatch.headersMs, 12.5);
+  assert.equal(firstDispatch.ackMs, 18.2);
+  assert.equal(firstDispatch.reusedSocket, true);
+  assert.ok(typeof firstDispatch.limitCushionBp === 'number' && (firstDispatch.limitCushionBp as number) >= 11);
+  assert.ok(firstDispatch.features && typeof firstDispatch.features === 'object');
+  const cloidHash = firstDispatch.cloidHash as { xyz: string; io: string };
+  assert.match(cloidHash.xyz, /^[0-9a-f]{16}$/);
+  assert.match(cloidHash.io, /^[0-9a-f]{16}$/);
+
+  const firstRec = allEvents.find(e => e.type === 'reconcile' && e.outcome === 'full')!;
+  assert.ok(typeof firstRec.adverseSlipBp === 'number' && (firstRec.adverseSlipBp as number) > 4, '应保留发单前参考价算出真实逆向滑点');
+  assert.equal(firstRec.xyzRefPx, firstDispatch.xyzRefPx);
+  assert.equal(firstRec.ioRefPx, firstDispatch.ioRefPx);
+  assert.equal(firstRec.side, 'buyXyz');
+
+  const missRec = allEvents.find(e => e.type === 'reconcile' && e.outcome === 'zero_miss');
+  assert.ok(missRec, '应记录 zero_miss 核账事件');
+  assert.equal(missRec!.side, 'buyXyz');
+  const missDisp = allEvents.find(e => e.type === 'dispatch' && e.cycleId === missRec!.cycleId && e.groupSeq === missRec!.groupSeq);
+  assert.ok(missDisp && Array.isArray(missDisp.acks));
+  const missAcks = missDisp!.acks as Array<{ rejectCode: string | null }>;
+  assert.ok(missAcks.some(a => a.rejectCode === 'other'), '应归类拒单原因 rejectCode');
+
+  const cycleEvs = allEvents.filter(e => e.type === 'cycle_close');
+  assert.equal(cycleEvs.length, 2, '仅真实成交轮次产出 cycle_close，首单零成交 miss 不应产出虚假 cycle_close');
+  assert.equal(cycleEvs[0].cyclesTotal, 1);
+  assert.equal(typeof cycleEvs[0].grossUsdc, 'number');
+  assert.equal(typeof cycleEvs[0].expectedRebateUsdc, 'number');
+  assert.ok(allEvents.some(e => e.type === 'lifecycle' && e.event === 'flatten_complete'), '应记录 flatten_complete');
+
+  const circuitEv = allEvents.find(e => e.type === 'circuit' && e.trigger === 'adverse_slippage');
+  assert.ok(circuitEv, '应记录 adverse_slippage 熔断事件');
+
+  // 核验 /v1/metrics 精确 15 顶层键与各子对象精确键数
+  const mv = app.metricsView();
+  assert.deepEqual(Object.keys(mv).sort(), [
+    'adverseSlipBp', 'algoVersion', 'at', 'events', 'httpRttMs', 'lifetime', 'modeFlags',
+    'periodCashUsdc', 'prepMs', 'schema', 'session', 'topGateBlocks', 'unrealizedUsd', 'version', 'walBytes',
+  ]);
+  assert.equal(Object.keys(mv.modeFlags).length, 3);
+  assert.equal(Object.keys(mv.events).length, 6);
+  assert.equal(Object.keys(mv.session).length, 6);
+  assert.equal(Object.keys(mv.lifetime).length, 5);
+  assert.equal(Object.keys(mv.adverseSlipBp).length, 3);
+  assert.equal(Object.keys(mv.prepMs).length, 6);
+  assert.equal(Object.keys(mv.httpRttMs).length, 3);
+  assert.equal(mv.version, LADDER_RUNTIME_VERSION);
+  assert.equal(mv.algoVersion, CARRY_ALGO_VERSION);
+  assert.ok(mv.session.fills >= 2);
+  assert.ok(mv.session.zeroMisses >= 1);
+  assert.ok(mv.httpRttMs.last === 18.2);
+  assert.ok(mv.adverseSlipBp.max !== null && mv.adverseSlipBp.max > 10);
+  assert.ok(mv.adverseSlipBp.recent3.length >= 2 && mv.adverseSlipBp.recent3.length <= 3);
+  assert.ok(mv.topGateBlocks.length >= 1 && mv.topGateBlocks.length <= 8);
+  assert.ok(!JSON.stringify(mv).includes('0x') && !JSON.stringify(mv).includes('0X'));
+
+  // 7) 核验 statusServer 回环接口：1-arg 向后兼容 + 2-arg /v1/metrics & /v1/events 鉴权/400/503/分页
+  const legacySrv = statusServer(() => app.view());
+  await new Promise<void>(r => legacySrv.listen(0, '127.0.0.1', r));
+  t.after(() => { legacySrv.close(); legacySrv.closeAllConnections?.(); });
+  const legacyPort = (legacySrv.address() as { port: number }).port;
+  const hit = (port: number, path: string, extraHeaders: Record<string, string> = {}, method = 'GET') =>
+    new Promise<{ status: number; body: string; pid?: string }>((resolve, reject) => {
+      const req = httpRequest({
+        hostname: '127.0.0.1', port, path, method,
+        headers: { host: '127.0.0.1:18745', 'x-xyz-lab': '1', ...extraHeaders },
+      }, res => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', c => { body += c; });
+        res.once('end', () => resolve({ status: res.statusCode ?? 0, body, pid: String(res.headers['x-worker-pid'] ?? '') }));
+      });
+      req.once('error', reject);
+      req.end();
+    });
+  assert.equal((await hit(legacyPort, '/v1/ladder')).status, 200);
+  assert.equal((await hit(legacyPort, '/v1/metrics')).status, 403);
+  assert.equal((await hit(legacyPort, '/v1/events')).status, 403);
+
+  let injectLeak = false;
+  const srv = statusServer(() => app.view(), {
+    metrics: () => injectLeak ? { ...app.metricsView(), bad: '0x1234' } : app.metricsView(),
+    events: (after, limit) => evLog.readAfter(after, limit),
+  });
+  await new Promise<void>(r => srv.listen(0, '127.0.0.1', r));
+  t.after(() => { srv.close(); srv.closeAllConnections?.(); });
+  const port = (srv.address() as { port: number }).port;
+
+  const mRes = await hit(port, '/v1/metrics');
+  assert.equal(mRes.status, 200);
+  assert.equal(mRes.pid, String(process.pid));
+  assert.equal(Object.keys(JSON.parse(mRes.body)).length, 15);
+  assert.equal((await hit(port, '/v1/metrics', { 'x-xyz-lab': '0' })).status, 403);
+  assert.equal((await hit(port, '/v1/metrics', {}, 'POST')).status, 403);
+  assert.equal((await hit(port, '/v1/metrics', { origin: 'http://evil.test' })).status, 403);
+
+  const ePage1 = await hit(port, '/v1/events?limit=2');
+  assert.equal(ePage1.status, 200);
+  const p1 = JSON.parse(ePage1.body);
+  assert.equal(p1.schema, 1);
+  assert.equal(p1.events.length, 2);
+  assert.equal(p1.hasMore, true);
+  const ePage2 = await hit(port, `/v1/events?after=${p1.cursor}&limit=2`);
+  assert.equal(ePage2.status, 200);
+  const p2 = JSON.parse(ePage2.body);
+  assert.equal(p2.truncated, false);
+  assert.equal(p2.events[0].seq, p1.events[1].seq + 1);
+
+  for (const badPath of [
+    '/v1/events?after=notvalid',
+    '/v1/events?limit=0',
+    '/v1/events?limit=201',
+    '/v1/events?foo=bar',
+    '/v1/events?limit=10&limit=20',
+    '/v1/events?after=0x111111111111:1',
+  ]) {
+    assert.equal((await hit(port, badPath)).status, 400, `非法参数 ${badPath} 必须返回 400`);
+  }
+
+  injectLeak = true;
+  assert.equal((await hit(port, '/v1/metrics')).status, 503, '含 0x 的 metrics 必须被防御拦断返回 503');
+  injectLeak = false;
+  assert.equal(shortHash('0x' + 'aa'.repeat(16)).length, 16);
+});
+
+test('r23 R3 审查回归：step 发单前零事件落盘、空日志淘汰游标回退 bootId:0、当前 boot 轮转截断、>1000bp 滑点钳位与 reconcile.side', async t => {
+  // 1) P1 #3: 空日志遇旧游标 -> truncated=true 且 cursor 回退为 currentBootId:0，下一轮不再重复 sync_gap
+  const emptyDir = mkdtempSync(join(tmpdir(), 'ladder-empty-ev-'));
+  t.after(() => rmSync(emptyDir, { recursive: true, force: true }));
+  const emptyLog = createExecEventLog(emptyDir, { bootId: 'bbbbbbbbbbbb' });
+  t.after(() => emptyLog.close());
+  const ev1 = emptyLog.readAfter('aaaaaaaaaaaa:42', 100);
+  assert.equal(ev1.truncated, true);
+  assert.equal(ev1.events.length, 0);
+  assert.equal(ev1.cursor, 'bbbbbbbbbbbb:0');
+  assert.equal(ev1.hasMore, false);
+  const ev2 = emptyLog.readAfter(ev1.cursor, 100);
+  assert.equal(ev2.truncated, false);
+  assert.equal(ev2.events.length, 0);
+  assert.equal(ev2.cursor, 'bbbbbbbbbbbb:0');
+  assert.equal(ev2.hasMore, false);
+
+  // 2) P3 #1: 当前 boot 已发生二次轮转淘汰 seq=1 -> readAfter("bootId:0") 必须标记 truncated=true
+  const rotDir = mkdtempSync(join(tmpdir(), 'ladder-rot-bootzero-'));
+  t.after(() => rmSync(rotDir, { recursive: true, force: true }));
+  let rotNow = 1_765_800_000_000;
+  const rotLog = createExecEventLog(rotDir, {
+    bootId: 'cccccccccccc',
+    maxFileBytes: 420,
+    now: () => (rotNow += 10),
+  });
+  t.after(() => rotLog.close());
+  for (let i = 1; i <= 8; i++) {
+    rotLog.append('lifecycle', { event: 'rot_' + i, code: null, pad: 'x'.repeat(60) });
+  }
+  const bootZeroTrunc = rotLog.readAfter('cccccccccccc:0', 100);
+  assert.equal(bootZeroTrunc.truncated, true);
+  assert.ok(bootZeroTrunc.events.length > 0 && bootZeroTrunc.events[0].seq > 1);
+
+  // 3) P1 #2 (发单前严格零事件 I/O) + P1 #1 (>1000bp 滑点钳位至 [-1000,1000]) + P3 #3 (reconcile.side 含 single_leg)
+  const ctx = setup(t);
+  const rawEvLog = createExecEventLog(ctx.sim.dir, {
+    bootId: 'dddddddddddd',
+    now: () => ctx.now(),
+  });
+  t.after(() => rawEvLog.close());
+  let appendCalls = 0;
+  const spiedEvLog: typeof rawEvLog = {
+    ...rawEvLog,
+    append(type, payload) {
+      appendCalls++;
+      return rawEvLog.append(type, payload);
+    },
+  };
+
+  let curTick: LiveBookTick | null = null;
+  let flashSnapshotAsk = false;
+  let flattening = false;
+  let appendCallsAtStepEntry = 0;
+  let preExchangeAppendDelta: number | null = null;
+  ctx.sim.state.fillPx = (_d, _buy, lim) => lim;
+  const origEx = ctx.api.venue.exchange;
+  const origSnap = ctx.api.venue.snapshot;
+  const app = engine(ctx.log.read(), {
+    ...ctx.api,
+    cashStopUsd: 100,
+    events: spiedEvLog,
+    walBytes: ctx.log.walBytes,
+    version: LADDER_RUNTIME_VERSION,
+    flatten: () => flattening,
+    venue: {
+      ...ctx.api.venue,
+      snapshot: async d => {
+        if (flashSnapshotAsk) {
+          const n = ctx.now();
+          // 两腿相对发单前 tick (120.00/120.01) 反向张开至 113.50 / 125.90（|spread|=985bp<=1000bp 通过 prepare，叠加 20bp urgent 限价后真实逆向滑点 ~1072bp > 1000bp）
+          return d === 'xyz'
+            ? { stamp: { at: n, us: 1 }, data: { time: n - 20, at: n, bid: '113.50', ask: '113.51', bidSize: '20', askSize: '20' } }
+            : { stamp: { at: n, us: 1 }, data: { time: n - 20, at: n, bid: '125.89', ask: '125.90', bidSize: '20', askSize: '20' } };
+        }
+        return origSnap(d);
+      },
+      exchange: async (payload, seq) => {
+        if (preExchangeAppendDelta === null) {
+          preExchangeAppendDelta = appendCalls - appendCallsAtStepEntry;
+        }
+        return origEx(payload, seq);
+      },
+    },
+  });
+
+  const feed = async (bp: number, dt = 10_000, extra?: Parameters<typeof makeBookTick>[2]) => {
+    ctx.delay(dt);
+    curTick = makeBookTick(ctx.now(), bp, extra);
+    appendCallsAtStepEntry = appendCalls;
+    await app.step(curTick);
+    return app.view();
+  };
+
+  // 预热 32 帧（其中已触发过 gate_summary），随后推到距离上次 gate_summary >= 59s 并在下单确认帧恰好跨 60s 边界
+  for (let i = 0; i < 32; i++) await feed(0, 10_000);
+  for (let i = 0; i < 5; i++) await feed(0, 10_000); // 距离上次整 60s 刷盘 ~50s
+  await feed(18, 9_500); // 59.5s，confirmCount=1，尚未满 60s
+  preExchangeAppendDelta = null;
+  const opened = await feed(18, 600); // 60.1s，跨 60s gate_summary 边界且同帧发单！
+  assert.equal(opened.layers, 1);
+  assert.equal(preExchangeAppendDelta, 0, '跨 60s gate_summary 边界的下单帧在 t.exchange() 之前严禁写 exec-events.jsonl');
+
+  // 触发 flatten 激活帧 + WS L0 size=0 退回 REST snapshot 遇 +16.6% 闪崩（>1600bp 真实逆向滑点）：
+  // 同时验证 P1 #2 (t.exchange 前严禁写 flatten_start) 与 P1 #1 (极端 >1000bp 滑点钳位至 1000 且 state.json 不报 WRONG_STATE)
+  flattening = true;
+  flashSnapshotAsk = true;
+  preExchangeAppendDelta = null;
+  const flatRes = await feed(0, 2500, { bSz: 0 });
+  assert.equal(flatRes.layers, 0);
+  assert.equal(preExchangeAppendDelta, 0, 'flatten 首帧激活在 t.exchange() 之前严禁写 flatten_start');
+  flattening = false;
+  flashSnapshotAsk = false;
+
+  const mv = app.metricsView();
+  assert.equal(mv.adverseSlipBp.last, 1000);
+  assert.equal(mv.adverseSlipBp.max, 1000);
+  assert.ok(mv.adverseSlipBp.recent3.every(v => v >= -1000 && v <= 1000));
+  const reloader = journal(ctx.sim.dir, 'synthetic', { cashStopUnits: -parseUnits('100') });
+  t.after(() => reloader.close());
+  const reloadedState = reloader.read();
+  assert.ok(
+    reloadedState.estimatorState?.recentFillSlips?.every(v => v >= -1000 && v <= 1000),
+    '极端滑点落盘后 state.json 必须可正常重载且 recentFillSlips 被钳位在 [-1000, 1000]',
+  );
+
+  app.stop();
+
+  const evs = rawEvLog.readAfter(null, 200).events;
+  const flatStartIdx = evs.findIndex(e => e.type === 'lifecycle' && e.event === 'flatten_start');
+  const flatDoneIdx = evs.findIndex(e => e.type === 'lifecycle' && e.event === 'flatten_complete');
+  assert.ok(flatStartIdx >= 0 && flatDoneIdx > flatStartIdx, 'flatten_start 必须先于 flatten_complete 落盘');
+  const recs = evs.filter(e => e.type === 'reconcile');
+  assert.equal(recs.length, 2);
+  for (const r of recs) {
+    assert.ok(r.side === 'buyXyz' || r.side === 'sellXyz', `每条 reconcile 必须包含 side: ${JSON.stringify(r)}`);
+  }
+
+  // 4) P3 #3: 单腿成交与追平（mode='one'）-> single_leg 与 rescued reconcile 事件均带 side 字段
+  const ctx2 = setup(t);
+  const evLog2 = createExecEventLog(ctx2.sim.dir, { bootId: 'eeeeeeeeeeee', now: () => ctx2.now() });
+  t.after(() => evLog2.close());
+  const app2 = engine(ctx2.log.read(), { ...ctx2.api, events: evLog2, walBytes: ctx2.log.walBytes, version: LADDER_RUNTIME_VERSION });
+  for (let i = 0; i < 32; i++) {
+    ctx2.delay(10_000);
+    await app2.step(makeBookTick(ctx2.now(), 0));
+  }
+  ctx2.sim.state.mode = 'one';
+  ctx2.delay(2500);
+  await app2.step(makeBookTick(ctx2.now(), 18));
+  ctx2.delay(600);
+  await app2.step(makeBookTick(ctx2.now(), 18));
+  ctx2.sim.state.mode = 'both';
+  ctx2.delay(500);
+  await app2.step(makeBookTick(ctx2.now(), 18));
+  app2.stop();
+
+  const recs2 = evLog2.readAfter(null, 200).events.filter(e => e.type === 'reconcile');
+  assert.ok(recs2.some(r => r.outcome === 'single_leg' && r.side === 'buyXyz'), 'single_leg reconcile 必须含 side');
+  assert.ok(recs2.some(r => r.outcome === 'rescued' && r.side === 'buyXyz'), 'rescued reconcile 必须含 side');
 });

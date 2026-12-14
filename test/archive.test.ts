@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { linkSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { linkSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { makeTempDir } from './helpers/temp-dir.ts';
-import { archiveSegments, hotBytes, readWindow, syncLock, type LabRow } from '../tools/lab-archive.ts';
+import { ARCHIVE_LIMIT, HOT_LIMIT, archiveSegments, hotBytes, pruneArchive, readWindow, syncLock, type LabRow } from '../tools/lab-archive.ts';
 import { windowReport, windowReports } from '../tools/lab-window.ts';
 import { listSegments, openSpool } from '../src/reference-spool.ts';
 
@@ -309,4 +310,102 @@ test('windowReports 支持注入 fundingBySymbol 与 130% IO 返佣拆解且默�
   assert.ok(typeof v.rebate130Usd === 'number' && Math.abs(v.rebate130Usd - v.ioFeeUsd * 1.3) < 1e-12);
   assert.ok(v.netUsd !== null && typeof v.netWithRebateUsd === 'number');
   assert.ok(Math.abs(v.netWithRebateUsd - (v.netUsd + v.rebate130Usd)) < 1e-12);
+});
+
+test('HOT_LIMIT=1024 MiB 且 ARCHIVE_LIMIT=4096 MiB；pruneArchive 原子剪枝且绝不删除热分片并验证校验和与同步锁', t => {
+  const MIB = 1024 * 1024;
+  assert.equal(HOT_LIMIT, 1024 * MIB);
+  assert.equal(ARCHIVE_LIMIT, 4096 * MIB);
+
+  // 模拟真实 ~/.cache/xyz-io-lab/sources/<64-hex> 目录，验证与 lab-sync 共用同一把同步锁
+  const root = makeTempDir('lab-prune-', t);
+  const sourceHash = 'b'.repeat(64);
+  const dir = join(root, sourceHash);
+  mkdirSync(dir);
+
+  const empty = pruneArchive(dir, T);
+  assert.deepEqual(empty, { pruned: 0, kept: 0, beforeBytes: 0, afterBytes: 0, cutoffMs: T });
+
+  const spool = openSpool(dir, 23);
+  const t1 = T - 180_000;
+  const t2 = T - 60_000;
+  const t3 = T + 60_000;
+  // 写入三段（间隔 >1min 自动分片），每段附带较大载荷验证剪枝后 SQLite 实际缩容
+  spool.write({ kind: 'order', observedAt: t1, at: t1, coin: 'xyz:MU', oid: 1, payload: randomBytes(40_000).toString('hex') });
+  spool.write({ kind: 'order', observedAt: t2, at: t2, coin: 'xyz:MU', oid: 2, payload: randomBytes(40_000).toString('hex') });
+  spool.write({ kind: 'order', observedAt: t3, at: t3, coin: 'xyz:MU', oid: 3, payload: randomBytes(10_000).toString('hex') });
+  spool.close();
+
+  const hotBefore = listSegments(dir);
+  assert.equal(hotBefore.length, 3);
+  // 仅释放最早 1 片热分片，保留后 2 片作为服务端 retained 热分片
+  const archived = archiveSegments(dir, { targetBytes: 0, retained: new Set(hotBefore.slice(1)) });
+  assert.equal(archived.added, 3);
+  assert.equal(archived.released, 1);
+  const hotAfterArchive = listSegments(dir);
+  assert.equal(hotAfterArchive.length, 2);
+
+  // 持有同源 syncLock 时 pruneArchive 必须立即拒绝
+  const activeLock = syncLock(root, sourceHash);
+  try {
+    assert.throws(() => pruneArchive(dir, t3), /同步锁/);
+  } finally {
+    activeLock.close();
+  }
+
+  // 非法 cutoff 拒绝
+  assert.throws(() => pruneArchive(dir, -1), /截止时间/);
+  assert.throws(() => pruneArchive(dir, Number.NaN), /截止时间/);
+
+  // cutoff 早于所有块：pruned === 0，不改写库
+  const noop = pruneArchive(dir, t1 - 1);
+  assert.equal(noop.pruned, 0);
+  assert.equal(noop.kept, 3);
+
+  // 通过 CLI 执行 --prune-before，仅保留 hi >= t3 的块，且绝不删除热分片
+  const cliOut = execFileSync(process.execPath, [
+    join(process.cwd(), 'tools/lab-archive.ts'), '--prune-before', String(t3), dir,
+  ], { encoding: 'utf8' });
+  const pruned = JSON.parse(cliOut);
+  assert.equal(pruned.pruned, 2);
+  assert.equal(pruned.kept, 1);
+  assert.equal(pruned.cutoffMs, t3);
+  assert.ok(pruned.afterBytes < pruned.beforeBytes, `expected sqlite shrink: ${pruned.afterBytes} < ${pruned.beforeBytes}`);
+
+  // 关键不变量：热分片一片都不能少
+  assert.deepEqual(listSegments(dir), hotAfterArchive);
+
+  // 冷库里确实只剩 1 条块 (t3)
+  const db = new DatabaseSync(join(dir, 'columns-v1.sqlite'), { readOnly: true });
+  try {
+    const names = db.prepare('SELECT name FROM blocks ORDER BY name').all().map(r => r.name);
+    const spanNames = db.prepare('SELECT name FROM spans ORDER BY name').all().map(r => r.name);
+    assert.deepEqual(names, [hotBefore[2]]);
+    assert.deepEqual(spanNames, [hotBefore[2]]);
+  } finally {
+    db.close();
+  }
+
+  // 校验和损坏时拒绝剪枝并保持原库完好
+  const badDir = makeTempDir('lab-prune-corrupt-', t);
+  const sBad = openSpool(badDir, 23);
+  sBad.write(quote('MU', t1));
+  sBad.write(quote('MU', t3));
+  sBad.close();
+  archiveSegments(badDir, { retained: new Set(), targetBytes: 0 });
+  const badPath = join(badDir, 'columns-v1.sqlite');
+  const badDb = new DatabaseSync(badPath);
+  try { badDb.exec("UPDATE blocks SET digest='deadbeef'"); } finally { badDb.close(); }
+  assert.throws(() => pruneArchive(badDir, t3), /校验/);
+
+  // spans/blocks 不一致时拒绝剪枝
+  const spanDir = makeTempDir('lab-prune-span-', t);
+  const sSpan = openSpool(spanDir, 23);
+  sSpan.write(quote('MU', t1));
+  sSpan.write(quote('MU', t3));
+  sSpan.close();
+  archiveSegments(spanDir, { retained: new Set(), targetBytes: 0 });
+  const spanDb = new DatabaseSync(join(spanDir, 'columns-v1.sqlite'));
+  try { spanDb.exec('DELETE FROM spans'); } finally { spanDb.close(); }
+  assert.throws(() => pruneArchive(spanDir, t3), /时间索引/);
 });

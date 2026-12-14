@@ -10,9 +10,12 @@ import { startStream } from '../src/reference-stream.ts';
 import { CARRY_ALGO_VERSION, carryV2DynamicLimitBps } from '../src/reference-replay.ts';
 import type { LiveBookTick } from '../src/reference-types.ts';
 import { cash } from './accounting.ts';
-import { engine } from './engine.ts';
+import { engine, LADDER_RUNTIME_VERSION } from './engine.ts';
 import { createSignerSupervisor } from './signer.ts';
-import { clearUncertain, diagnoseStore, digest, initial, journal, resetLossEpoch } from './store.ts';
+import {
+  clearUncertain, createExecEventLog, CURSOR_RE, diagnoseStore, digest, initial, journal, resetLossEpoch,
+  type ExecEventsPage,
+} from './store.ts';
 import { createLadderEstimator, orderBuyFirst, prepare } from './strategy.ts';
 
 const signer = fileURLToPath(new URL('./signer.ts', import.meta.url));
@@ -166,18 +169,77 @@ export function startManagedStream(opts: ManagedStreamOptions): () => void {
   };
 }
 
-export function statusServer(view: () => object) {
+export type StatusServerExtra = {
+  metrics?: () => object;
+  events?: (after: string | null, limit: number) => ExecEventsPage;
+};
+
+export function statusServer(view: () => object, extra?: StatusServerExtra) {
   const srv = createServer({ requestTimeout: 3000, headersTimeout: 3000, maxHeaderSize: 4096 }, (req, res) => {
-    if (req.method !== 'GET' || req.url !== '/v1/ladder' || req.socket.remoteAddress !== '127.0.0.1' ||
+    if (req.method !== 'GET' || req.socket.remoteAddress !== '127.0.0.1' ||
       req.headers.host !== '127.0.0.1:18745' || req.headers.origin !== undefined || req.headers['x-xyz-lab'] !== '1') {
       res.writeHead(403).end(); return;
     }
-    res.writeHead(200, {
+    const headers = {
       'Content-Type': 'application/json', 'Cache-Control': 'no-store',
       'X-Worker-Pid': String(process.pid),
-    }).end(JSON.stringify(view()));
+    };
+    if (req.url === '/v1/ladder') {
+      res.writeHead(200, headers).end(JSON.stringify(view()));
+      return;
+    }
+    if (req.url === '/v1/metrics' && extra?.metrics) {
+      try {
+        const body = JSON.stringify(extra.metrics());
+        if (Buffer.byteLength(body, 'utf8') > 8192 || body.includes('0x') || body.includes('0X')) {
+          res.writeHead(503).end(); return;
+        }
+        res.writeHead(200, headers).end(body);
+      } catch {
+        res.writeHead(503).end();
+      }
+      return;
+    }
+    if (extra?.events && req.url && (req.url === '/v1/events' || req.url.startsWith('/v1/events?'))) {
+      const m = /^\/v1\/events(?:\?([^#]{1,128}))?$/.exec(req.url);
+      if (!m) { res.writeHead(400).end(); return; }
+      let after: string | null = null;
+      let limit = 100;
+      let seenAfter = false, seenLimit = false;
+      if (m[1] !== undefined) {
+        for (const part of m[1].split('&')) {
+          const eq = part.indexOf('=');
+          if (eq <= 0) { res.writeHead(400).end(); return; }
+          const k = part.slice(0, eq), v = part.slice(eq + 1);
+          if (k === 'after') {
+            if (seenAfter || !CURSOR_RE.test(v)) { res.writeHead(400).end(); return; }
+            seenAfter = true;
+            after = v;
+          } else if (k === 'limit') {
+            if (seenLimit || !/^[1-9]\d{0,2}$/.test(v)) { res.writeHead(400).end(); return; }
+            const n = Number(v);
+            if (n < 1 || n > 200) { res.writeHead(400).end(); return; }
+            seenLimit = true;
+            limit = n;
+          } else {
+            res.writeHead(400).end(); return;
+          }
+        }
+      }
+      try {
+        const body = JSON.stringify(extra.events(after, limit));
+        if (Buffer.byteLength(body, 'utf8') > 256 * 1024 || body.includes('0x') || body.includes('0X')) {
+          res.writeHead(503).end(); return;
+        }
+        res.writeHead(200, headers).end(body);
+      } catch {
+        res.writeHead(503).end();
+      }
+      return;
+    }
+    res.writeHead(403).end();
   });
-  srv.maxConnections = 4;
+  srv.maxConnections = 12;
   srv.maxRequestsPerSocket = 1;
   srv.setTimeout(4000);
   return srv;
@@ -190,7 +252,7 @@ async function run() {
     const est = createLadderEstimator('NVDA');
     const st = initial(digest('ladder-self-test'));
     check(st.version === 2 && st.stop === null && st.cycle === null, 'SELF_TEST_STORE');
-    check(CARRY_ALGO_VERSION === 'carry-v3.5' && typeof engine === 'function' && typeof prepare === 'function', 'SELF_TEST_ENGINE');
+    check(CARRY_ALGO_VERSION === 'carry-v3.5' && LADDER_RUNTIME_VERSION >= 23 && typeof engine === 'function' && typeof prepare === 'function' && typeof createExecEventLog === 'function', 'SELF_TEST_ENGINE');
     const lim = carryV2DynamicLimitBps(4, est.config, false);
     check(Number.isFinite(lim) && lim >= 11 && lim <= 18, 'SELF_TEST_STRATEGY');
     const ordered = orderBuyFirst([{ buy: false }, { buy: true }]);
@@ -245,8 +307,12 @@ async function run() {
   const net = client(new Trace());
   const stopController = new AbortController();
   let stopping = false;
+  let onSignerLifecycle: ((code: string) => void) | undefined;
   const signerSupervisor = await createSignerSupervisor(signer, agent, {
-    onEvent: (code, meta) => emitRunLog('signer:' + code, code, meta, 60_000),
+    onEvent: (code, meta) => {
+      emitRunLog('signer:' + code, code, meta, 60_000);
+      if (code === 'SIGNER_RESPAWN' || code === 'SIGNER_RECOVER') onSignerLifecycle?.(code);
+    },
     onFatal: () => {
       if (stopping) return;
       emitRunLog('signer', 'SIGNER_FATAL', undefined, 0);
@@ -270,6 +336,11 @@ async function run() {
   const pauseTimer = setInterval(refreshFlags, 250);
   pauseTimer.unref();
 
+  const eventLog = createExecEventLog(process.env.STATE_DIRECTORY!, {
+    isFrozen: () => checkUpgrading(),
+    log: line => console.error(line),
+  });
+
   let streamEpoch = {};
   const tickEpochs = new WeakMap<LiveBookTick, object>();
 
@@ -278,11 +349,14 @@ async function run() {
   const app = engine(state, {
     user,
     symbol: 'NVDA',
+    version: LADDER_RUNTIME_VERSION,
     guard: () => guard(stopController.signal),
     save: store.save,
     appendWal: store.appendWal,
     syncWalAsync: store.syncWalAsync,
     preopenWal: store.preopenWal,
+    walBytes: store.walBytes,
+    events: eventLog,
     background: true,
     log: line => console.error(line),
     pause: () => pausedCache,
@@ -320,6 +394,7 @@ async function run() {
       process.exit(1);
     },
   });
+  onSignerLifecycle = code => app.recordLifecycle('signer_respawn', code);
 
   const server = statusServer(() => {
     refreshFlags();
@@ -331,6 +406,12 @@ async function run() {
       state: approval === 'authorization' || approval === 'checking' ? 'waiting' : 'attention',
       reason: approval,
     };
+  }, {
+    metrics: () => {
+      refreshFlags();
+      return app.metricsView();
+    },
+    events: (after, limit) => eventLog.readAfter(after, limit),
   });
   await new Promise<void>((resolve, reject) => server.once('error', reject).listen(18745, '127.0.0.1', resolve));
 
@@ -426,6 +507,7 @@ async function run() {
   net.close();
   await store.flush().catch(() => {});
   store.close();
+  eventLog.close();
   await signerSupervisor.waitClosed();
   if (server.listening) server.close();
   server.closeAllConnections?.();

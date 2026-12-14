@@ -5,7 +5,7 @@ import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync
 import { join } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { makeTempDir } from './helpers/temp-dir.ts';
-import { SEGMENT, listSegments, openSpool, readSegment } from '../src/reference-spool.ts';
+import { MAX_SEGMENT_BYTES, MAX_SPOOL_BYTES, SEGMENT, listSegments, openSpool, readSegment } from '../src/reference-spool.ts';
 
 const T = Date.parse('2026-12-01T00:00:00Z'), MIB = 1024 * 1024;
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -125,21 +125,24 @@ test('文件符号链接即使名称和目标摘要相符也不能列出、读�
   assert.deepEqual(readFileSync(target), content);
 });
 
-test('总量超过 256 MiB 时先释放最早的包', t => {
+test('总量超过 512 MiB 时先释放最早的包', t => {
   t.mock.timers.enable({ apis: ['Date'], now: T });
   const dir = makeTempDir('dex-spool-', t);
-  // 用稀疏文件模拟已压缩的占用量，避免真的生成 256 MiB 样本。
-  const head = gzipSync('{}\n'), padded = Buffer.alloc(4 * MIB);
+  // 用稀疏文件模拟已压缩的占用量，避免真的生成 512 MiB 样本。
+  const head = gzipSync('{}\n'), padded = Buffer.alloc(MAX_SEGMENT_BYTES);
   head.copy(padded);
   const digest = hash(padded);
-  for (let i = 0; i < 65; i++) {
+  const maxCount = Math.floor(MAX_SPOOL_BYTES / MAX_SEGMENT_BYTES);
+  assert.equal(MAX_SPOOL_BYTES, 512 * MIB);
+  assert.equal(maxCount, 128);
+  for (let i = 0; i < maxCount + 1; i++) {
     const path = join(dir, filename(T - i, digest));
     writeFileSync(path, head);
     truncateSync(path, padded.length);
   }
   openSpool(dir, 1).close();
-  assert.equal(listSegments(dir).length, 64);
-  assert.equal(listSegments(dir)[0], filename(T - 63, digest));
+  assert.equal(listSegments(dir).length, maxCount);
+  assert.equal(listSegments(dir)[0], filename(T - (maxCount - 1), digest));
 });
 
 test('归档目录被替换为链接时停止封口，不能向链接目标写入', t => {

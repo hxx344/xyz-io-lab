@@ -684,3 +684,56 @@ test('三端同源对拍 10：18745/v1/ladder 线协议严格投影（publicExec
   assert.equal(compact.algoVersion, CARRY_ALGO_VERSION);
   assert.ok(Buffer.byteLength(JSON.stringify(compact)) <= 16 * 1024);
 });
+
+test('三端同源对拍 11：gateDetail / wouldPassEdge 逐帧一致与 recentFillSlips 重启后滚动熔断一致', () => {
+  const { ticks, rows, endAt } = makeWarmStream(BASE, 32, 10_000);
+  const push = (at: number, opts: TickOpts) => {
+    const item = makeTickAndRow(at, opts);
+    ticks.push(item.tick);
+    rows.push(item.row);
+  };
+  // 依次触发 baB_guard、baRt_guard、slip1k_guard、depth_below_min（均伴随大偏离 wouldPassEdge=true）与正常开平
+  push(endAt + 1_000, { basisBp: 16, baABp: 1, baBBp: 7 });
+  push(endAt + 2_000, { basisBp: 16, baABp: 5.5, baBBp: 5.5 });
+  push(endAt + 3_000, { basisBp: 16, xyzWalkBp: 6 });
+  push(endAt + 4_000, { basisBp: 16, xyzBboSz: 0.05 });
+  push(endAt + 5_000, { basisBp: 16 });
+  push(endAt + 5_600, { basisBp: 16 });
+  push(endAt + 8_000, { basisBp: 2 });
+
+  const replayDetails: Array<{ at: number; reason: string; gateDetail?: string; wouldPassEdge?: boolean }> = [];
+  const replay = simulateCarryV2({
+    symbols: ['NVDA'], rows, config: LIVE_CFG, feeBps: 0.864, delayMs: 0, forceCloseAtEnd: false,
+    collectGateSummary: true,
+    onDecision: (_sym, tick, decision) => {
+      replayDetails.push({
+        at: tick.observedAt,
+        reason: decision.reason,
+        gateDetail: decision.gateDetail,
+        wouldPassEdge: decision.wouldPassEdge,
+      });
+    },
+  });
+  const live = runLiveStrategyPath(ticks, LIVE_CFG);
+  assert.equal(replayDetails.length, live.decisions.length);
+  for (let i = 0; i < replayDetails.length; i++) {
+    const r = replayDetails[i];
+    const l = live.decisions[i];
+    assert.equal(r.at, ticks[i].observedAt);
+    assert.equal(r.reason, l.decision.reason, `帧 #${i} reason 必须一致`);
+    assert.equal(r.gateDetail, l.decision.gateDetail, `帧 #${i} gateDetail 必须一致`);
+    assert.equal(r.wouldPassEdge, l.decision.wouldPassEdge, `帧 #${i} wouldPassEdge 必须一致`);
+  }
+  assert.ok((replay.gateSummary?.portfolio.slip1k_guard?.wouldPassEdge ?? 0) >= 1);
+  assert.ok((replay.gateSummary?.portfolio.depth_below_min?.wouldPassEdge ?? 0) >= 1);
+
+  // 验证 Live estimator exportState -> importState 保留 recentFillSlips 并完整还原 3 笔滑窗熔断
+  const est1 = createLadderEstimator('NVDA', LIVE_CFG);
+  for (const t of ticks.slice(0, 32)) est1.step(t, { layers: [] });
+  assert.equal(est1.recordFillSlippage(endAt + 100, 6.5), false);
+  assert.equal(est1.recordFillSlippage(endAt + 200, 6.5), false);
+  const est2 = createLadderEstimator('NVDA', LIVE_CFG);
+  assert.equal(est2.importState(est1.exportState()), true);
+  assert.equal(est2.recordFillSlippage(endAt + 300, 6.5), true);
+  assert.equal(est2.snapshot().cbUntil, endAt + 300 + 30_000);
+});

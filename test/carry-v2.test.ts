@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  CARRY_ALGO_VERSION, CARRY_V2_DEFAULT, EXPAND_SYMBOLS, carryV2BookMetrics, carryV2Costs,
+  CARRY_ALGO_VERSION, CARRY_V2_DEFAULT, EXPAND_SYMBOLS, LIVE_NVDA_REPLAY_CONFIG,
+  carryV2BookMetrics, carryV2Costs,
   carryV2DisplayBands, carryV2DynamicLimitBps, carryV2FundingCushion,
   createCarryV2Estimator, createCarryV2Shadow, evaluateCarryV2Signal, simulateCarryV2,
 } from '../src/reference-replay.ts';
-import type { CarryV2Layer, LiveBookTick, PairContext } from '../src/reference-types.ts';
+import type { CarryV2Decision, CarryV2Layer, CarryV2SimTradeEvent, LiveBookTick, PairContext } from '../src/reference-types.ts';
 
 const HOUR = 3_600_000;
 const BASE = Date.UTC(2026, 11, 13, 0, 10, 0); // 00:10:00 UTC (50 min to next settle)
@@ -506,4 +507,218 @@ test('simulateCarryV2 离线统一仿真支持归档行格式、2× 跨所保证
   assert.ok(res.ledger.expectedRebateUsd > 0);
   assert.ok(res.ledger.netWithRebateUsd > res.ledger.cashNetUsd);
   assert.equal(carryV2BookMetrics(makeTick(BASE, 100, { aAt: BASE + 10 })), null);
+});
+
+test('r23 门控细分 gateDetail、wouldPassEdge 与 recentFillSlips 重启持久化（不改变 reason 与交易行为）', () => {
+  const nextHour = Date.UTC(2026, 11, 13, 1, 0, 0);
+
+  // 1. LIVE_NVDA_REPLAY_CONFIG 与实盘 NVDA $12×3 + 6s 冷却一致
+  assert.equal(LIVE_NVDA_REPLAY_CONFIG.maxLayers, 3);
+  assert.equal(LIVE_NVDA_REPLAY_CONFIG.clipMinUsd, 10);
+  assert.equal(LIVE_NVDA_REPLAY_CONFIG.clipMaxUsd, 12);
+  assert.equal(LIVE_NVDA_REPLAY_CONFIG.equityUsd, 800);
+  assert.equal(LIVE_NVDA_REPLAY_CONFIG.postFlatCooldownMs, 6_000);
+
+  // 2. 六大 allowedSides 子门控细分（reason 仍为 below_threshold，gateDetail 精确拆解，wouldPassEdge 准确反映边际达标）
+  const est = createCarryV2Estimator('NVDA');
+  const t0 = warmEstimator(est, BASE, 100);
+
+  // 2a. slip1k_guard
+  const dSlip = est.step(makeTick(t0 + 1_000, 100.20, { xyzDepthWalk: 0.05 }), { layers: [] });
+  assert.equal(dSlip.reason, 'below_threshold');
+  assert.equal(dSlip.gateDetail, 'slip1k_guard');
+  assert.equal(dSlip.wouldPassEdge, true);
+
+  // 2b. depth_below_min
+  const dDepth = est.step(makeTick(t0 + 2_000, 100.20, { xyzBboSz: 0.1 }), { layers: [] });
+  assert.equal(dDepth.reason, 'below_threshold');
+  assert.equal(dDepth.gateDetail, 'depth_below_min');
+  assert.equal(dDepth.wouldPassEdge, true);
+
+  // 2c. baB_guard & baRt_guard with wouldPassEdge=true (large edge) vs false (tiny edge)
+  const dBaBHigh = est.step(makeTick(t0 + 3_000, 100.20, { ioHalfSpread: 0.035 }), { layers: [] });
+  assert.equal(dBaBHigh.reason, 'baB_guard');
+  assert.equal(dBaBHigh.gateDetail, 'baB_guard');
+  assert.equal(dBaBHigh.wouldPassEdge, true);
+
+  const dBaBLow = est.step(makeTick(t0 + 4_000, 100.002, { ioHalfSpread: 0.035 }), { layers: [] });
+  assert.equal(dBaBLow.reason, 'baB_guard');
+  assert.equal(dBaBLow.gateDetail, 'baB_guard');
+  assert.equal(dBaBLow.wouldPassEdge, false);
+
+  // 2d. pre_hour_no_open
+  const estPre = createCarryV2Estimator('NVDA');
+  warmEstimator(estPre, nextHour - 10 * 60_000, 100);
+  const preAt = nextHour - 4 * 60_000;
+  const dPre = estPre.step(makeTick(preAt, 100.20, { ctx: makeCtx(preAt, 0, 0) }), { layers: [] });
+  assert.equal(dPre.reason, 'below_threshold');
+  assert.equal(dPre.gateDetail, 'pre_hour_no_open');
+  assert.equal(dPre.wouldPassEdge, true);
+
+  // 2e. neg_carry_no_stack（持仓 1 层 + 负套息 -0.5bp/h 时禁止加第 2 层）
+  const estStack = createCarryV2Estimator('NVDA');
+  const ts = warmEstimator(estStack, BASE, 100);
+  const existingLayer: CarryV2Layer = {
+    id: 1, side: 'buyXyz', entryAt: ts - 60_000, qty: 1, clipUsd: 100,
+    xyzEntryPx: 100, ioEntryPx: 100.08, execOpenBp: 8.0, accruedFundingUsd: 0, lastFundingHour: nextHour,
+  };
+  const dNegStack = estStack.step(
+    makeTick(ts + 5_000, 100.25, { ctx: makeCtx(ts + 5_000, 0.00005, 0) }),
+    { layers: [existingLayer] },
+  );
+  assert.equal(dNegStack.reason, 'below_threshold');
+  assert.equal(dNegStack.gateDetail, 'neg_carry_no_stack');
+  assert.equal(dNegStack.wouldPassEdge, true);
+
+  // 2f. stop_cooldown（MTM 硬止损后 5m 同向冷却）
+  const estStop = createCarryV2Estimator('NVDA');
+  const tStop = warmEstimator(estStop, BASE, 100);
+  const stopLayer: CarryV2Layer = {
+    id: 1, side: 'buyXyz', entryAt: tStop - 15 * 60_000, qty: 1, clipUsd: 100,
+    xyzEntryPx: 100, ioEntryPx: 100.05, execOpenBp: 5.0, accruedFundingUsd: 0, lastFundingHour: nextHour,
+  };
+  estStop.step(makeTick(tStop + 10_000, 100.25), { layers: [stopLayer] });
+  estStop.step(makeTick(tStop + 11_000, 100.25), { layers: [stopLayer] });
+  const stopFire = estStop.step(makeTick(tStop + 12_100, 100.25), { layers: [stopLayer] });
+  assert.equal(stopFire.reason, 'mtm_stop');
+  assert.equal(stopFire.gateDetail, 'mtm_stop');
+  const dStopCool = estStop.step(makeTick(tStop + 20_000, 100.20), { layers: [] });
+  assert.equal(dStopCool.reason, 'below_threshold');
+  assert.equal(dStopCool.gateDetail, 'stop_cooldown');
+  assert.equal(dStopCool.wouldPassEdge, true);
+
+  // 2g. confirm_mid_move（#39 确认窗内中间价漂移 > 4bp 重置确认计数）
+  const estMove = createCarryV2Estimator('NVDA');
+  const tm = warmEstimator(estMove, BASE, 100);
+  const c1 = estMove.step(makeTick(tm + 1_000, 100.16, { aMid: 100 }), { layers: [] });
+  assert.equal(c1.reason, 'confirming_open');
+  assert.equal(c1.gateDetail, 'confirming_open');
+  const c2 = estMove.step(makeTick(tm + 1_600, 100.16 * 1.001, { aMid: 100 * 1.001 }), { layers: [] }); // +10bp mid jump > 4bp
+  assert.equal(c2.reason, 'confirming_open');
+  assert.equal(c2.gateDetail, 'confirm_mid_move');
+
+  // 3. recentFillSlips 跨重启持久化 + 校验拒绝非法数组 + 向后兼容缺省字段
+  const estSlipA = createCarryV2Estimator('NVDA');
+  const tsp = warmEstimator(estSlipA, BASE, 100);
+  assert.equal(estSlipA.recordFillSlippage(tsp + 1_000, 7.0), false);
+  assert.equal(estSlipA.recordFillSlippage(tsp + 2_000, 7.0), false);
+  const exported = estSlipA.exportState();
+  assert.deepEqual(exported.recentFillSlips, [7, 7]);
+
+  const estSlipB = createCarryV2Estimator('NVDA');
+  assert.equal(estSlipB.importState(exported), true);
+  // 重启后第 3 笔 7bp 立即拉满 3 笔滑窗均值 7bp > 6bp -> 触发 30s 熔断！
+  assert.equal(estSlipB.recordFillSlippage(tsp + 3_000, 7.0), true);
+  assert.equal(estSlipB.snapshot().cbUntil, tsp + 3_000 + 30_000);
+  assert.equal(estSlipB.snapshot().cbStage, 1);
+
+  // 缺省 recentFillSlips 向后兼容旧版状态文件
+  const legacyExport = { ...exported };
+  delete legacyExport.recentFillSlips;
+  const estLegacy = createCarryV2Estimator('NVDA');
+  assert.equal(estLegacy.importState(legacyExport), true);
+  assert.equal(estLegacy.recordFillSlippage(tsp + 3_000, 7.0), false); // 旧版无滑窗，第 1 笔不触发
+
+  // 非法 recentFillSlips（超长 >16 或越界 >1000 或 NaN）必须原子拒绝
+  const estBad = createCarryV2Estimator('NVDA');
+  assert.equal(estBad.importState({ ...exported, recentFillSlips: Array(17).fill(1) }), false);
+  assert.equal(estBad.importState({ ...exported, recentFillSlips: [1001] }), false);
+  assert.equal(estBad.importState({ ...exported, recentFillSlips: [Number.NaN] }), false);
+  assert.equal(estBad.snapshot().samples, 0);
+
+  // R3 P1 #1 回归：异常闪崩滑点 (>1000bp / <-1000bp) 经 recordFillSlippage 钳制至 [-1000, 1000]，
+  // 仍触发单笔熔断且 exportState -> importState 绝不会因越界在重启/升级时触发 WRONG_STATE
+  const estClamp = createCarryV2Estimator('NVDA');
+  const tc = warmEstimator(estClamp, BASE, 100);
+  assert.equal(estClamp.recordFillSlippage(tc + 1_000, -1_800), false);
+  assert.deepEqual(estClamp.exportState().recentFillSlips, [-1000]);
+  assert.equal(estClamp.recordFillSlippage(tc + 2_000, 2_500), true); // 单笔熔断仍正常触发
+  const estClampRestore = createCarryV2Estimator('NVDA');
+  assert.equal(estClampRestore.importState(estClamp.exportState()), true);
+
+  // 关闭熔断清窗以直接核验正负双侧越界均被钳制为 [1000, -1000] 并通过 importState
+  const estClampBoth = createCarryV2Estimator('NVDA', { maxSingleFillSlipBp: 0, maxRollingFillSlipBp: 0 });
+  const tcb = warmEstimator(estClampBoth, BASE, 100);
+  assert.equal(estClampBoth.recordFillSlippage(tcb + 1_000, 2_500), false);
+  assert.equal(estClampBoth.recordFillSlippage(tcb + 2_000, -1_800), false);
+  const clampedExport = estClampBoth.exportState();
+  assert.deepEqual(clampedExport.recentFillSlips, [1000, -1000]);
+  assert.equal(createCarryV2Estimator('NVDA').importState(clampedExport), true);
+
+  // R3 P3 #2 回归：compactView() 钳制极端 >10% (1500bp) 价差脉冲，防止 trading-platform 丢弃整块影子面板
+  const spikeShadow = createCarryV2Shadow(['NVDA'], { startedAt: BASE });
+  let tk = BASE;
+  for (let i = 0; i < 32; i++) {
+    tk = BASE + i * 10_000;
+    spikeShadow.onTick(makeTick(tk, 100));
+  }
+  spikeShadow.onTick(makeTick(tk + 1_000, 118, { ctx: makeCtx(tk + 1_000, 0, 0.25) })); // +1800bp basis & +2500bp/h carry
+  const compactSpike = spikeShadow.compactView(tk + 1_000);
+  const nvdaSym = compactSpike.symbols[0];
+  assert.ok(nvdaSym.basisBp !== null && nvdaSym.basisBp >= -1000 && nvdaSym.basisBp <= 1000);
+  assert.ok(nvdaSym.fairBasisBp === null || (nvdaSym.fairBasisBp >= -1000 && nvdaSym.fairBasisBp <= 1000));
+  assert.ok(nvdaSym.sigmaBp >= 0 && nvdaSym.sigmaBp <= 1000);
+  assert.ok(nvdaSym.carryBuyBph >= -1000 && nvdaSym.carryBuyBph <= 1000);
+});
+
+test('r23 simulateCarryV2 onTrade/onDecision/collectGateSummary 零行为改动且准确上报事件与门控汇总', () => {
+  const rows: (Record<string, unknown> & { kind: string; observedAt: number })[] = [];
+  const mkRow = (at: number, ioMid: number, extra: Record<string, unknown> = {}) => ({
+    kind: 'sample', observedAt: at, t: at, receivedAt: at, decisionAt: at,
+    symbol: 'xyz:NVDA|entropy:NVDA', ratio: 1,
+    aAt: at, bAt: at, aDepthAt: at, bDepthAt: at, aIndex: 100, bIndex: ioMid,
+    aBid0: 99.995, aAsk0: 100.005, aBid1k: 99.995, aAsk1k: 100.005,
+    bBid0: ioMid - 0.005, bAsk0: ioMid + 0.005, bBid1k: ioMid - 0.005, bBid1kSz: 5, bAsk1k: ioMid + 0.005,
+    aBid0Sz: 5, aAsk0Sz: 5, bBid0Sz: 5, bAsk0Sz: 5,
+    ...extra,
+  });
+  let at = BASE;
+  for (let i = 0; i < 32; i++) { at = BASE + i * 10_000; rows.push(mkRow(at, 100)); }
+  // 被 baB_guard 拦截的边际达标帧
+  rows.push(mkRow(at + 500, 100.20, { bBid0: 100.16, bAsk0: 100.24, bBid1k: 100.16, bAsk1k: 100.24 }));
+  // 正常开仓 + 150ms 延迟成交
+  rows.push(mkRow(at + 1_000, 100.16));
+  rows.push(mkRow(at + 1_600, 100.16));
+  rows.push(mkRow(at + 1_800, 100.16));
+  // 正常回归平仓
+  rows.push(mkRow(at + 5_000, 99.98));
+  rows.push(mkRow(at + 5_200, 99.98));
+  // 再次触发开仓但在 150ms 到达帧发生极端双腿跳价（超出 11bp 限价 -> ioc_zero_miss）
+  rows.push(mkRow(at + 12_000, 100.16));
+  rows.push(mkRow(at + 12_600, 100.16));
+  rows.push(mkRow(at + 12_800, 100.16, {
+    aBid0: 100.25, aAsk0: 100.26, aBid1k: 100.25, aAsk1k: 100.26,
+    bBid0: 99.90, bAsk0: 99.91, bBid1k: 99.90, bAsk1k: 99.91,
+  }));
+
+  const baseline = simulateCarryV2({
+    symbols: ['NVDA'], rows, config: LIVE_NVDA_REPLAY_CONFIG, feeBps: 0.864, delayMs: 150,
+  });
+  const trades: CarryV2SimTradeEvent[] = [];
+  const decisions: Array<{ at: number; decision: CarryV2Decision }> = [];
+  const hooked = simulateCarryV2({
+    symbols: ['NVDA'], rows, config: LIVE_NVDA_REPLAY_CONFIG, feeBps: 0.864, delayMs: 150,
+    collectGateSummary: true,
+    onTrade: ev => { trades.push(ev); },
+    onDecision: (_sym, tick, decision) => { decisions.push({ at: tick.observedAt, decision }); },
+  });
+
+  // 逐位一致：启用回调与汇总绝不改变仿真账本结果
+  assert.deepEqual(hooked.ledger, baseline.ledger);
+  assert.equal(baseline.gateSummary, undefined);
+  assert.ok(hooked.gateSummary && Object.keys(hooked.gateSummary.portfolio).length > 0);
+  assert.equal(decisions.length, rows.length);
+
+  // 验证 gateSummary 统计到 baB_guard 边际达标拦截
+  const baBEntry = hooked.gateSummary.portfolio.baB_guard;
+  assert.ok(baBEntry && baBEntry.total >= 1 && baBEntry.wouldPassEdge >= 1);
+  assert.equal(hooked.gateSummary.bySymbol.NVDA.baB_guard?.total, baBEntry.total);
+
+  // 验证 onTrade 发出 open(fill)、close(fill)、ioc_zero_miss 事件
+  const openEv = trades.find(e => e.action === 'open' && e.outcome === 'fill');
+  const closeEv = trades.find(e => e.action === 'close' && e.outcome === 'fill');
+  const missEv = trades.find(e => e.outcome === 'ioc_zero_miss');
+  assert.ok(openEv && openEv.symbol === 'NVDA' && openEv.side === 'buyXyz' && openEv.qty > 0);
+  assert.ok(closeEv && closeEv.symbol === 'NVDA' && closeEv.holdMs !== null && closeEv.holdMs > 0);
+  assert.ok(missEv && missEv.symbol === 'NVDA' && missEv.action === 'open' && missEv.xyzFillPx === null);
 });
