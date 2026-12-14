@@ -17,7 +17,8 @@ printf 'XYZ_REFERENCE=0x%040d\nXYZ_ACCOUNT=0x%040d\nIO_ACCOUNT=0x%040d\n' 2 1 1 
 sudo chmod 600 "$lab/accounts.env"
 # 托管 runner 的 /opt 可能属于 runner。在受保护的夹具目录验收，内核禁止服务对外收发。
 # 缩短离线重试和核账时间，首次安装的旧版和待升级的新版必须使用相同的测试周期。
-sed -e 's|/opt|/var/lib/lab-ci|g' -e 's/^RestartSec=10$/RestartSec=1/' \
+# 下方签名通道夹具固定从 r22 开始推进，与本机打包的默认版本无关。
+sed -e 's|/opt|/var/lib/lab-ci|g' -e 's/^RestartSec=10$/RestartSec=1/' -e 's/^LADDER_VERSION=[0-9]*$/LADDER_VERSION=22/' \
   -e 's/now - checked >= 20000/now - checked >= 1000/g' \
   -e 's/const ACCOUNT_REFRESH_MS = 16_000;/const ACCOUNT_REFRESH_MS = 1_000;/' \
   -e "s/String(approval) !== 'ready' ? 20000/String(approval) !== 'ready' ? 1000/" \
@@ -285,9 +286,10 @@ wait_for '"reason":"ready"'
 [[ ! -e $conf/paused && -d $app.r11 && -d $app.r17 && -d $app.r18 && -d $app.r19 ]]
 sudo systemctl disable --now "$update_timer"
 
-# 工具函数：向 /var/lib/xyz-io-ladder/state.json 与 /etc/xyz-io-ladder/mock-venue.json 注入真实 3 层 sellXyz r20 持仓夹具
-seed_r20_holding_3layers() {
+# 默认模拟 r20 三层 sellXyz，split-close 模拟 r23 跨整点分笔开仓后已平仓。
+seed_ladder_cycle() {
   sudo systemd-run --quiet --pipe --wait --collect -p User=xyz-io-ladder -p Group=xyz-io-ladder \
+    -p "Environment=LAB_FIXTURE=${1:-holding}" \
     -p StateDirectory=xyz-io-ladder -p StateDirectoryMode=0700 -p WorkingDirectory=/var/lib/xyz-io-ladder \
     -p ProtectSystem=strict -p PrivateNetwork=yes -p "EnvironmentFile=$lab/accounts.env" -p "LoadCredential=agent:$conf/agent" \
     "$lab/node" --input-type=module -e '
@@ -295,13 +297,14 @@ seed_r20_holding_3layers() {
       import { readFileSync, writeFileSync } from "node:fs";
       const raw = JSON.parse(readFileSync("state.json", "utf8"));
       const cur = JSON.parse(raw.data);
-      const t0 = Date.now() - 10000;
+      const split = process.env.LAB_FIXTURE === "split-close";
+      const t0 = split ? Math.floor(Date.now()/3600000)*3600000 - 3660000 : Date.now() - 10000;
       const groups = [];
       const layersMeta = [];
       const orders = {};
       const fills = [];
       let xyzPos = 0, ioPos = 0;
-      for (let i = 0; i < 3; i++) {
+      for (let i = 0; i < (split ? 1 : 3); i++) {
         const nonce = t0 + i * 2000;
         const clX = "0x" + ("aa" + String(i + 1).padStart(2, "0")).repeat(8);
         const clI = "0x" + ("bb" + String(i + 1).padStart(2, "0")).repeat(8);
@@ -326,7 +329,29 @@ seed_r20_holding_3layers() {
         ioPos += 0.09; xyzPos -= 0.09;
         layersMeta.push({ entryAt: nonce, side: "sellXyz", qty: "0.09", notionalUsd: 10.809, openEdgeBp: 8.33, xyzEntryPx: 120.10, ioEntryPx: 120.00, fundingUsd: 0, lastFundingHour: Math.floor(nonce / 3600000) * 3600000 });
       }
-      const lastNonce = groups[2].nonce;
+      if (split) {
+        const nonce = t0 + 180000;
+        const first = fills[1];
+        first.sz = "0.08";
+        first.px = "120.11";
+        fills.push({ ...first, tid: 3000, startPosition: "-0.08", sz: "0.01", px: "120.10" });
+        const exit = { seq: 2, kind: "exit", nonce, expiresAfter: nonce + 3000, orders: [], ack: [] };
+        for (const original of groups[0].orders) {
+          const buy = !original.buy, oid = buy ? 401 : 402;
+          const cloid = "0x" + (buy ? "cc" : "dd").repeat(16);
+          const coin = original.dex + ":NVDA", price = buy ? "120.07" : "120";
+          const side = buy ? "B" : "A";
+          exit.orders.push({ ...original, buy, cloid, price, reduceOnly: true });
+          exit.ack.push({ state: "fill", oid, size: original.size });
+          orders[cloid] = { status: "order", order: { status: "filled", statusTimestamp: nonce + 50,
+            order: { oid, cloid, coin, side, origSz: original.size, limitPx: price, sz: "0", reduceOnly: true, timestamp: nonce + 10 } } };
+          fills.push({ coin, oid, tid: 1000 + oid, px: price, sz: original.size, fee: "0.001", feeToken: "USDC",
+            closedPnl: buy ? "0.00342" : "0", startPosition: buy ? "-0.09" : "0.09", side, time: nonce + 20 });
+        }
+        groups.push(exit);
+        layersMeta.length = 0;
+      }
+      const lastNonce = groups.at(-1).nonce;
       const r20State = {
         version: 2, identity: cur.identity, total: cur.total,
         cycle: {
@@ -339,7 +364,7 @@ seed_r20_holding_3layers() {
             observed: { xyz: {}, io: {} }, conflicts: { xyz: false, io: false },
           },
         },
-        nonce: lastNonce, cycles: 2, stop: null, action: "open",
+        nonce: lastNonce, cycles: 2, stop: null, action: split ? "close" : "open",
         lastFillBook: { xyz: lastNonce, io: lastNonce },
         circuit: { rejects: [], level: 0, until: 0 },
         layersMeta, cycleFundingUnits: "0",
@@ -348,7 +373,7 @@ seed_r20_holding_3layers() {
       const checksum = createHash("sha256").update(data).digest("hex");
       writeFileSync("state.json", JSON.stringify({ data, checksum }), { mode: 0o600 });
       process.stdout.write(JSON.stringify({
-        positions: {
+        positions: split ? { xyz: [], io: [] } : {
           xyz: [{ position: { coin: "xyz:NVDA", szi: "-0.27" } }],
           io: [{ position: { coin: "io:NVDA", szi: "0.27" } }],
         },
@@ -384,7 +409,7 @@ sudo systemctl disable --now "$update_timer"
 sudo systemctl reset-failed "$unit"
 sudo systemctl stop "$unit"
 [[ -d $app.r11 && -d $app.r17 && -d $app.r18 && -d $app.r19 && ! -e $app.r20 ]]
-seed_r20_holding_3layers
+seed_ladder_cycle
 sed -n '/^cat >"\$work\/app\/ladder\/run.ts" /,/^LADDER_CODE$/p' dist/mock.sh | sed '1d;$d' |
   sed '/^    const result = app.view();/i\    // r20-fixture' |
   sudo tee "$app/ladder/run.ts" >/dev/null
@@ -457,10 +482,31 @@ wait_for '"reason":"ready"'
 grep -Fq '// r21-fixture' "$app.r21/ladder/run.ts"
 ! grep -Fq '// r21-fixture' "$app/ladder/run.ts"
 
+# r23 旧判定无法解释 80 微美元差额。候选须重查订单，并在解除冻结后只结清一次。
+sudo systemctl disable --now "$update_timer"
+sudo systemctl stop "$unit"
+seed_ladder_cycle split-close
+sudo sed -i 's/if (external || !matchesTruncatedEntryPnl(p, m))/if (true \/\* r23-strict-pnl \*\/)/' "$app/ladder/engine.ts"
+grep -Fq 'r23-strict-pnl' "$app/ladder/engine.ts"
+prior23=$(cd "$app" && LC_ALL=C sha256sum ladder/*.ts live/*.ts src/*.ts | sha256sum)
+sed "s/f5c25cbe7f83bb98a3651e41b9931c9fef4b4732400d20ec3c527a7e8caef33b/${prior23%% *}/" dist/mock.sh >dist/mock23.sh
+sudo systemctl reset-failed "$unit"
+sudo systemctl start "$unit"
+wait_for '"reason":"settlement"'
+[[ $answer == *'"cashUsdc":null'* && $answer == *'"cycles":2'* && $answer == *'"layers":0'* ]]
+sudo bash dist/mock23.sh --upgrade-v2
+wait_for '"cycles":3'
+[[ $answer == *'"side":null'* && $answer == *'"cashUsdc":-0.0015'* && -d $app.r23 && ! -e $conf/paused ]]
+[[ $(sudo sha256sum /etc/xyz-io-ladder/agent) == "$keyhash" ]]
+sudo systemctl restart "$unit"
+wait_for '"cashUsdc":-0.0015'
+[[ $answer == *'"cycles":3'* && ! -e $app/.upgrading ]]
+
 # 夹具 7：真实 systemd 验收 xyz-io-ladder-update.service 全链路签名自动升级（验签、防降级、纯采集免重启、带仓自动升级 r24、故障 r25 自动回滚+防循环）
 sudo systemctl disable --now "$update_timer"
 sudo systemctl stop "$unit"
-seed_r20_holding_3layers
+restore_flat_fixture
+seed_ladder_cycle
 sudo systemctl start "$unit"
 wait_for '"state":"holding"'
 wait_for '"layers":3'

@@ -19,7 +19,7 @@ import {
   CARRY_ALGO_VERSION, carryV2DynamicLimitBps, rollingBands,
 } from '../src/reference-replay.ts';
 import type { CarryV2Config, LiveBookTick, PairContext } from '../src/reference-types.ts';
-import { amounts, settle, settleDetailed } from '../ladder/accounting.ts';
+import { amounts, matchesRecordedFunding, matchesTruncatedEntryPnl, settle, settleDetailed } from '../ladder/accounting.ts';
 import { classifyExchangeErrors, classifyExchangeErrorText, engine, LADDER_RUNTIME_VERSION, type Driver } from '../ladder/engine.ts';
 import { guard, isOldDexStopped, startManagedStream, statusServer } from '../ladder/run.ts';
 import { createSignerSupervisor, startSignerClient } from '../ladder/signer.ts';
@@ -264,6 +264,265 @@ function setup(t: TestContext, opts: { config?: Partial<CarryV2Config>; startTim
     restart: () => { instance = wrapInstance(engine(log.read(), api)); return instance; },
   };
 }
+
+function seedSplitClose(t: TestContext, long = false) {
+  const hour = 1_800_000_000_000;
+  const ctx = setup(t, { startTime: hour + 8 * 3_600_000 });
+  const groups: Group[] = [];
+  for (const exit of [false, true]) {
+    const nonce = hour + (exit ? 120_000 : -60_000);
+    const group: Group = { seq: groups.length + 1, kind: exit ? 'exit' : 'entry', nonce,
+      expiresAfter: nonce + 3000, orders: [], ack: [] };
+    for (const dex of ['xyz', 'io'] as const) {
+      const xyz = dex === 'xyz';
+      const buy = (xyz === long) !== exit;
+      const side = buy ? 'B' : 'A';
+      const oid = 101 + ctx.sim.statuses.size, cloid = '0x' + String(oid).padStart(32, '0');
+      const price = buy ? '101' : '100';
+      const size = '0.093';
+      group.orders.push({ dex, asset: xyz ? 130001 : 120001, cloid, buy, reduceOnly: exit, size, price });
+      group.ack!.push({ state: 'fill', size, oid });
+      const coin = dex + ':NVDA';
+      ctx.sim.statuses.set(cloid, {
+        order: { cloid, oid, coin, timestamp: nonce, side, origSz: size, sz: '0', limitPx: price, reduceOnly: exit },
+        status: 'filled', statusTimestamp: nonce + 100,
+      });
+      const fill = { coin, oid, time: nonce + 50, side, fee: '0.001', closedPnl: '0' } as const;
+      if (xyz && !exit) {
+        // 同一毫秒逆序。成交均价 100.928817...，按三位小数计算的平仓回报相差 76 微美元。
+        ctx.sim.fills.push(
+          { ...fill, tid: oid * 10 + 1, px: '100.92', sz: '0.011', startPosition: long ? '0.082' : '-0.082' },
+          { ...fill, tid: oid * 10, px: '100.93', sz: '0.082', startPosition: '0' },
+        );
+      } else {
+        ctx.sim.fills.push({ ...fill, tid: oid * 10, px: xyz ? '100.67' : '100', sz: size,
+          startPosition: exit ? (buy ? '-' : '') + size : '0',
+          closedPnl: xyz ? (long ? '-' : '') + '0.023994' : '0' });
+      }
+    }
+    groups.push(group);
+  }
+  const state = ctx.log.read();
+  state.cycles = 2;
+  state.nonce = groups[1].nonce;
+  state.action = 'close';
+  state.cycle = {
+    side: long ? 'buyXyz' : 'sellXyz', bands: { open: [3], close: [4] }, rescues: 0,
+    intent: {
+      version: 1, identity: state.identity, at: groups[0].nonce, cap: '36', estimatedLoss: '0', groups,
+      markets: { xyz: { asset: 130001, szDecimals: 3 }, io: { asset: 120001, szDecimals: 3 } },
+      attempts: { xyz: 0, io: 0 }, halt: false, done: false, observed: { xyz: {}, io: {} },
+      conflicts: { xyz: false, io: false },
+    },
+  };
+  ctx.log.save(state);
+  const funding = [
+    { time: hour, delta: { type: 'funding', coin: 'xyz:NVDA', szi: long ? '0.093' : '-0.093', usdc: '0.0001' } },
+    { time: hour, delta: { type: 'funding', coin: 'io:NVDA', szi: long ? '-0.093' : '0.093', usdc: '-0.0003' } },
+  ];
+  const info = ctx.api.venue.info;
+  ctx.api.venue.info = async q => q.type === 'userFunding' ? funding : info(q);
+  const logs: string[] = [];
+  ctx.api.log = line => logs.push(line);
+  return { ctx, funding, logs, intent: state.cycle.intent };
+}
+
+test('r24 分笔均价按腿截位能精确解释差额，仍按逐笔现金流核账，重启不重记', async t => {
+  const { ctx, intent, logs } = seedSplitClose(t);
+  const proof = await inspect(intent, ctx.api.venue, ctx.sim.user, new Trace());
+  assert.ok(proof.proven && proof.flat && !proof.accounting);
+  assert.equal(proof.pnl, parseUnits('0.02407'));
+  assert.equal(matchesTruncatedEntryPnl(proof, intent.markets), true);
+  for (const digits of [-1, 2, 4, 7, 3.5]) {
+    assert.equal(matchesTruncatedEntryPnl(proof, { ...intent.markets, xyz: { asset: 130001, szDecimals: digits } }), false);
+  }
+  assert.equal(matchesTruncatedEntryPnl({ ...proof, proven: false }, intent.markets), false);
+  assert.equal(matchesTruncatedEntryPnl({ ...proof, flat: false }, intent.markets), false);
+  const app = ctx.restart();
+  await app.housekeep();
+  assert.equal(app.view().cycles, 3);
+  assert.equal(app.view().side, null);
+  assert.equal(app.view().cashUsdc, 0.01887);
+  assert.deepEqual(ctx.log.read().total, { gross: '0.02407', fee: '0.005', funding: '-0.0002', positiveIo: '0.002' });
+  assert.ok(logs.some(line => line.includes('ENTRY_PRECISION_VERIFIED')));
+  const again = ctx.restart();
+  await again.housekeep();
+  assert.equal(again.view().cycles, 3);
+  assert.equal(again.view().cashUsdc, 0.01887);
+  assert.equal(ctx.sim.calls.length, 0);
+});
+
+test('r24 分层减仓后加仓只对剩余数量加权，每笔平仓独立复核', async t => {
+  const { ctx, intent } = seedSplitClose(t);
+  const proof = await inspect(intent, ctx.api.venue, ctx.sim.user, new Trace());
+  const [entry, exit] = proof.evidence.orders.filter(o => o.dex === 'xyz');
+  // 原均价 100.928817...，还剩 0.043 时加 0.05 @ 100.90，新均价约 100.91332。
+  const reduce = { ...exit, rows: [{ ...exit.rows[0], sz: '0.05', px: '100.9', closedPnl: '0.0014' }] };
+  const add = { ...entry, rows: [{ ...entry.rows[0], sz: '0.05', px: '100.9', startPosition: '-0.043' }] };
+  const final = { ...exit, rows: [
+    { ...exit.rows[0], sz: '0.04', px: '100.9', closedPnl: '0.00052' },
+    { ...exit.rows[0], sz: '0.053', px: '100.91', closedPnl: '0.000159', startPosition: '-0.053' },
+  ] };
+  proof.evidence.orders.splice(proof.evidence.orders.indexOf(exit), 1, reduce, add, final);
+  assert.equal(matchesTruncatedEntryPnl(proof, intent.markets), true);
+  final.rows[0].closedPnl = '0.000521';
+  final.rows[1].closedPnl = '0.000158';
+  assert.equal(matchesTruncatedEntryPnl(proof, intent.markets), false);
+});
+
+test('r24 反向持仓跨整点缺费时冻结，补齐后只结清一次并执行现金停开线', async t => {
+  const { ctx, funding, logs } = seedSplitClose(t, true);
+  const state = ctx.log.read();
+  state.total.gross = '-0.99';
+  ctx.log.save(state);
+  const missing = funding.pop()!;
+  const app = ctx.restart();
+  await app.housekeep();
+  assert.equal(app.view().reason, 'settlement');
+  assert.equal(app.view().cashUsdc, null);
+  assert.ok(logs.some(line => line.includes('cause=FUNDING_PENDING')));
+  assert.equal(ctx.log.read().cycles, 2);
+  funding.push(missing);
+  ctx.delay(9000);
+  await app.housekeep();
+  assert.equal(ctx.log.read().stop, 'loss');
+  assert.equal(app.view().cashUsdc, -1.01927);
+  assert.equal(app.view().cycles, 3);
+  assert.equal(ctx.sim.calls.length, 0);
+});
+
+test('r24 不能用截位放过微小错账、开仓非零损益或两腿相抵的错误', async t => {
+  const { ctx, logs } = seedSplitClose(t);
+  const rows = ctx.sim.fills;
+  rows[3].closedPnl = '0.023995';
+  rows[4].closedPnl = '-0.000001';
+  const app = ctx.restart();
+  await app.housekeep();
+  assert.equal(app.view().reason, 'settlement');
+  assert.equal(app.view().cashUsdc, null);
+  assert.ok(logs.some(line => line.includes('cause=PNL_MISMATCH')));
+  assert.equal(ctx.log.read().cycles, 2);
+  rows[3].closedPnl = '0.023994';
+  rows[4].closedPnl = '0';
+  rows[0].closedPnl = '0.000001';
+  const copy = ctx.log.read().cycle!.intent;
+  copy.observed = { xyz: {}, io: {} };
+  const proof = await inspect(copy, ctx.api.venue, ctx.sim.user, new Trace());
+  assert.ok(proof.proven && proof.flat);
+  assert.equal(matchesTruncatedEntryPnl(proof, copy.markets), false);
+  ctx.delay(9000);
+  await app.housekeep();
+  assert.equal(ctx.log.read().stop, 'uncertain', '见证过的成交被改写，必须锁定');
+  assert.equal(ctx.sim.calls.length, 0);
+});
+
+test('r24 重查已记整点只允许追加新时段，超过 256 个整点仍核对完整累计额', () => {
+  const hours = Array.from({ length: 258 }, (_, i) => (i + 1) * 3_600_000);
+  const byHour = new Map(hours.map(h => [h, { fundingUnits: -1n, hourPosQty: 1n }]));
+  const paid = { total: -258n, byHour };
+  assert.equal(matchesRecordedFunding(paid, hours.slice(1, 257), -257n), true);
+  assert.equal(matchesRecordedFunding(paid, hours.slice(1, 257), -256n), false);
+  assert.equal(matchesRecordedFunding(paid, hours.slice(0, 2), -2n), true);
+  assert.equal(matchesRecordedFunding(paid, [hours[1]], -1n), false);
+  assert.equal(matchesRecordedFunding(paid, [hours[0], hours[0]], -2n), false);
+  byHour.delete(hours[0]);
+  assert.equal(matchesRecordedFunding(paid, hours.slice(1, 257), -257n), false);
+});
+
+test('r24 既有资金费净额被改写时，冻结预览与常规结清都不得接受', async t => {
+  const { ctx, funding, logs } = seedSplitClose(t);
+  const state = ctx.log.read();
+  state.appliedFundingHours = [funding[0].time];
+  state.cycleFundingUnits = '-0.0002';
+  ctx.log.save(state);
+  funding[0].delta.usdc = '1.0001';
+  for (const frozen of [true, false]) {
+    ctx.api.upgrading = () => frozen;
+    const app = ctx.restart();
+    await app.housekeep();
+    assert.equal(app.view().cashUsdc, null);
+    assert.equal(ctx.log.read().cycles, 2);
+    assert.equal(ctx.log.read().cycleFundingUnits, '-0.0002');
+    assert.equal(app.view().state, frozen ? 'attention' : 'holding');
+  }
+  assert.ok(logs.some(line => line.includes('cause=FUNDING_CONFLICT')));
+  funding[0].delta.usdc = '0.0001';
+  ctx.delay(9000);
+  await ctx.instance().housekeep();
+  assert.equal(ctx.instance().view().cashUsdc, 0.01887);
+  assert.equal(ctx.log.read().cycles, 3);
+});
+
+test('r24 资金费返回时已有新挂单，不使用查询前的空仓结果结清', async t => {
+  const { ctx, logs } = seedSplitClose(t);
+  const info = ctx.api.venue.info;
+  ctx.api.venue.info = async q => {
+    if (q.type === 'userFunding') ctx.sim.state.open = true;
+    return info(q);
+  };
+  const app = ctx.restart();
+  await app.housekeep();
+  assert.equal(app.view().cashUsdc, null);
+  assert.equal(ctx.log.read().cycles, 2);
+  assert.ok(logs.some(line => line.includes('cause=FLAT_RECHECK_FAILED')));
+  assert.equal(ctx.sim.calls.length, 0);
+});
+
+test('r24 冻结交接重查缓存终态、资金费和逐笔持仓，零写盘，解冻后重新核实', async t => {
+  const { ctx, intent, funding } = seedSplitClose(t);
+  await inspect(intent, ctx.api.venue, ctx.sim.user, new Trace());
+  assert.equal(Object.keys(intent.terminalOrders!).length, 4);
+  const state = ctx.log.read();
+  state.cycle!.intent = intent;
+  ctx.log.save(state);
+  const before = readFileSync(join(ctx.sim.dir, 'state.json'));
+  assert.match(diagnoseStore(ctx.sim.dir, state.identity).pendingCloseDigest!, /^[a-f0-9]{64}$/);
+  let upgrading = true;
+  ctx.api.upgrading = () => upgrading;
+  ctx.sim.state.unknown = true;
+  const blocked = ctx.restart();
+  await blocked.housekeep();
+  assert.equal(blocked.view().cashUsdc, null, '缓存终态不能放过查不到的订单');
+  ctx.sim.state.unknown = false;
+  const info = ctx.api.venue.info;
+  let calls = 0, statuses = 0;
+  ctx.api.venue.info = async q => {
+    calls++;
+    if (q.type === 'orderStatus') statuses++;
+    return info(q);
+  };
+  const app = ctx.restart();
+  await app.housekeep();
+  const preview = app.view();
+  assert.equal(preview.state, 'halted');
+  assert.equal(preview.reason, 'paused');
+  assert.equal(preview.cycles, 2);
+  assert.equal(preview.side, 'sellXyz');
+  assert.equal(preview.cashUsdc, 0.01887);
+  assert.deepEqual(publicExecution(preview, ctx.now()), preview);
+  const queried = calls;
+  assert.equal(statuses, 4);
+  for (let i = 0; i < 10; i++) {
+    ctx.delay(100);
+    await app.step(makeBookTick(ctx.now(), 12));
+  }
+  await app.housekeep();
+  await app.backgroundTick();
+  assert.equal(calls, queried, '验证成功后冻结中的行情帧不能反复请求交易所');
+  assert.deepEqual(readFileSync(join(ctx.sim.dir, 'state.json')), before);
+  upgrading = false;
+  const missing = funding.pop()!;
+  await app.housekeep();
+  assert.equal(statuses, 8, '解除冻结后立即重查 4 笔委托终态');
+  assert.equal(app.view().cashUsdc, null);
+  assert.equal(ctx.log.read().cycles, 2);
+  funding.push(missing);
+  ctx.delay(9000);
+  await app.housekeep();
+  assert.equal(ctx.log.read().cycles, 3);
+  assert.equal(app.view().side, null);
+  assert.equal(ctx.sim.calls.length, 0);
+});
 
 test('carry-v2 因果预热、三档加仓、Buy优先排序、黄金限价带宽、重启恢复、LIFO减仓与publicExecution校验', async t => {
   const { tick, open, warm, sim, restart, log } = setup(t);

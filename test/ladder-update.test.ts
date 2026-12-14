@@ -5,7 +5,7 @@ import test from 'node:test';
 import { manifest as collectorManifest } from '../tools/lab-update.ts';
 import {
   BRANCH, baselineDigest, channelUrl, COLLECTOR_FILES, isFundingSettleWindow,
-  LADDER_FILES, ladderManifest, MAX_ENVELOPE_BYTES, MAX_MANIFEST_BODY_BYTES,
+  KNOWN_PRIOR_HASHES, LADDER_FILES, ladderManifest, MAX_ENVELOPE_BYTES, MAX_MANIFEST_BODY_BYTES,
   parseLadderReport, rawBase, runLadderSelfTest, sha, switchLadder,
   treeHashFromHashes, treeHashFromSources, updateCycle, verifyDiagMatchesReport,
   type Envelope, type LiveReport, type PriorPolicy, type StoreDiag, type SwitchOps, type UpdaterState,
@@ -138,10 +138,11 @@ function makeSwitchHarness(opts: {
     hasFlattenFlag: () => opts.flattenFlag ?? false,
     hasAdminPausedFlag: () => adminPaused,
     runSelfTest: () => { events.push('selfTest'); return opts.selfTestOk ?? true; },
-    fetchReport: async ({ phase, since, policy, allowHolding }) => {
+    fetchReport: async optsReport => {
+      const { phase, since } = optsReport;
       if (phase === 'before') {
         const r = { ...initialReport, at: clock, checkedAt: clock - 200 };
-        return parseLadderReport(r, { now: clock, phase, since, policy, allowHolding });
+        return parseLadderReport(r, { now: clock, ...optsReport });
       }
       if (phase === 'paused') {
         const src = rollbackPhase
@@ -149,14 +150,14 @@ function makeSwitchHarness(opts: {
           : (opts.pausedReport === undefined ? { ...initialReport, state: 'halted', reason: 'paused' } : opts.pausedReport);
         if (!src) return null;
         const r = { ...src, at: clock, checkedAt: Math.max(since, clock) };
-        return parseLadderReport(r, { now: clock, phase, since, policy, allowHolding });
+        return parseLadderReport(r, { now: clock, ...optsReport });
       }
       const src = opts.afterReport === undefined
         ? { ...initialReport, state: 'halted', reason: 'paused', rolling: { policy: 'carry-v2' } }
         : opts.afterReport;
       if (!src) return null;
       const r = { ...src, at: clock, checkedAt: Math.max(since, clock) };
-      return parseLadderReport(r, { now: clock, phase, since, policy, allowHolding });
+      return parseLadderReport(r, { now: clock, ...optsReport });
     },
     runDiagnose: (_dir, useFlock) => {
       events.push(useFlock ? 'postStopDiag' : 'preDiag');
@@ -283,6 +284,58 @@ test('parseLadderReport 与 verifyDiagMatchesReport 严格识别健康持仓、�
   assert.equal(isFundingSettleWindow(hourBase + 58 * 60_000), true);
   assert.equal(isFundingSettleWindow(hourBase + 2 * 60_000), true);
   assert.equal(isFundingSettleWindow(hourBase + 6 * 60_000), false);
+});
+
+test('r24 仅手动交接正式 r23 的待结清平仓，先冻结原账本再验证金额，保留管理员停新', async () => {
+  const priorTreeHash = Object.keys(KNOWN_PRIOR_HASHES).find(k => KNOWN_PRIOR_HASHES[k].label === 'r23')!;
+  const cfg = { mode: 'manual', candidateDir: 'candidate', priorPolicy: 'carry-v2',
+    priorTreeHash, allowHolding: true, waitAttempts: 2 } as const;
+  const before = makeReport({ state: 'holding', reason: 'settlement', layers: 0, xyzQty: 0, ioQty: 0,
+    lastAction: 'close', cashUsdc: null, feeUsdc: null, fundingUsdc: null });
+  const frozen = { ...before, state: 'attention', reason: 'paused' };
+  const verified = { ...before, state: 'halted', reason: 'paused', cashUsdc: 0.123, feeUsdc: 0.01, fundingUsdc: -0.001 };
+  const diag = makeDiag(before, { hasCycle: true, pendingCloseDigest: 'f'.repeat(64) });
+  const data = { initialReport: before, pausedReport: frozen, afterReport: verified, preDiag: diag, postStopDiag: diag };
+  const original = makeSwitchHarness(data);
+  assert.equal((await switchLadder(original.ops, cfg)).outcome, 'upgraded');
+  assert.equal(original.state().adminPaused, false);
+  const paused = makeSwitchHarness({ ...data, initialReport: { ...before, state: 'halted', reason: 'paused' }, adminPaused: true });
+  assert.equal((await switchLadder(paused.ops, cfg)).outcome, 'upgraded');
+  assert.equal(paused.state().adminPaused, true);
+  for (const other of [{ ...cfg, mode: 'auto' as const }, { ...cfg, priorTreeHash: 'a'.repeat(64) }]) {
+    const h = makeSwitchHarness(data);
+    assert.equal((await switchLadder(h.ops, other)).outcome, 'deferred');
+    assert.ok(!h.events.includes('stopService'));
+  }
+  for (const override of [
+    { initialReport: { ...before, xyzQty: 0.001 } },
+    { initialReport: { ...before, reason: 'unknown' } },
+    { initialReport: { ...before, cashUsdc: 0 } },
+    { initialReport: { ...before, side: null } },
+    { initialReport: { ...before, lastAction: 'reduce' as const } },
+    { pausedReport: { ...frozen, cycles: 8 } },
+    { pausedReport: { ...frozen, state: 'halted' } },
+    { flattenFlag: true }, { preDiag: { ...diag, stop: 'uncertain' } },
+    { preDiag: { ...diag, wal: { ...diag.wal, sizeBytes: 1 } } },
+    { preDiag: { ...diag, hasUncertainGroup: true } },
+    { postStopDiag: { ...diag, pendingCloseDigest: 'e'.repeat(64) } },
+    { postStopDiag: { ...diag, activeLayers: 1 } },
+  ]) {
+    const h = makeSwitchHarness({ ...data, ...override });
+    assert.equal((await switchLadder(h.ops, cfg)).outcome, 'deferred');
+    assert.ok(!h.events.includes('swapInCandidate'));
+    assert.ok(h.state().serviceActive && !h.state().adminPaused);
+  }
+  for (const override of [
+    { afterReport: { ...verified, fundingUsdc: null } }, { afterReport: { ...verified, state: 'attention' } },
+    { afterReport: { ...verified, side: null } }, { afterReport: { ...verified, lastAt: before.lastAt! - 1 } },
+    { stampAfter: 'changed' }, { walEmptyAfter: false },
+  ]) {
+    const h = makeSwitchHarness({ ...data, ...override });
+    const result = await switchLadder(h.ops, cfg);
+    assert.ok(result.outcome === 'rolled-back' && result.rollbackHealthy);
+    assert.ok(h.state().adminPaused && !h.state().swapped && !h.events.includes('clearNewUpgrading'));
+  }
 });
 
 test('方案 A switchLadder：健康 3 层 sellXyz 带仓无损切换成功，绝不覆写/删除管理员 paused 标记', async () => {

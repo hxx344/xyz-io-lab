@@ -1,9 +1,15 @@
-## XYZ–IO Lab r23
+## XYZ–IO Lab r24
 
-确保工作日实盘成交与决策数据零丢失、可自动拉回并直接支撑 `carry-v3.5` 与 Fix-01~Fix-12 优化迭代（全部服务端改动严格留在既有 9+19 双清单文件内，`18745/v1/ladder` 与 `18744/v1/progress` 保持 100% 冻结向后兼容，`r22` 主机可 5 分钟内无 SSH 带仓无损自动升级）：
+修复 NVDA 两腿平仓后，分笔开仓均价精度导致损益长时间待核的问题。执行器逐笔验证截位后的平仓回报，再复核双腿持仓和挂单。已实现现金仍使用逐笔成交额，资金费缺失或损益无法核实会继续停新。日志可区分资金费、成交损益和最终持仓复核失败。
 
-- **实盘执行事件账本与只读端点（零热路径开销、升级冻结零写入、零 `0x`）**：`xyz-io-ladder` 在 `/var/lib/xyz-io-ladder/` 新增只追加双文件轮转账本 `exec-events.jsonl[.1]`（`8 MiB × 2`，`0600`），持久化每笔 `dispatch`、`reconcile`、`cycle_close`、`gate_summary`、`circuit` 与 `lifecycle` 事件——完整留存下单前 BBO / Fix-02 动态限价与参考价、进程单调时钟全链路时延（决策/签名/WAL/发送/响应头/回执/双腿成交间隔/核账）、脱敏交易所拒单枚举、逐笔 `adverseSlipBp`、`carry-v3.5` 决策特征与平仓周期汇总，同时持久化跨重启 `recentFillSlips`（限幅 `[-1000, 1000]`）；所有事件写盘严格避开 `t.exchange()` 之前的热路径，并在 `isUpgradeFrozen()` 期间零写入。新增只读回环端点 `127.0.0.1:18745/v1/events` 与 `/v1/metrics`（精确 15 字段），供同步工具与平台研究室只读消费。
-- **采集扩容、专网代理导出与持续同步**：服务端滚动缓冲 `MAX_SPOOL_BYTES` 提至 `512 MiB`（覆盖活跃工作日 48 小时留存），本机热缓存 `HOT_LIMIT` 提至 `1024 MiB`、SQLite 归档上限 `ARCHIVE_LIMIT` 提至 `4096 MiB` 并新增安全原子裁剪 CLI `node tools/lab-archive.ts --prune-before <ms> <dir>`；`18743` 新增脱敏只读代理 `GET /v1/ladder/events` 与 `/v1/ladder/metrics`，`127.0.0.1:18744` 开放只读 `GET /v1/shadow`（固定输出 `compactView()`）；`npm run sync` 自动增量拉取实盘事件（`ladder-events.jsonl`，支持重启跨 `bootId` 游标与去重）及 `/v1/monitor + /v1/ladder/metrics + /v1/shadow` 快照（`snapshots.jsonl`），并新增 `--watch [seconds]` 与 `--snapshots-only` 模式，对旧版服务端 `403`/`404` 静默兼容。
-- **门控归因钩子与 7 章节盘后优化 CLI（`npm run posttrade`）**：在保持 `carry-v3.5` 交易决策与 `CarryV2Decision.reason` 逐位一致的前提下拆解细粒度 `gateDetail` / `wouldPassEdge` 并提供 `simulateCarryV2` 只读回调与 `LIVE_NVDA_REPLAY_CONFIG`（`$12×3 / 6s`）；新增离线盘后分析引擎 `tools/lab-posttrade.ts`，输出数据完整性核账、逐笔/周期 PnL 与滑点/时延/费率/返佣归因、`1s–15m` Markout 曲线、实盘 vs `$12×3` 回放 vs 影子三方对拍、机会成本加权门控与 Fix-02 漏斗、美股分时段与 11 标的二期扩盘榜单、以及严格按时间顺序切分 IS/OOS 的 `--sweep` 参数扫描。
+### 已卡在 r23 平仓待结清的主机
 
-[实盘执行遥测与事件账本设计及回滚方案](https://github.com/hxx344/xyz-io-lab/blob/r23/docs/ladder-telemetry.md) · [r23 R3 两轮独立审查记录](https://github.com/hxx344/xyz-io-lab/blob/r23/docs/reviews/2026-12-14-r23-live-telemetry-posttrade.md)
+旧更新器要求金额已知，无法自动完成这次交接。在原机使用本版附件 `nvda-ladder.sh`，按 `SHA256SUMS` 核验后执行以下命令。
+
+```bash
+sudo bash nvda-ladder.sh --upgrade-v2
+```
+
+升级期间保留账户、账本、累计现金和已有暂停标记。新版先冻结并重查订单、成交、资金费与持仓，核实后由正常核账流程结清一次。切换验证失败会回滚并保留停新。正常运行的主机沿用原签名更新通道。
+
+[核账与升级回退说明](https://github.com/hxx344/xyz-io-lab/blob/r24/docs/ladder-settlement.md)

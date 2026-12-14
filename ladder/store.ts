@@ -473,6 +473,7 @@ export type StoreDiagnosis = {
   hasUncertainGroup: boolean;
   activeLayers: number;
   cycleSide: 'sellXyz' | 'buyXyz' | null;
+  pendingCloseDigest: string | null;
   cycleGroups: number;
   layersMetaCount: number;
   cashUsdc: number | null;
@@ -504,6 +505,30 @@ function countActiveLayers(s: State | null): number {
     else if (g.kind === 'exit' && count > 0) count--;
   }
   return count;
+}
+
+// 只为已满成、无挂起批次的平仓交接生成摘要。行情估计器可能在旧进程冻结前刷新，不参与账务比对。
+export function pendingCloseDigest(s: State): string | null {
+  const c = s.cycle;
+  if (!c || s.stop !== null || s.action !== 'close' || c.rescues !== 0 || c.intent.halt !== false ||
+      c.intent.conflicts?.xyz !== false || c.intent.conflicts.io !== false || c.intent.resolvedPartialSeqs?.length ||
+      countActiveLayers(s) !== 0 || c.intent.groups[0]?.kind !== 'entry' ||
+      c.intent.groups.at(-1)?.kind !== 'exit' || c.intent.groups.at(-1)?.nonce !== s.nonce) return null;
+  for (const g of c.intent.groups) {
+    if (g.notSent || (g.kind !== 'entry' && g.kind !== 'exit') || g.orders.length !== 2 || g.orders[0].dex === g.orders[1].dex ||
+        !g.ack || g.ack.length !== 2) return null;
+    for (const [i, o] of g.orders.entries()) {
+      const ack = g.ack[i];
+      const entryBuy = (c.side === 'buyXyz') === (o.dex === 'xyz');
+      if ((o.dex !== 'xyz' && o.dex !== 'io') || o.reduceOnly !== (g.kind === 'exit') ||
+          o.buy !== (o.reduceOnly ? !entryBuy : entryBuy) || ack?.state !== 'fill' || !ack.size) return null;
+      try {
+        if (parseUnits(ack.size) <= 0n || parseUnits(ack.size) !== parseUnits(o.size)) return null;
+      } catch { return null; }
+    }
+  }
+  return digest(JSON.stringify([s.total, s.epochStartTotal, s.cycles, s.nonce, c, s.layersMeta,
+    s.cycleFundingUnits, s.appliedFundingHours]));
 }
 
 // 纯只读诊断账本与 WAL 状态（零写盘、零新建文件、零敏感字段输出）。
@@ -596,6 +621,7 @@ export function diagnoseStore(dir: string, identity: string, cashStopUnits = DEF
     hasUncertainGroup: Boolean(loaded?.cycle?.intent.groups.some(groupIsUncertain)),
     activeLayers: countActiveLayers(loaded),
     cycleSide: loaded?.cycle?.side ?? null,
+    pendingCloseDigest: loaded ? pendingCloseDigest(loaded) : null,
     cycleGroups: loaded?.cycle?.intent.groups.length ?? 0,
     layersMetaCount: loaded?.layersMeta?.length ?? 0,
     cashUsdc: cashUnits !== null ? Number(cashUnits) / 1e8 : null,

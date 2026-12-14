@@ -8,15 +8,15 @@ import {
   CARRY_ALGO_VERSION, carryV2BookMetrics, carryV2Config, carryV2DynamicLimitBps, createCarryV2Estimator, type Bands,
 } from '../src/reference-replay.ts';
 import type { CarryV2Config, CarryV2Decision, LiveBookTick, PairContext } from '../src/reference-types.ts';
-import { accountTotals, amounts, cash, settleDetailed, type DetailedSettlement, type Totals } from './accounting.ts';
+import { accountTotals, amounts, cash, matchesRecordedFunding, matchesTruncatedEntryPnl, settleDetailed, type DetailedSettlement, type Totals } from './accounting.ts';
 import {
   computeUnrealizedUsd, decideCarryV2, eligibleTick, LADDER_CARRY_V2_CONFIG, levels,
   MAX_CYCLE_CAP_USD, MAX_LAYER_NOTIONAL, MAX_RESCUES, opposite, orderBuyFirst, planImbalanceRescue, prepare,
   reconcileLayersToHedgedQty, tickToBooks, type Signal,
 } from './strategy.ts';
-import { DEFAULT_CASH_STOP_UNITS, periodCash, shortHash, type ExecEventLog, type ExecEventStats, type LayerMeta, type State, type WalEntry } from './store.ts';
+import { DEFAULT_CASH_STOP_UNITS, pendingCloseDigest, periodCash, shortHash, type ExecEventLog, type ExecEventStats, type LayerMeta, type State, type WalEntry } from './store.ts';
 
-export const LADDER_RUNTIME_VERSION = 23;
+export const LADDER_RUNTIME_VERSION = 24;
 
 export type RejectCode =
   | 'ioc_cancel' | 'oracle' | 'min_ntl' | 'margin' | 'reduce_only'
@@ -411,6 +411,8 @@ export function engine(s: State, api: Driver) {
   let clockWaitingReason: string | null = null;
 
   const isUpgrading = () => Boolean(api.upgrading?.());
+  let frozenCloseVerified = false;
+  const settlementDue = () => reason === 'settlement' || (frozenCloseVerified && !isUpgrading());
   // 仅当无已在途发单/结算/同批单腿追平（!inFlightSettlement）时生效只读冻结态。
   // 启动期即使 pending=!!s.cycle 也处于冻结态（零写盘、零下单）；
   // 若 .upgrading 恰好在 POST /exchange 已发出后到达，inFlightSettlement 保证当前批次完成 ack 写盘、WAL 截断、reconcile 与单腿追平。
@@ -870,6 +872,41 @@ export function engine(s: State, api: Driver) {
     return false;
   }
 
+  async function readFunding(p: Proof, at: number) {
+    const prior = cycleFundingTracked;
+    const hours = s.appliedFundingHours ?? [];
+    try {
+      const paid = await settleDetailed(t.info, user, p, at, symbol);
+      if (hours.length || (p.flat && !p.accounting)) {
+        check(matchesRecordedFunding(paid, hours, prior), 'FUNDING_CONFLICT');
+      }
+      return paid;
+    } catch (err) {
+      const code = codeOf(err);
+      const cause = ['FUNDING_PENDING', 'FUNDING_CONFLICT', 'FUNDING_ROW', 'FUNDING_TRUNCATED', 'INFO_UNAVAILABLE'].includes(code)
+        ? code : 'FUNDING_INVALID';
+      emitLog('funding', 'SETTLEMENT_PENDING', { cause });
+      return null;
+    }
+  }
+
+  async function verifiedPnl(p: Proof, m: Pair<Market>) {
+    if (!p.flat || p.accounting) return true;
+    if (external || !matchesTruncatedEntryPnl(p, m)) {
+      emitLog('pnl', 'SETTLEMENT_PENDING', { cause: 'PNL_MISMATCH' });
+      return false;
+    }
+    // 资金费查询可能经过多页。只对新增的结清路径复查当前两盘，拒绝期间新增的持仓、挂单或回退的快照。
+    const current = await positions(t.info, user, Date.now, true, false, symbol).catch(() => null);
+    if (!current || dexes.some(d => current[d].time < p.current[d].time)) {
+      emitLog('flat', 'SETTLEMENT_PENDING', { cause: 'FLAT_RECHECK_FAILED' });
+      return false;
+    }
+    snapshotAt = Math.min(current.xyz.time, current.io.time);
+    emitLog('pnl', 'ENTRY_PRECISION_VERIFIED');
+    return true;
+  }
+
   // 所有 reconcile() 调用均必须在 busy === true 互斥锁下执行，绝不允许并发重入。
   async function reconcile() {
     fgEpoch++;
@@ -926,6 +963,8 @@ export function engine(s: State, api: Driver) {
       if (isUpgradeFrozen()) {
         // 升级冻结态持仓核账：只在深拷贝 intent 上做只读核账，绝不改写内存 state 或写盘 state.json。
         const clonedIntent = structuredClone(cycle.intent);
+        const pendingClose = pendingCloseDigest(s) !== null;
+        if (pendingClose) delete clonedIntent.terminalOrders;
         let p: Proof;
         const venue = {
           ...t,
@@ -970,19 +1009,29 @@ export function engine(s: State, api: Driver) {
         awaitingFillCheck = false;
         proof = p;
         const settleNow = Date.now();
-        const settlement = await settleDetailed(t.info, user, p, settleNow, symbol).catch(() => null);
-        if (settlement !== null && (!p.flat || p.accounting)) {
+        const settlement = await readFunding(p, settleNow);
+        if (settlement !== null && await verifiedPnl(p, clonedIntent.markets)) {
           totals = accountTotals(s.total, p, settlement.total);
         }
         if (!totals) scheduleReconcileBackoff();
         else resetReconcileBackoff();
         checked = Date.now();
-        const mismatch = p.hardConflict || dexes.some(d => clonedIntent.conflicts[d]) || p.net.xyz !== -p.net.io || p.flat;
+        // 只允许 r23 分笔截位问题以已核实的金额交接。保留原周期与方向，解冻后必须重新核账才能入账。
+        const verifiedClose = pendingClose && p.flat && !p.accounting && !!totals && !external &&
+          p.evidence.orders.every(o => o.status?.terminal && o.rows.length > 0);
+        const mismatch = p.hardConflict || dexes.some(d => clonedIntent.conflicts[d]) || p.net.xyz !== -p.net.io ||
+          (p.flat && !verifiedClose);
+        frozenCloseVerified = verifiedClose;
         setReason(external ? 'external' : mismatch ? 'unknown' : totals ? 'ready' : 'settlement',
-          mismatch ? 'UPGRADE_RECONCILE_MISMATCH' : totals ? undefined : 'SETTLEMENT_PENDING');
+          mismatch ? 'UPGRADE_RECONCILE_MISMATCH' : verifiedClose ? 'UPGRADE_CLOSE_VERIFIED' : totals ? undefined : 'SETTLEMENT_PENDING');
         return;
       }
       const intent = cycle.intent;
+      if (frozenCloseVerified) {
+        // 冻结预览按常规频率保鲜。解冻后第一轮重新查询终态，不能直接提交预览或复用 r23 的缓存。
+        frozenCloseVerified = false;
+        delete intent.terminalOrders;
+      }
       let p: Proof;
       const venue = {
         ...t,
@@ -1341,10 +1390,10 @@ export function engine(s: State, api: Driver) {
       if (!p.flat && cachedSettlement?.key === settleKey) {
         settlement = cachedSettlement.settlement;
       } else {
-        settlement = await settleDetailed(t.info, user, p, settleNow, symbol).catch(() => null);
+        settlement = await readFunding(p, settleNow);
         cachedSettlement = !p.flat && settlement !== null ? { key: settleKey, settlement } : null;
       }
-      if (settlement !== null && (!p.flat || p.accounting)) {
+      if (settlement !== null && await verifiedPnl(p, intent.markets)) {
         if (!p.flat) syncLayersFunding(settlement);
         totals = accountTotals(s.total, p, settlement.total);
         if (periodCash(s, totals) <= cashStopUnits && s.stop !== 'partial') setStop('loss', 'CASH_STOP_LINE');
@@ -1480,7 +1529,7 @@ export function engine(s: State, api: Driver) {
     if (stopped || busy || pending) return;
     const snapNow = Date.now();
     if (snapNow < Math.max(s.nonce, checked, inspected)) return;
-    if ((external || reason === 'network' || reason === 'settlement' || !checked || snapNow - checked >= ACCOUNT_DUE_MS) && snapNow >= reconcileRetryAt && !t.budget?.waitFor(POS_BUDGET_RESERVE)) {
+    if ((external || reason === 'network' || settlementDue() || !checked || snapNow - checked >= ACCOUNT_DUE_MS) && snapNow >= reconcileRetryAt && !t.budget?.waitFor(POS_BUDGET_RESERVE)) {
       if (!s.cycle) {
         // 空仓只读刷新：绝不清空现有 checked/totals，返回后严格核验零并发状态变动、fgEpoch 与唯一写者守卫有效再提交。
         let flat;
@@ -1518,7 +1567,7 @@ export function engine(s: State, api: Driver) {
         // 持仓态常规核账：在锁外深拷贝 intent 并行完成只读 inspect + settleDetailed，短持 busy 临界区核验 fgEpoch/nonce/cycle 后原子合入（防 500ms 丢帧与原地改写竞态）。
         const startCycle = s.cycle;
         if (!startCycle || stopped || busy || pending) return;
-        if (startCycle.intent.halt || isUpgrading()) {
+        if (startCycle.intent.halt || isUpgrading() || frozenCloseVerified) {
           busy = true;
           try {
             if (!stopped && !pending && s.cycle === startCycle) await reconcile();
@@ -1588,7 +1637,7 @@ export function engine(s: State, api: Driver) {
         if (cachedSettlement?.key === bgSettleKey) {
           bgSettlement = cachedSettlement.settlement;
         } else {
-          bgSettlement = await settleDetailed(t.info, user, bgProof, bgSettleNow, symbol).catch(() => null);
+          bgSettlement = await readFunding(bgProof, bgSettleNow);
         }
         // 短持 busy 临界区复核无并发前台发单后再提交。
         if (stopped || fatalError || busy || pending) return;
@@ -1653,7 +1702,7 @@ export function engine(s: State, api: Driver) {
       await verify();
       await runGuard();
       const now = Date.now();
-      if (force || !checked || now - checked >= ACCOUNT_REFRESH_MS) {
+      if (force || !checked || (frozenCloseVerified && !isUpgrading()) || now - checked >= ACCOUNT_REFRESH_MS) {
         const before = s.cycle;
         await reconcile();
         if (!checked || before !== s.cycle) return;
@@ -2267,7 +2316,7 @@ export function engine(s: State, api: Driver) {
         if (reason === 'checking') setReason(prevReason, 'CLOCK_RECOVERED');
       }
       const needVerify = expiry - now < 120_000 || now - inspected >= VERIFY_REFRESH_MS;
-      const needReconcile = !checked || !guardOk || reason === 'network' || reason === 'settlement' || now - checked >= 20000;
+      const needReconcile = !checked || !guardOk || reason === 'network' || settlementDue() || now - checked >= 20000;
       const needRescue = Boolean(s.cycle?.intent.halt && proof && !proof.flat && s.cycle.rescues < MAX_RESCUES && now >= rescueRetryAt);
       if (((needVerify && now >= verifyRetryAt) || (needReconcile && now >= reconcileRetryAt) || needRescue) && t.budget?.waitFor(180)) {
         setReason('quota', 'LOW_BUDGET');
@@ -2352,7 +2401,7 @@ export function engine(s: State, api: Driver) {
         if (t.budget?.waitFor(180)) { setReason('quota', 'LOW_BUDGET'); return; }
         await verify();
       }
-      if (!checked || !guardOk || reason === 'network' || reason === 'settlement' || now - checked >= 20000) {
+      if (!checked || !guardOk || reason === 'network' || settlementDue() || now - checked >= 20000) {
         if (now < reconcileRetryAt) return;
         if (t.budget?.waitFor(180)) { setReason('quota', 'LOW_BUDGET'); return; }
         const before = s.cycle;

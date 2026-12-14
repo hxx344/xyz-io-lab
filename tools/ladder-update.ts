@@ -15,7 +15,7 @@ export const BRANCH = 'codex/xyz-io-stable';
 export const REPO = 'hxx344/xyz-io-lab';
 export const MAX_VERSION = 1e13 - 1;
 export const MIN_LADDER_VERSION = 22;
-export const DEFAULT_LADDER_VERSION = 22;
+export const DEFAULT_LADDER_VERSION = 24;
 export const MAX_MANIFEST_BODY_BYTES = 4096;
 export const MAX_ENVELOPE_BYTES = 8192;
 export const MAX_FILE_BYTES = 256 * 1024;
@@ -56,6 +56,7 @@ export const LADDER_FILES = [
 ] as const;
 
 export type PriorPolicy = 'legacy' | 'percentile-v1' | 'carry-v2';
+const R23_TREE = 'f5c25cbe7f83bb98a3651e41b9931c9fef4b4732400d20ec3c527a7e8caef33b';
 export const KNOWN_PRIOR_HASHES: Readonly<Record<string, { label: string; policy: PriorPolicy }>> = {
   '72b2fbbdea43fc03db0d50c58511075968b86ab517cb6e7601cfdfe03e5211c5': { label: 'r11', policy: 'legacy' },
   '2c484bddc5523c327aec81be9cb8e8451132d3ab6fd518ddddd9c61588ce953c': { label: 'r17', policy: 'percentile-v1' },
@@ -63,6 +64,7 @@ export const KNOWN_PRIOR_HASHES: Readonly<Record<string, { label: string; policy
   '82ff1d5c3b80f00300a95f68a3dcc45ad504191e334011901a3f7d66d0e270f9': { label: 'r19', policy: 'carry-v2' },
   'fd964e5ecd1ae60c506a2fa72815835bbce06548ac17c3e4d5ac7e8e5c315ef8': { label: 'r20', policy: 'carry-v2' },
   'a057cf7168171fd9b0f13fac1c9212ae191838cf61b4fd644d0dde6d0d553f69': { label: 'r21', policy: 'carry-v2' },
+  [R23_TREE]: { label: 'r23', policy: 'carry-v2' },
 };
 
 export const sha = (body: string | Buffer) => createHash('sha256').update(body).digest('hex');
@@ -97,9 +99,9 @@ export interface LiveReport {
   cycles: number;
   xyzQty: number;
   ioQty: number;
-  cashUsdc: number;
-  feeUsdc: number;
-  fundingUsdc: number;
+  cashUsdc: number | null;
+  feeUsdc: number | null;
+  fundingUsdc: number | null;
   lastAction: 'open' | 'close' | 'reduce' | null;
   lastAt: number | null;
 }
@@ -114,6 +116,7 @@ export interface StoreDiag {
   hasUncertainGroup: boolean;
   activeLayers: number;
   cycleSide: 'sellXyz' | 'buyXyz' | null;
+  pendingCloseDigest?: string | null;
   wal: {
     exists: boolean;
     sizeBytes: number;
@@ -216,7 +219,7 @@ export function runLadderSelfTest(sources: Readonly<Record<string, string>>, tim
   }
 }
 
-const normZero = (v: number) => (Object.is(v, -0) ? 0 : v);
+const normZero = (v: number | null) => (Object.is(v, -0) ? 0 : v);
 
 export function baselineDigest(r: Pick<LiveReport, 'cycles' | 'cashUsdc' | 'feeUsdc' | 'fundingUsdc' | 'xyzQty' | 'ioQty' | 'layers' | 'side' | 'lastAt' | 'lastAction'>): string {
   const state = [
@@ -239,10 +242,16 @@ export function isFundingSettleWindow(nowMs: number): boolean {
   return m >= 58 || m <= 5;
 }
 
-export function parseLadderReport(
-  raw: unknown,
-  opts: { now: number; phase: 'before' | 'paused' | 'after'; since: number; policy: PriorPolicy; allowHolding: boolean },
-): { report: LiveReport; baseline: string; holding: boolean } | null {
+type ReportOptions = {
+  phase: 'before' | 'paused' | 'after';
+  since: number;
+  policy: PriorPolicy;
+  allowHolding: boolean;
+  r23Close?: 'detect' | 'frozen' | 'verified' | 'rollback';
+};
+type ParsedReport = { report: LiveReport; baseline: string; holding: boolean };
+
+export function parseLadderReport(raw: unknown, opts: ReportOptions & { now: number }): ParsedReport | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   const { now, phase, since, policy, allowHolding } = opts;
@@ -251,7 +260,9 @@ export function parseLadderReport(
   if (typeof r.checkedAt !== 'number' || !Number.isSafeInteger(r.checkedAt) || r.checkedAt > r.at
     || now - r.checkedAt > 30_000 || r.checkedAt < since) return null;
   if (typeof r.cycles !== 'number' || !Number.isSafeInteger(r.cycles) || r.cycles < 0) return null;
-  if (![r.cashUsdc, r.feeUsdc, r.fundingUsdc, r.xyzQty, r.ioQty].every(v => typeof v === 'number' && Number.isFinite(v))) return null;
+  const amounts = [r.cashUsdc, r.feeUsdc, r.fundingUsdc];
+  const knownAmounts = amounts.every(v => typeof v === 'number' && Number.isFinite(v));
+  if (![r.xyzQty, r.ioQty].every(v => typeof v === 'number' && Number.isFinite(v))) return null;
   if (![null, 'open', 'close', 'reduce'].includes(r.lastAction as null | string)) return null;
   if (r.lastAt !== null && (typeof r.lastAt !== 'number' || !Number.isSafeInteger(r.lastAt) || r.lastAt <= 0 || r.lastAt > r.at)) return null;
   if (policy === 'legacy') {
@@ -261,7 +272,23 @@ export function parseLadderReport(
     if (!rolling || typeof rolling !== 'object' || rolling.policy !== policy) return null;
   }
   const paused = r.state === 'halted' && r.reason === 'paused';
-  if (phase === 'before') {
+  const close = opts.r23Close;
+  const closing = !!close && policy === 'carry-v2' && allowHolding &&
+    r.xyzQty === 0 && r.ioQty === 0 && r.layers === 0 && (r.side === 'sellXyz' || r.side === 'buyXyz') &&
+    r.lastAction === 'close' && typeof r.lastAt === 'number' && r.lastAt <= r.checkedAt;
+  if (closing) {
+    // r23 把冻结中的已归零周期标成 attention/paused。候选须重查成功才会给出 halted/paused 与有限金额。
+    if (close === 'verified') {
+      if (phase !== 'after' || !paused || !knownAmounts) return null;
+    } else {
+      if (!amounts.every(v => v === null)) return null;
+      if (close === 'detect' && (phase !== 'before' || !(paused || (r.state === 'holding' && r.reason === 'settlement')))) return null;
+      if (close === 'frozen' && (phase !== 'paused' || r.state !== 'attention' || r.reason !== 'paused')) return null;
+      if (close === 'rollback' && (phase !== 'paused' || !paused)) return null;
+    }
+  } else if (!knownAmounts || (close && close !== 'detect')) {
+    return null;
+  } else if (phase === 'before') {
     const allowedStates = allowHolding ? ['waiting', 'watching', 'holding'] : ['waiting', 'watching'];
     if (!paused && !allowedStates.includes(String(r.state))) return null;
   } else if (!paused) {
@@ -276,7 +303,7 @@ export function parseLadderReport(
     && typeof layers === 'number' && Number.isSafeInteger(layers) && layers >= 1 && layers <= 3
     && ((side === 'sellXyz' && xyzQty < 0 && ioQty > 0) || (side === 'buyXyz' && xyzQty > 0 && ioQty < 0))
     && Math.abs(xyzQty + ioQty) <= 1e-8;
-  if (!isFlat && !isHealthyHolding) return null;
+  if (!closing && !isFlat && !isHealthyHolding) return null;
   const report: LiveReport = {
     schema: 1,
     at: r.at,
@@ -290,16 +317,16 @@ export function parseLadderReport(
     cycles: r.cycles,
     xyzQty,
     ioQty,
-    cashUsdc: r.cashUsdc as number,
-    feeUsdc: r.feeUsdc as number,
-    fundingUsdc: r.fundingUsdc as number,
+    cashUsdc: r.cashUsdc as number | null,
+    feeUsdc: r.feeUsdc as number | null,
+    fundingUsdc: r.fundingUsdc as number | null,
     lastAction: r.lastAction as LiveReport['lastAction'],
     lastAt: r.lastAt as number | null,
   };
-  return { report, baseline: baselineDigest(report), holding: !isFlat };
+  return { report, baseline: baselineDigest(report), holding: isHealthyHolding };
 }
 
-export function verifyDiagMatchesReport(diag: StoreDiag, report: LiveReport): string | null {
+export function verifyDiagMatchesReport(diag: StoreDiag, report: LiveReport, pendingClose = false): string | null {
   if (!diag || !diag.ok) return 'DIAG_NOT_OK';
   if (diag.stop !== null) return 'STOP_ACTIVE';
   if (diag.wal.sizeBytes !== 0 || diag.wal.totalLines !== 0 || diag.wal.corruptLines !== 0 || diag.wal.pendingReplayLines !== 0) {
@@ -310,7 +337,10 @@ export function verifyDiagMatchesReport(diag: StoreDiag, report: LiveReport): st
   if (diag.cycles !== report.cycles) return 'CYCLES_MISMATCH';
   if ((diag.nonce ?? null) !== report.lastAt) return 'NONCE_MISMATCH';
   if (diag.action !== report.lastAction) return 'ACTION_MISMATCH';
-  if (report.layers === 0) {
+  if (pendingClose) {
+    if (!diag.hasCycle || diag.activeLayers !== 0 || diag.cycleSide !== report.side ||
+        typeof diag.pendingCloseDigest !== 'string' || !/^[a-f0-9]{64}$/.test(diag.pendingCloseDigest)) return 'CLOSE_MISMATCH';
+  } else if (report.layers === 0) {
     if (diag.hasCycle || diag.activeLayers !== 0 || diag.cycleSide !== null) return 'FLAT_MISMATCH';
   } else {
     if (!diag.hasCycle || diag.activeLayers !== report.layers || diag.cycleSide !== report.side) return 'HOLDING_MISMATCH';
@@ -335,7 +365,7 @@ export interface SwitchOps {
   hasFlattenFlag: () => boolean;
   hasAdminPausedFlag: () => boolean;
   runSelfTest: (candidateDir: string) => boolean;
-  fetchReport: (opts: { phase: 'before' | 'paused' | 'after'; since: number; policy: PriorPolicy; allowHolding: boolean }) => Promise<{ report: LiveReport; baseline: string; holding: boolean } | null>;
+  fetchReport: (opts: ReportOptions) => Promise<ParsedReport | null>;
   runDiagnose: (candidateDir: string, useFlock: boolean) => StoreDiag | null;
   markCandidateUpgrading: (candidateDir: string) => void;
   // 为旧版施加临时升级标记（r17+ 只写 $app/.upgrading 绝不碰 /etc/xyz-io-ladder/paused；r11 用非覆盖 hardlink）。
@@ -358,6 +388,7 @@ export interface SwitchConfig {
   mode: 'manual' | 'auto';
   candidateDir: string;
   priorPolicy: PriorPolicy;
+  priorTreeHash?: string;
   allowHolding: boolean;
   waitAttempts?: number;
   waitIntervalMs?: number;
@@ -371,6 +402,8 @@ export async function switchLadder(ops: SwitchOps, cfg: SwitchConfig): Promise<S
   const intervalMs = cfg.waitIntervalMs ?? 1000;
   const waitTimeoutMs = cfg.waitTimeoutMs ?? (attempts * intervalMs);
   const allowHolding = cfg.allowHolding && cfg.priorPolicy === 'carry-v2';
+  const detectClose = cfg.mode === 'manual' && allowHolding && cfg.priorTreeHash === R23_TREE;
+  let pendingClose = false;
 
   const waitReport = async (
     phase: 'paused' | 'after',
@@ -378,12 +411,19 @@ export async function switchLadder(ops: SwitchOps, cfg: SwitchConfig): Promise<S
     policy: PriorPolicy,
     expectedBaseline?: string,
     ignoreAbort = false,
-  ): Promise<{ report: LiveReport; baseline: string; holding: boolean } | null> => {
+  ): Promise<ParsedReport | null> => {
     const deadline = ops.now() + waitTimeoutMs;
     for (let i = 0; i < attempts; i++) {
       if (!ignoreAbort && cfg.signal?.aborted) return null;
-      const res = await ops.fetchReport({ phase, since, policy, allowHolding });
-      if (res && (!expectedBaseline || res.baseline === expectedBaseline)) return res;
+      const r23Close = !pendingClose ? undefined : phase === 'after' ? 'verified' : ignoreAbort ? 'rollback' : 'frozen';
+      const res = await ops.fetchReport({ phase, since, policy, allowHolding, r23Close });
+      if (res) {
+        // 只有已核实的候选能将三项未知变为实值，另外七项必须与旧快照完全一致。
+        const compare = r23Close === 'verified'
+          ? baselineDigest({ ...res.report, cashUsdc: null, feeUsdc: null, fundingUsdc: null })
+          : res.baseline;
+        if (!expectedBaseline || compare === expectedBaseline) return res;
+      }
       if (i + 1 >= attempts || ops.now() >= deadline) break;
       if (!ignoreAbort && cfg.signal?.aborted) return null;
       const remain = Math.min(intervalMs, Math.max(1, deadline - ops.now()));
@@ -403,10 +443,15 @@ export async function switchLadder(ops: SwitchOps, cfg: SwitchConfig): Promise<S
 
   if (!ops.runSelfTest(cfg.candidateDir)) return { outcome: 'rejected', reason: 'SELF_TEST_FAILED' };
 
-  const pre = await ops.fetchReport({ phase: 'before', since: 0, policy: cfg.priorPolicy, allowHolding });
+  const pre = await ops.fetchReport({ phase: 'before', since: 0, policy: cfg.priorPolicy, allowHolding,
+    r23Close: detectClose ? 'detect' : undefined });
   if (!pre) return { outcome: 'deferred', reason: allowHolding ? 'NOT_HEALTHY_BEFORE' : 'NOT_FLAT_BEFORE' };
+  pendingClose = detectClose && pre.report.cashUsdc === null;
+  if (pendingClose && pre.report.reason === 'paused' && !ops.hasAdminPausedFlag()) {
+    return { outcome: 'deferred', reason: 'PAUSE_MISMATCH' };
+  }
 
-  if (pre.holding) {
+  if (pre.holding || pendingClose) {
     if (ops.hasFlattenFlag()) return { outcome: 'deferred', reason: 'FLATTEN_IN_PROGRESS' };
     if (cfg.mode === 'auto' && isFundingSettleWindow(ops.now())) {
       return { outcome: 'deferred', reason: 'FUNDING_SETTLE_WINDOW' };
@@ -415,7 +460,7 @@ export async function switchLadder(ops: SwitchOps, cfg: SwitchConfig): Promise<S
 
   const preDiag = ops.runDiagnose(cfg.candidateDir, false);
   if (!preDiag) return { outcome: 'deferred', reason: 'PRE_DIAG_FAILED' };
-  const preDiagErr = verifyDiagMatchesReport(preDiag, pre.report);
+  const preDiagErr = verifyDiagMatchesReport(preDiag, pre.report, pendingClose);
   if (preDiagErr) return { outcome: 'deferred', reason: 'PRE_' + preDiagErr };
   if (cfg.signal?.aborted) return { outcome: 'deferred', reason: 'INTERRUPTED_BEFORE_PAUSE' };
 
@@ -448,7 +493,7 @@ export async function switchLadder(ops: SwitchOps, cfg: SwitchConfig): Promise<S
       pauseHandle.release();
       return { outcome: 'deferred', reason: cfg.signal?.aborted ? 'INTERRUPTED_PRE_STOP' : 'PAUSE_VERIFY_TIMEOUT' };
     }
-    if (pausedRes.holding && ops.hasFlattenFlag()) {
+    if ((pausedRes.holding || pendingClose) && ops.hasFlattenFlag()) {
       pauseHandle.release();
       return { outcome: 'deferred', reason: 'FLATTEN_IN_PROGRESS' };
     }
@@ -472,7 +517,9 @@ export async function switchLadder(ops: SwitchOps, cfg: SwitchConfig): Promise<S
     }
 
     const postStopDiag = ops.runDiagnose(cfg.candidateDir, true);
-    const postStopErr = postStopDiag ? verifyDiagMatchesReport(postStopDiag, pausedRes.report) : 'POST_STOP_DIAG_FAILED';
+    const postStopErr = !postStopDiag ? 'POST_STOP_DIAG_FAILED'
+      : pendingClose && postStopDiag.pendingCloseDigest !== preDiag.pendingCloseDigest ? 'CLOSE_CHANGED'
+      : verifyDiagMatchesReport(postStopDiag, pausedRes.report, pendingClose);
     if (postStopErr) {
       // 旧版停机前瞬间发生盘面变化或 WAL 非空：原样重启旧版，绝不误写 admin paused。
       pauseHandle.release();
@@ -523,6 +570,7 @@ export async function switchLadder(ops: SwitchOps, cfg: SwitchConfig): Promise<S
     if (stampAfter !== stampBefore || !ops.walIsEmpty()) {
       return await rollback('STATE_MODIFIED_DURING_VERIFY');
     }
+    if (pendingClose && ops.hasFlattenFlag()) return await rollback('FLATTEN_IN_PROGRESS');
     if (cfg.signal?.aborted) return await rollback('INTERRUPTED_AFTER_SWAP');
 
     ops.clearNewUpgrading();
@@ -812,10 +860,7 @@ function dirsIdentical(candidateDir: string, appDir: string, compareService: boo
   return true;
 }
 
-function fetchHttpReport(
-  unit: string,
-  opts: { phase: 'before' | 'paused' | 'after'; since: number; policy: PriorPolicy; allowHolding: boolean },
-): Promise<{ report: LiveReport; baseline: string; holding: boolean } | null> {
+function fetchHttpReport(unit: string, opts: ReportOptions): Promise<ParsedReport | null> {
   const pidRes = runCmd('/usr/bin/systemctl', ['show', '-p', 'MainPID', '--value', unit], 3000);
   const pid = pidRes.stdout.trim();
   if (!pidRes.ok || !/^[1-9][0-9]*$/.test(pid)) return Promise.resolve(null);
@@ -1262,10 +1307,10 @@ async function runCli() {
       // 统一经 switchLadder() 先执行 oldDexStopped + servicePrecheck 后再判同版 noop，严禁绕过服务健康检查提前短路。
       const sameTree = dirsIdentical(stageDir, appDir, true);
       let prior: { label: string; policy: PriorPolicy } | undefined;
-      if (sameTree) {
+      const priorHash = sameTree ? undefined : treeHashFromDir(appDir);
+      if (!priorHash) {
         prior = { label: 'noop', policy: 'carry-v2' };
       } else {
-        const priorHash = treeHashFromDir(appDir);
         prior = KNOWN_PRIOR_HASHES[priorHash];
         if (!prior) {
           try {
@@ -1298,6 +1343,7 @@ async function runCli() {
         mode: 'manual',
         candidateDir: stageDir,
         priorPolicy: prior.policy,
+        priorTreeHash: priorHash,
         allowHolding: prior.policy === 'carry-v2',
         waitAttempts,
         signal: abortCtl.signal,
