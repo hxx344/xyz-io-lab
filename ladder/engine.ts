@@ -377,6 +377,8 @@ export function engine(s: State, api: Driver) {
       cbStage: Math.max(savedEst.cbStage, s.circuit?.level ?? 0),
     });
   } else if (savedEst || s.lastFillBook || s.circuit) {
+    // 重置后可能仅收到错时行情就已止损。恢复该次风控，绝不带回旧均值或分母。
+    const cold = savedEst?.algoVersion === CARRY_ALGO_VERSION && savedEst.samples === 0 ? savedEst : null;
     estimator.importState({
       algoVersion: CARRY_ALGO_VERSION,
       fairBasisBp: null,
@@ -384,6 +386,10 @@ export function engine(s: State, api: Driver) {
       samples: 0,
       firstAt: null,
       lastAt: null,
+      lastActionAt: cold?.lastActionAt ?? 0,
+      stopCooldownUntil: cold?.stopCooldownUntil ?? 0,
+      stopCooldownSide: cold?.stopCooldownSide ?? null,
+      recentFillSlips: cold?.recentFillSlips ?? [],
       lastFillAAt: Math.max(savedEst?.lastFillAAt ?? 0, s.lastFillBook?.xyz ?? 0),
       lastFillBAt: Math.max(savedEst?.lastFillBAt ?? 0, s.lastFillBook?.io ?? 0),
       cbUntil: s.circuit?.until ? s.circuit.until : (savedEst?.cbUntil ?? null),
@@ -694,8 +700,8 @@ export function engine(s: State, api: Driver) {
     if (isUpgradeFrozen()) return;
     // 仅在非停新/非清仓写盘时顺带持久化 EWMA；停新核账期避免无谓覆盖。
     if (!api.pause() && !isFlatten()) {
-      const snap = estimator.exportState();
-      if (snap.samples > 0) s.estimatorState = snap;
+      // 零同步样本时也须保存止损冷却和滑点，覆盖重置前可能仍在有效期内的旧均价。
+      s.estimatorState = estimator.exportState();
     }
     // 写盘异常不可在内存状态上继续下单。
     try { api.save(s); } catch { throw Error('JOURNAL_FAILED'); }

@@ -287,6 +287,29 @@ function runThreeWay(
   return { replay, shadow, shadowView, live };
 }
 
+test('r25 同毫秒先后到达两腿和仅收到同步帧的估计一致，错时帧不能延长预热状态', () => {
+  const live = createLadderEstimator(), paired = createLadderEstimator();
+  for (let i = 0; i < 48; i++) {
+    const at = BASE + 500 * i;
+    const full = makeTickAndRow(at, { basisBp: i < 24 ? 0 : 10 }).tick;
+    if (i) {
+      const half = makeTickAndRow(at, { bAt: at - 500, basisBp: -12 }).tick;
+      live.step(half, { layers: [] });
+    }
+    live.step(full, { layers: [] });
+    paired.step(full, { layers: [] });
+  }
+  assert.deepEqual(live.exportState(), paired.exportState());
+  const last = live.snapshot().lastAt!;
+  for (const at of [last + 20 * MIN, last + 31 * MIN]) {
+    live.step(makeTickAndRow(at, { aAt: at - 1 }).tick, { layers: [] });
+  }
+  assert.equal(live.snapshot().samples, 0);
+  assert.equal(live.snapshot().lastAt, null);
+  live.step(makeTickAndRow(last + 31 * MIN).tick, { layers: [] });
+  assert.equal(live.snapshot().samples, 1);
+});
+
 test('三端同源对拍 1：预热、1ms 错时帧跳过不丢确认、多轮开平仓（Replay / Shadow / Live 逐位一致）', () => {
   assert.equal(LIVE_NVDA_REPLAY_CONFIG.syncSkewMs, LIVE_CFG.syncSkewMs);
   const { ticks, rows, endAt } = makeWarmStream(BASE, 32, 10_000);

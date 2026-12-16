@@ -696,6 +696,33 @@ test('r25 普通开仓、加仓、止盈拒绝 1ms 源时差，同源分时收�
   assert.equal((await tick(0, 600)).layers, 1);
 });
 
+test('r25 重新预热时只收到错时盘口仍可止损，重启保留冷却和滑点且不恢复旧均价', async t => {
+  const ctx = setup(t);
+  await ctx.warm();
+  assert.equal((await ctx.open(12)).layers, 1);
+  ctx.delay(10 * 60_000);
+  ctx.instance().onGap(true);
+  const skew = () => ({ aAt: ctx.now() - 31 });
+  assert.equal((await ctx.tick(35, 2500, skew)).layers, 1);
+  assert.equal((await ctx.tick(35, 1100, skew)).layers, 1);
+  assert.equal((await ctx.tick(35, 1100, skew)).layers, 0);
+  const before = ctx.instance().estimator.exportState();
+  assert.equal(before.samples, 0);
+  assert.equal(before.stopCooldownSide, 'buyXyz');
+  assert.equal(before.stopCooldownUntil, ctx.now() + 300_000);
+  assert.ok(before.recentFillSlips?.length);
+  const after = ctx.restart().estimator.exportState();
+  assert.equal(after.samples, 0);
+  assert.equal(after.fairBasisBp, null);
+  assert.equal(after.stopCooldownUntil, before.stopCooldownUntil);
+  assert.equal(after.stopCooldownSide, before.stopCooldownSide);
+  assert.deepEqual(after.recentFillSlips, before.recentFillSlips);
+  await ctx.warm(32, 6_000);
+  assert.equal((await ctx.open(12)).layers, 0);
+  ctx.delay(110_000);
+  assert.equal((await ctx.open(12)).layers, 1);
+});
+
 test('r25 同步信号回退至 REST 后仍拒绝错时的实际组单盘口', async t => {
   const { warm, open, tick, api, sim } = setup(t);
   await warm();

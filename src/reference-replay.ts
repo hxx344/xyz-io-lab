@@ -745,8 +745,9 @@ export function createCarryV2Estimator(
   let lastBasisBp: number | null = null;
   let lastBaRtBp: number | null = null;
   let lastCarryBuyBph = 0;
-  let prevAAt = 0;
-  let prevBAt = 0;
+  let prevAAt = -1;
+  let prevBAt = -1;
+  const advancedBook = (tick: LiveBookTick) => tick.aAt > prevAAt || tick.bAt > prevBAt;
 
   let confirmKind: 'open' | 'close' | 'stop' | null = null;
   let confirmSide: CarryV2Side | null = null;
@@ -785,8 +786,8 @@ export function createCarryV2Estimator(
       lastAt = null;
       lastBasisBp = null;
       lastBaRtBp = null;
-      prevAAt = 0;
-      prevBAt = 0;
+      prevAAt = -1;
+      prevBAt = -1;
     }
   }
 
@@ -801,11 +802,12 @@ export function createCarryV2Estimator(
     const t = tick.observedAt;
     if (lastAt !== null && t < lastAt) return;
     if (lastAt !== null && t - lastAt > cfg.resetGapMs) reset(true);
-    const advanced = samples === 0 || tick.aAt > prevAAt || tick.bAt > prevBAt;
-    if (!advanced) return;
+    if (!advancedBook(tick)) return;
+    prevAAt = Math.max(prevAAt, tick.aAt);
+    prevBAt = Math.max(prevBAt, tick.bAt);
 
-    // 严格同步时，首个错时帧也不能给 EWMA 播种或提前启动预热时钟。
-    if (samples === 0 && cfg.syncSkewMs === 0 && m.skewMs !== 0) return;
+    // 错时帧仍用于风险确认去重，但不能启动预热或缩短下一对同步报价的 EWMA 间隔。
+    if (cfg.syncSkewMs === 0 && m.skewMs !== 0) return;
     const dt = lastAt !== null ? Math.max(0, t - lastAt) : 0;
     if (m.skewMs <= cfg.syncSkewMs || fairDen === 0) {
       const dtEff = samples === 0 ? 1_000 : clamp(dt, 250, 60_000);
@@ -826,8 +828,6 @@ export function createCarryV2Estimator(
     lastAt = t;
     lastBasisBp = m.basisBp;
     lastBaRtBp = m.baRt;
-    prevAAt = Math.max(prevAAt, tick.aAt);
-    prevBAt = Math.max(prevBAt, tick.bAt);
   }
 
   function liveCarryBuyBphOf(ctx: PairContext | null): number | null {
@@ -979,7 +979,7 @@ export function createCarryV2Estimator(
     }
     const t = tick.observedAt;
     if (lastAt !== null && t - lastAt > cfg.resetGapMs && mutateConfirm) reset(true);
-    const advanced = samples === 0 || tick.aAt > prevAAt || tick.bAt > prevBAt;
+    const advanced = advancedBook(tick);
 
     const fair = fairBasis();
     const normalBa = ewmaBaRt() ?? m.baRt;
