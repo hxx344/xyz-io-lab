@@ -15,7 +15,7 @@ export const BRANCH = 'codex/xyz-io-stable';
 export const REPO = 'hxx344/xyz-io-lab';
 export const MAX_VERSION = 1e13 - 1;
 export const MIN_LADDER_VERSION = 22;
-export const DEFAULT_LADDER_VERSION = 24;
+export const DEFAULT_LADDER_VERSION = 25;
 export const MAX_MANIFEST_BODY_BYTES = 4096;
 export const MAX_ENVELOPE_BYTES = 8192;
 export const MAX_FILE_BYTES = 256 * 1024;
@@ -65,6 +65,7 @@ export const KNOWN_PRIOR_HASHES: Readonly<Record<string, { label: string; policy
   'fd964e5ecd1ae60c506a2fa72815835bbce06548ac17c3e4d5ac7e8e5c315ef8': { label: 'r20', policy: 'carry-v2' },
   'a057cf7168171fd9b0f13fac1c9212ae191838cf61b4fd644d0dde6d0d553f69': { label: 'r21', policy: 'carry-v2' },
   [R23_TREE]: { label: 'r23', policy: 'carry-v2' },
+  '380bf6a5a718c944f450b726523b99a6d581d59fbd53a70b0f6f1ecdfffc9738': { label: 'r24', policy: 'carry-v2' },
 };
 
 export const sha = (body: string | Buffer) => createHash('sha256').update(body).digest('hex');

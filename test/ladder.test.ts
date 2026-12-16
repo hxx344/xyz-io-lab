@@ -107,7 +107,7 @@ function makeBookTick(now: number, basisBp: number, extra: {
   const bBid0 = round2px(bMid - half), bAsk0 = round2px(bMid + half);
   const ioSlip = bMid * ((extra.ioSlip1kBp ?? 0) / 10_000);
   const aAt = extra.aAt ?? now - 30;
-  const bAt = extra.bAt ?? now - 25;
+  const bAt = extra.bAt ?? now - 30;
   const aSz = extra.aSz ?? 20;
   const bSz = extra.bSz ?? 20;
   return {
@@ -116,7 +116,7 @@ function makeBookTick(now: number, basisBp: number, extra: {
     aAt,
     bAt,
     aReceivedAt: now - 5,
-    bReceivedAt: now - 5,
+    bReceivedAt: now - 3,
     aBid0,
     aAsk0: Math.max(aAsk0, round2px(aBid0 + 0.01)),
     aBid0Sz: aSz,
@@ -677,19 +677,58 @@ test('carry-v3.5 整点保护：T-6m 禁开新仓（高正套息例外）、废�
   assert.equal(earlyExit.layers, 0, '负套息临近整点应凭让利提前平仓');
 });
 
+test('r25 普通开仓、加仓、止盈拒绝 1ms 源时差，同源分时收到可交易', async t => {
+  const { warm, open, tick, sim, now, instance } = setup(t);
+  const lateXyz = () => ({ aAt: now() - 31 });
+  const lateIo = () => ({ bAt: now() - 31 });
+  await tick(18, 600, lateXyz);
+  assert.equal(instance().estimator.snapshot().samples, 0);
+  assert.equal(instance().estimator.snapshot().firstAt, null);
+  await warm();
+  await open(12, 2500, lateIo);
+  assert.equal(sim.calls.length, 0);
+  assert.equal((await open(12)).layers, 1);
+  await open(18, 2500, lateXyz);
+  assert.equal(sim.calls.length, 1);
+  assert.equal((await open(18)).layers, 2);
+  await tick(0, 2500, lateIo);
+  assert.equal(sim.calls.length, 2);
+  assert.equal((await tick(0, 600)).layers, 1);
+});
+
+test('r25 同步信号回退至 REST 后仍拒绝错时的实际组单盘口', async t => {
+  const { warm, open, tick, api, sim } = setup(t);
+  await warm();
+  await open(12);
+  assert.equal(sim.calls.length, 1);
+  const snapshot = api.venue.snapshot;
+  let reads = 0;
+  api.venue.snapshot = async dex => {
+    const result = await snapshot(dex);
+    reads++;
+    if (dex === 'xyz') result.data.time--;
+    return result;
+  };
+  // 缺少顶档数量，触发两腿 REST 快照。信号满足止盈，不能按错时快照签名。
+  assert.equal((await tick(0, 2500, { aSz: 0 })).layers, 1);
+  assert.equal(reads, 2);
+  assert.equal(sim.calls.length, 1);
+  assert.equal((await tick(0, 2500)).layers, 0);
+});
+
 test('新帧刷新门控：必须双腿源时间均严格推进后才触发下一笔下单', async t => {
   const { tick, open, warm, now } = setup(t);
   await warm();
   const l1 = await open(10);
   assert.equal(l1.layers, 1);
-  const fillA = now() - 30, fillB = now() - 25;
+  const fillA = now() - 30, fillB = now() - 30;
 
   // 仅 aAt 推进而 bAt 未变 -> refresh_wait，绝不重复加仓
   const waitOnlyA = await open(18, 2500, () => ({ aAt: fillA + 500, bAt: fillB }));
   assert.equal(waitOnlyA.layers, 1);
 
   // 双腿源时间均严格晚于上次下单 -> 经 2 帧确认后允许加仓第 2 档
-  const l2 = await open(18, 2500, () => ({ aAt: now() - 30, bAt: now() - 25 }));
+  const l2 = await open(18, 2500);
   assert.equal(l2.layers, 2);
 });
 
@@ -1093,7 +1132,7 @@ test('端到端热路径实测（真实 --serve 隔离签名子进程 + 真实 i
     app.estimator.updateBasis(makeBookTick(pastT, 0), {
       mA: 120, mB: 120, m: 120, baA: 0.8, baB: 0.8, baRt: 1.6, basisBp: 0,
       sellXyzTop: -0.8, buyXyzTop: -0.8, sellXyz1k: -0.8, buyXyz1k: -0.8,
-      slip1kIoBuyXyz: 0, slip1kIoSellXyz: 0, slip1kXyzBuyXyz: 0, slip1kXyzSellXyz: 0, skewMs: 5,
+      slip1kIoBuyXyz: 0, slip1kIoSellXyz: 0, slip1kXyzBuyXyz: 0, slip1kXyzSellXyz: 0, skewMs: 0,
     });
   }
   assert.equal(app.estimator.snapshot().warmed, true);
@@ -1156,9 +1195,9 @@ test('端到端热路径实测（真实 --serve 隔离签名子进程 + 真实 i
     await benchApp.refresh(true);
     const liveNow = Date.now();
     // 先注入 600ms 前的首确认帧（仅推进 confirmCount=1 不发单），再对第 2 帧实测真实签名+WAL 热路径耗时
-    const tk1 = makeBookTick(liveNow - 600, 12, { aAt: liveNow - 615, bAt: liveNow - 610 });
+    const tk1 = makeBookTick(liveNow - 600, 12, { aAt: liveNow - 615, bAt: liveNow - 615 });
     await benchApp.step(tk1);
-    const tk2 = makeBookTick(liveNow, 12, { aAt: liveNow - 15, bAt: liveNow - 10 });
+    const tk2 = makeBookTick(liveNow, 12, { aAt: liveNow - 15, bAt: liveNow - 15 });
     tickStartAt = performance.now();
     await benchApp.step(tk2);
     lastView = benchApp.view();
@@ -2942,7 +2981,7 @@ test('Fix-06 回归：ensureCaches 超时/新帧作废旧帧、同毫秒第二�
   const t1 = makeBookTick(baseT, 1.0, { aAt: baseT - 20, bAt: baseT - 30 });
   await c2.instance().step(t1);
   assert.equal(c2.instance().view().rolling.confirmCount, 0);
-  const t2 = makeBookTick(baseT, 18.0, { aAt: baseT - 20, bAt: baseT - 5 }); // 同 observedAt，仅 bAt 推进
+  const t2 = makeBookTick(baseT, 18.0, { aAt: baseT - 20, bAt: baseT - 20 }); // 同 observedAt，仅 bAt 推进并对齐
   await c2.instance().step(t2);
   assert.equal(c2.instance().view().rolling.confirmCount, 1, '同毫秒 observedAt 且单腿源时间推进必须放行进入确认态');
   assert.equal((await c2.tick(18, 600)).layers, 1);
@@ -3914,7 +3953,7 @@ test('r22 /etc/xyz-io-ladder/flatten 安全平仓开关：最高优先级双腿�
   const mkts = { xyz: { asset: 130001, szDecimals: 3 }, io: { asset: 120001, szDecimals: 3 } };
   const books = {
     xyz: { time: dustNow - 10, at: dustNow, bid: '120.00', ask: '120.01', bidSize: '20', askSize: '20' },
-    io: { time: dustNow - 10, at: dustNow, bid: '120.00', ask: '120.01', bidSize: '20', askSize: '20' },
+    io: { time: dustNow - 40, at: dustNow, bid: '120.00', ask: '120.01', bidSize: '20', askSize: '20' },
   };
   const dustOrders = prepare(
     { kind: 'close', side: 'buyXyz', level: 1, threshold: 0, bands: { open: [3], close: [4.8] }, urgent: true, flatten: true },

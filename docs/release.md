@@ -1,15 +1,9 @@
-## XYZ–IO Lab r24
+## XYZ–IO Lab r25
 
-修复 NVDA 两腿平仓后，分笔开仓均价精度导致损益长时间待核的问题。执行器逐笔验证截位后的平仓回报，再复核双腿持仓和挂单。已实现现金仍使用逐笔成交额，资金费缺失或损益无法核实会继续停新。日志可区分资金费、成交损益和最终持仓复核失败。
+NVDA 实盘的开仓、加仓与普通止盈要求两腿行情的交易所时间戳完全一致。两条消息可以先后到达。错时帧不会触发普通委托，取价回退到 REST 快照时也会再次核对。0 ms 指两腿源时间差，行情传输与成交仍有延迟。
 
-### 已卡在 r23 平仓待结清的主机
+保留现有持仓、止盈目标、限价缓冲与风险处置。紧急减仓、止损、持仓超时、人工清仓和单腿追平仍走原路径。普通交易机会可能减少。实盘对齐回放沿用相同条件，多标的研究影子的默认设置不变。
 
-旧更新器要求金额已知，无法自动完成这次交接。在原机使用本版附件 `nvda-ladder.sh`，按 `SHA256SUMS` 核验后执行以下命令。
+已启用自动更新的主机沿用原签名通道。r23 上仍有待结清周期时，请按[核账交接说明](https://github.com/hxx344/xyz-io-lab/blob/r25/docs/ladder-settlement.md)使用本版附件。
 
-```bash
-sudo bash nvda-ladder.sh --upgrade-v2
-```
-
-升级期间保留账户、账本、累计现金和已有暂停标记。新版先冻结并重查订单、成交、资金费与持仓，核实后由正常核账流程结清一次。切换验证失败会回滚并保留停新。正常运行的主机沿用原签名更新通道。
-
-[核账与升级回退说明](https://github.com/hxx344/xyz-io-lab/blob/r24/docs/ladder-settlement.md)
+[策略说明](https://github.com/hxx344/xyz-io-lab/blob/r25/docs/carry-v2.md) · [升级与回滚](https://github.com/hxx344/xyz-io-lab/blob/r25/docs/ladder-autoupdate.md)

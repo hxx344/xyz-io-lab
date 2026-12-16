@@ -2,7 +2,7 @@ import { check, dexes, type Fill, type Group, type Intent } from '../live/common
 import { formatUnits, fromEntryFill, parseUnits, planExit, type Book, type Dex, type Market, type Pair, type Planned } from '../live/sizing.ts';
 import type { availability } from '../live/venue.ts';
 import {
-  CARRY_V2_DEFAULT, carryV2BookMetrics, carryV2Config, carryV2Costs, carryV2DisplayBands,
+  CARRY_V2_DEFAULT, LIVE_NVDA_SYNC_SKEW_MS, carryV2BookMetrics, carryV2Config, carryV2Costs, carryV2DisplayBands,
   carryV2DynamicLimitBps, createCarryV2Estimator, evaluateCarryV2Signal, spreads,
   type BandRow, type Bands, type CarryV2Estimator,
 } from '../src/reference-replay.ts';
@@ -40,6 +40,7 @@ export const MAX_CYCLE_CAP_USD = 36;
 
 // NVDA 独立实盘小资金默认硬顶：每档 <= 12 USDC，最多 3 档（单侧 <= 36 USDC）。
 export const LADDER_CARRY_V2_CONFIG: Readonly<CarryV2Config> = Object.freeze(carryV2Config({
+  syncSkewMs: LIVE_NVDA_SYNC_SKEW_MS,
   maxLayers: 3,
   clipMinUsd: 10,
   clipMaxUsd: 12,
@@ -457,7 +458,9 @@ export function prepare(
   const xQuote = checkBook(books.xyz, now);
   const iQuote = checkBook(books.io, now);
   check(markets.xyz.asset !== markets.io.asset, 'INVALID_MARKET');
-  if (Math.abs(books.xyz.time - books.io.time) > 1_000 || Math.abs(books.xyz.at - books.io.at) > 1_000) {
+  // REST 回退可能替换决策时的盘口，按最终取价复核源时间。紧急减仓保留原上限。
+  const sourceLimit = signal.kind === 'close' && signal.urgent ? 1_000 : Math.min(cfg.syncSkewMs, 1_000);
+  if (Math.abs(books.xyz.time - books.io.time) > sourceLimit || Math.abs(books.xyz.at - books.io.at) > 1_000) {
     throw new Error('BOOK_SKEW');
   }
   const spread = spreads(Number(books.xyz.bid), Number(books.xyz.ask), Number(books.io.bid), Number(books.io.ask));

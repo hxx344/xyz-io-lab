@@ -16,7 +16,7 @@ import {
 } from './strategy.ts';
 import { DEFAULT_CASH_STOP_UNITS, pendingCloseDigest, periodCash, shortHash, type ExecEventLog, type ExecEventStats, type LayerMeta, type State, type WalEntry } from './store.ts';
 
-export const LADDER_RUNTIME_VERSION = 24;
+export const LADDER_RUNTIME_VERSION = 25;
 
 export type RejectCode =
   | 'ioc_cancel' | 'oracle' | 'min_ntl' | 'margin' | 'reduce_only'

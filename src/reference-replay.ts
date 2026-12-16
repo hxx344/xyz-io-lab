@@ -269,8 +269,12 @@ export const EXPAND_SYMBOLS = [
   'NVDA', 'DRAM', 'SNDK', 'EWY', 'MU', 'SOXL', 'NBIS', 'SKHX', 'GOOGL', 'META', 'AAPL',
 ] as const;
 
+/** NVDA 实盘与对齐回放共用。按交易所源时间配对，不要求本机同时收到。 */
+export const LIVE_NVDA_SYNC_SKEW_MS = 0;
+
 /** 与实盘 NVDA $12×3 执行器对齐的离线回放预设（含 6s 平仓后冷静窗）。 */
 export const LIVE_NVDA_REPLAY_CONFIG: Readonly<Partial<CarryV2Config>> = Object.freeze({
+  syncSkewMs: LIVE_NVDA_SYNC_SKEW_MS,
   maxLayers: 3,
   clipMinUsd: 10,
   clipMaxUsd: 12,
@@ -800,6 +804,8 @@ export function createCarryV2Estimator(
     const advanced = samples === 0 || tick.aAt > prevAAt || tick.bAt > prevBAt;
     if (!advanced) return;
 
+    // 严格同步时，首个错时帧也不能给 EWMA 播种或提前启动预热时钟。
+    if (samples === 0 && cfg.syncSkewMs === 0 && m.skewMs !== 0) return;
     const dt = lastAt !== null ? Math.max(0, t - lastAt) : 0;
     if (m.skewMs <= cfg.syncSkewMs || fairDen === 0) {
       const dtEff = samples === 0 ? 1_000 : clamp(dt, 250, 60_000);

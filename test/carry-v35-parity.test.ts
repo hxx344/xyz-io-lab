@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { publicExecution } from '../src/reference-capture.ts';
 import {
-  CARRY_ALGO_VERSION, CARRY_V2_DEFAULT, carryV2Config, carryV2DisplayBands,
+  CARRY_ALGO_VERSION, CARRY_V2_DEFAULT, LIVE_NVDA_REPLAY_CONFIG, carryV2Config, carryV2DisplayBands,
   carryV2DynamicLimitBps, createCarryV2Shadow, simulateCarryV2,
 } from '../src/reference-replay.ts';
 import type { CarryV2Config, CarryV2Side, FundingPoint, LiveBookTick, PairContext } from '../src/reference-types.ts';
@@ -287,7 +287,8 @@ function runThreeWay(
   return { replay, shadow, shadowView, live };
 }
 
-test('三端同源对拍 1：预热、异步帧 skew>750ms 跳过不丢确认、多轮开平仓（Replay / Shadow / Live 逐位一致）', () => {
+test('三端同源对拍 1：预热、1ms 错时帧跳过不丢确认、多轮开平仓（Replay / Shadow / Live 逐位一致）', () => {
+  assert.equal(LIVE_NVDA_REPLAY_CONFIG.syncSkewMs, LIVE_CFG.syncSkewMs);
   const { ticks, rows, endAt } = makeWarmStream(BASE, 32, 10_000);
   const push = (at: number, opts: TickOpts) => {
     const item = makeTickAndRow(at, opts);
@@ -295,9 +296,9 @@ test('三端同源对拍 1：预热、异步帧 skew>750ms 跳过不丢确认、
     rows.push(item.row);
   };
 
-  // 第 1 轮：+12bp 帧 1 -> 插入异步帧 skew=900ms（必须跳过且不清 confirm）-> 帧 2（>=500ms）三端同帧开仓
+  // 第 1 轮：满足确认时间的强信号只差 1ms，也要等待下一同步帧。
   push(endAt + 1_000, { basisBp: 12 });
-  push(endAt + 1_300, { basisBp: 40, aAt: endAt + 1_300, bAt: endAt + 400 }); // skew=900ms > 750ms
+  push(endAt + 1_550, { basisBp: 12, bAt: endAt + 1_549 });
   push(endAt + 1_650, { basisBp: 12 });
   // 2.5s 后回归 0bp（毛利 ~10bp >= 4.8bp）三端同帧自然平仓
   push(endAt + 4_200, { basisBp: 0 });
